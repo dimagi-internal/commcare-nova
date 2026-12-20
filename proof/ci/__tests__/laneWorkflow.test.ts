@@ -783,7 +783,7 @@ grep -vxF -- "$key" "$FAKE/held" > "$FAKE/next" || true; mv "$FAKE/next" "$FAKE/
 				PATH: `${join(scratch, "bin")}:${process.env.PATH ?? ""}`,
 				FAKE: scratch,
 				PREFIX,
-				GITHUB_REPOSITORY: "voidcraft-labs/commcare-nova",
+				GITHUB_REPOSITORY: "dimagi-internal/commcare-nova",
 			},
 		}).then(
 			() => 0,

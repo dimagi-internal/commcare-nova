@@ -7078,9 +7078,14 @@ stored app, answers or reading changed).
 
 ### The weekly pin pull request
 
-Upstream changes reach Nova as one pull request a week, alongside the weekly
-dependency upgrades. The schedule runs `upstream-pins.yml` on main. A manual
-run also takes main and reports an error if another ref is selected.
+When enabled, `upstream-pins.yml` runs weekly on main. A manual run also
+takes main and reports an error if another ref is selected.
+
+The workflow can update an open pull request. Where organization policy
+prevents GitHub Actions from opening one, a maintainer can open a pull
+request from `upstream/pins` to `main` after the plan pushes that branch
+and before the report runs. If the report already failed at creation,
+open the pull request and rerun the failed job on the same planned commit.
 
 1. **Plan** (`node proof/upstream/pins.mjs plan`) reads each upstream's
    default-branch head. When none differs from the pins, or the open pin pull
@@ -7202,8 +7207,11 @@ each is stated here as it is built.
    ("The Formplayer runner"), and it answers the form validation HQ's
    build asks Formplayer for. Changing a
    pin is a pull request that rebuilds the image and regenerates the surface.
-3. **One harness image**, public at
-   `ghcr.io/voidcraft-labs/commcare-nova-proof`, built for linux/amd64 and
+3. **One harness image**. The workflows publish new builds to
+   `ghcr.io/dimagi-internal/commcare-nova-proof`. The repository and digest
+   in `proof/image.lock` select the image for CI and local runs. Before
+   changing the lock, verify that both platforms can pull the image without
+   signing in. The image is built for linux/amd64 and
    linux/arm64, holding only public, licensed upstream sources and the
    harness's own code ("Building the image"). Nova's checkout is mounted at
    run time, with its Linux `node_modules` in a volume keyed by

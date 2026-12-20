@@ -58,7 +58,7 @@ const PINS = "proof/pins.json";
 const LOCK = "proof/image.lock";
 const SURFACE = "lib/commcare/surface/surface.json";
 const ENTRIES = "lib/commcare/surface/entries";
-const IMAGE = "ghcr.io/voidcraft-labs/commcare-nova-proof";
+const IMAGE = "ghcr.io/dimagi-internal/commcare-nova-proof";
 const TITLE = "Move the upstream pins";
 /** The retained trees, by their directory under proof/. */
 const RETAINED_TREES = ["hq-apps", "hq-reads"];
