@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { CI } from "./scripts";
 
-const IMAGE = `ghcr.io/voidcraft-labs/commcare-nova-proof@sha256:${"a".repeat(64)}`;
+const IMAGE = `ghcr.io/dimagi-internal/commcare-nova-proof@sha256:${"a".repeat(64)}`;
 const THROTTLED =
 	"Error response from daemon: toomanyrequests: Quota exceeded for quota metric 'Requests per project in the US multi-region' and limit 'Requests per project in the US multi-region per minute'";
 const UNKNOWN =

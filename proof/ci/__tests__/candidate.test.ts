@@ -26,7 +26,7 @@ import { CI } from "./scripts";
 const exec = promisify(execFile);
 const WORKTREE = resolve(CI, "..", "..");
 const PINS_SCRIPT = join(WORKTREE, "proof", "upstream", "pins.mjs");
-const IMAGE = "ghcr.io/voidcraft-labs/commcare-nova-proof";
+const IMAGE = "ghcr.io/dimagi-internal/commcare-nova-proof";
 
 let root: string;
 let env: NodeJS.ProcessEnv;

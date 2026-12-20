@@ -1035,9 +1035,20 @@ runs HQ's own page or view.
 
 ### What you need
 
-Docker, and the image `proof/image.lock` records (pulled on the first run), or
-a local build named by `PROOF_IMAGE` ("Building the image", below). The first
-run on a machine also fills a Docker volume with Nova's dependencies for Linux
+Docker pulls the private image in `proof/image.lock` on first use. With
+read access to the Dimagi package, you can sign in using
+`docker login ghcr.io --username YOUR_GITHUB_LOGIN`. At Docker's password
+prompt, use a GitHub personal access token (classic) with `read:packages`.
+Keep it out of the checkout and the container. See [GitHub's registry
+guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry).
+A local build named by `PROOF_IMAGE` also works ("Building the image", below).
+
+Hosted proof jobs use the repository's short-lived GitHub Actions token.
+The package must allow the Nova repository to read it. Each reusable
+workflow caller passes `packages: read` through to the pulling job.
+Production deployments do not use this image.
+
+The first run on a machine also fills a Docker volume with Nova's dependencies for Linux
 (`npm ci` inside the image, once per `package-lock.json`), since a macOS
 checkout's native binaries cannot run in the container; on Linux a checkout's
 own install is used in place. Either is mounted read-only. HQ's state lives in
@@ -1489,7 +1500,11 @@ workers than vCPUs only slow each: under twice the load, a document took
 about one and a half times as long). `run.mjs` sizes
 Postgres's client cap from the worker count (125 a worker, at least 500,
 `proof/compose.yaml`). `proof/remote/` runs the lane on such a machine from
-your working tree, over ssh:
+your working tree, over ssh. Provisioning pulls the private image with
+`sudo docker` on the remote host. That Docker client needs its own registry
+access before the pull. For a fresh host, once Docker is installed, you can
+sign in there with `sudo docker login ghcr.io --username YOUR_GITHUB_LOGIN`
+and repeat provisioning. The remote script does not copy your Docker login.
 
 ```bash
 proof/remote/run.sh <host> --provision --android-licenses <a directory holding an accepted SDK's licenses/>
@@ -7078,9 +7093,14 @@ stored app, answers or reading changed).
 
 ### The weekly pin pull request
 
-Upstream changes reach Nova as one pull request a week, alongside the weekly
-dependency upgrades. The schedule runs `upstream-pins.yml` on main. A manual
-run also takes main and reports an error if another ref is selected.
+When enabled, `upstream-pins.yml` runs weekly on main. A manual run also
+takes main and reports an error if another ref is selected.
+
+The workflow can update an open pull request. Where organization policy
+prevents GitHub Actions from opening one, a maintainer can open a pull
+request from `upstream/pins` to `main` after the plan pushes that branch
+and before the report runs. If the report already failed at creation,
+open the pull request and rerun the failed job on the same planned commit.
 
 1. **Plan** (`node proof/upstream/pins.mjs plan`) reads each upstream's
    default-branch head. When none differs from the pins, or the open pin pull
@@ -7202,8 +7222,10 @@ each is stated here as it is built.
    ("The Formplayer runner"), and it answers the form validation HQ's
    build asks Formplayer for. Changing a
    pin is a pull request that rebuilds the image and regenerates the surface.
-3. **One harness image**, public at
-   `ghcr.io/voidcraft-labs/commcare-nova-proof`, built for linux/amd64 and
+3. **One harness image**. The workflows publish new builds to
+   `ghcr.io/dimagi-internal/commcare-nova-proof`. The repository and digest
+   in `proof/image.lock` select the private image for CI and local runs.
+   The image is built for linux/amd64 and
    linux/arm64, holding only public, licensed upstream sources and the
    harness's own code ("Building the image"). Nova's checkout is mounted at
    run time, with its Linux `node_modules` in a volume keyed by

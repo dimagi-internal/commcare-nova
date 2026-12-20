@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 
 const run = promisify(execFile);
 const SCRIPT = join(import.meta.dirname, "..", "check-proof-image-lock.mjs");
-const DIGEST = `ghcr.io/voidcraft-labs/commcare-nova-proof@sha256:${"a".repeat(64)}`;
+const DIGEST = `ghcr.io/dimagi-internal/commcare-nova-proof@sha256:${"a".repeat(64)}`;
 const HQ = "f57e85e029130ceb576ea6d0f389b744509de6c9";
 const CORE = "8e9ba8d908e95f4dc71c9ade0467c6ebfbfbd305";
 
@@ -69,7 +69,7 @@ it("fails naming each upstream whose pin moved without a rebuilt image", async (
 
 it("fails for an image reference that is not pinned by digest", async () => {
 	await write(pins, {
-		image: "ghcr.io/voidcraft-labs/commcare-nova-proof:latest",
+		image: "ghcr.io/dimagi-internal/commcare-nova-proof:latest",
 		pins: { "commcare-hq": HQ, "commcare-core": CORE },
 	});
 	const result = await check();

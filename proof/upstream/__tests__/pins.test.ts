@@ -175,7 +175,7 @@ case "$1 $2" in
 "pr list") read -r held < "$state"; printf '%s' "$held" ;;
 "pr create")
 	printf '[{"number":7}]' > "$state"
-	echo https://github.com/voidcraft-labs/commcare-nova/pull/7 ;;
+	echo https://github.com/dimagi-internal/commcare-nova/pull/7 ;;
 esac
 `,
 	);
@@ -523,7 +523,7 @@ describe("the report stage", () => {
 			await git(origin, "show", "upstream/pins:proof/image.lock"),
 		);
 		expect(lock.image).toBe(
-			`ghcr.io/voidcraft-labs/commcare-nova-proof@${digest}`,
+			`ghcr.io/dimagi-internal/commcare-nova-proof@${digest}`,
 		);
 		expect(lock.pins["commcare-hq"]).toBe(head);
 
@@ -860,8 +860,14 @@ describe("the workflow", () => {
 			.map(([name]) => name);
 		expect(asking).toEqual(["report"]);
 		expect(image.jobs.report.if).toContain("inputs.ref == ''");
-		expect(workflow.jobs.surface.permissions).toEqual({ contents: "read" });
-		expect(workflow.jobs.retained.permissions).toEqual({ contents: "read" });
+		expect(workflow.jobs.surface.permissions).toEqual({
+			contents: "read",
+			packages: "read",
+		});
+		expect(workflow.jobs.retained.permissions).toEqual({
+			contents: "read",
+			packages: "read",
+		});
 		expect(workflow.jobs.report.if).toContain("always()");
 		const planned = `\${{ needs.plan.outputs.commit }}`;
 		const source = `\${{ github.sha }}`;

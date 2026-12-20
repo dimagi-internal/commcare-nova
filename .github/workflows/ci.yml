@@ -731,6 +731,9 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   proof:
+    permissions:
+      contents: read
+      packages: read
     # One shard of the native-proof lane (proof/README.md): HQ's real build,
     # Core's real runtime and HQ's real editors over Nova's exports, in the
     # pinned proof image beside a Postgres for HQ's state, on amd64 (the
@@ -780,6 +783,11 @@ jobs:
             lib/commcare/surface
             lib/domain
             .github/actions/proof-runtime
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       # In the background, so they overlap every step up to the lane's start;
       # each writes its exit status when it ends, and holds none of the
       # step's output open, so the step ends at once.
@@ -937,6 +945,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.lane_sample != '' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: sample
