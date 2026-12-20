@@ -128,6 +128,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
+      packages: read
       contents: read
     steps:
       - uses: actions/checkout@v7
@@ -141,6 +142,11 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Extract the surface in the new image
         env:
           PROOF_IMAGE: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.image.outputs.digest }}
@@ -161,6 +167,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
+      packages: read
       contents: read
     steps:
       - uses: actions/checkout@v7
@@ -206,6 +213,11 @@ jobs:
             exit 1
           fi
           mv -T "$RUNNER_TEMP/native" "$RUNNER_TEMP/corpus/native"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Run the tests that write what HQ made
         env:
           PROOF_READERS: '0'
@@ -274,6 +286,7 @@ jobs:
     if: ${{ !cancelled() && needs.image.result == 'success' && needs.surface.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       ref: ${{ github.sha }}
@@ -296,6 +309,7 @@ jobs:
     if: ${{ !cancelled() && needs.image.result == 'success' && needs.surface.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       ref: ${{ github.sha }}

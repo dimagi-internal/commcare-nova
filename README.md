@@ -99,6 +99,8 @@ Transaction tests use real Postgres and live in `*.postgres.test.ts` or
 `*.postgres.test.tsx`; ordinary tests run without Docker. Browser behavior uses
 Playwright, and wire claims need independent consumers. See
 [docs/testing.md](docs/testing.md) for commands, boundaries and resource ownership.
+Local proof and surface runs use a private image. The [proof setup guide](proof/README.md#what-you-need)
+covers Docker sign-in and how to use a local build.
 
 ## Stack
 

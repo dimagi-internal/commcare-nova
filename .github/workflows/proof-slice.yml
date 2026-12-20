@@ -36,6 +36,7 @@ on:
         default: normal
 permissions:
   contents: read
+  packages: read
 jobs:
   slice:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
@@ -111,6 +112,11 @@ jobs:
           build: 'true'
           checks: 'false'
           label: slice
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Run the selected checks
         env:
           PROOF_ANDROID_RUNTIME: ${{ steps.android.outputs.runtime }}

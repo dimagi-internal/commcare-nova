@@ -328,6 +328,9 @@ jobs:
           echo "shards=$count" >> "$GITHUB_OUTPUT"
 
   shard:
+    permissions:
+      contents: read
+      packages: read
     name: Shards ${{ matrix.first }}–${{ matrix.last }} (${{ inputs.label }})
     needs: [emit, android-runtime]
     # Without the readers the Android runtime job is skipped, and the shards run all the same.

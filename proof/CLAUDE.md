@@ -112,7 +112,7 @@ harness keeps, each with its reason.
     code.
   - *Connect's source is fetched at run time at its pin*
     (`proof/connect/checkout.py`). It works, and keeps a repository that
-    carries no license out of a public image; its environment is built from
+    carries no license out of the proof image; its environment is built from
     its own lock in the image.
 - **The harness's own settings are these six, each for its reason; a new
   one is a claim to justify here.** None changes what HQ, Formplayer or the
@@ -650,6 +650,10 @@ harness keeps, each with its reason.
   `lib/commcare/surface/`, the two XML name-range JSON files used by the
   manifest and Advanced editor checks, and the dependency pins, with no
   installed `node_modules`. The shard's checkout also holds its own actions.
+  The locked image is private on GHCR. Jobs pulling it sign Docker in with
+  the job token. Every caller must grant `packages: read` through the nested
+  workflow chain. Only the image publishers need package writes. Local
+  runs use the host's Docker login or a locally built `PROOF_IMAGE`.
   A local proof copies the whole tree. The hosted view limits what a lane
   test can read from the repository. What
   the lane's code and a workflow must say alike is tested on the vitest

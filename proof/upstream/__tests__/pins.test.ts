@@ -860,8 +860,14 @@ describe("the workflow", () => {
 			.map(([name]) => name);
 		expect(asking).toEqual(["report"]);
 		expect(image.jobs.report.if).toContain("inputs.ref == ''");
-		expect(workflow.jobs.surface.permissions).toEqual({ contents: "read" });
-		expect(workflow.jobs.retained.permissions).toEqual({ contents: "read" });
+		expect(workflow.jobs.surface.permissions).toEqual({
+			contents: "read",
+			packages: "read",
+		});
+		expect(workflow.jobs.retained.permissions).toEqual({
+			contents: "read",
+			packages: "read",
+		});
 		expect(workflow.jobs.report.if).toContain("always()");
 		const planned = `\${{ needs.plan.outputs.commit }}`;
 		const source = `\${{ github.sha }}`;

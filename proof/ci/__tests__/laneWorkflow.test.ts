@@ -196,7 +196,11 @@ it("executes one checkout at the replay dispatch's own commit", async () => {
 		ref: "${{ github.sha }}",
 		"persist-credentials": false,
 	});
-	expect(workflow.permissions).toEqual({ contents: "read", actions: "read" });
+	expect(workflow.permissions).toEqual({
+		contents: "read",
+		actions: "read",
+		packages: "read",
+	});
 	expect(workflow["cache-mode"]).toBe("read");
 });
 
@@ -870,6 +874,71 @@ it("restores the Android runtime a second time before a shard concludes it is mi
 	} finally {
 		await rm(scratch, { recursive: true, force: true });
 	}
+});
+
+// Reusable workflows can only reduce the permissions their callers grant.
+// The PR path alone cannot catch a missing grant in a scheduled or manual lane.
+it("can sign in to GHCR before each private proof image pull, including nested workflows", async () => {
+	type Step = {
+		name?: string;
+		uses?: string;
+		with?: Record<string, string>;
+		if?: string;
+	};
+	type Job = {
+		steps?: Step[];
+		uses?: string;
+		permissions?: { packages?: string };
+	};
+	const pulls = new Map([
+		["ci:proof", "Start pulling the proof image and Postgres"],
+		["proof-shard-batch:shard", "Pull the image and Postgres"],
+		["proof-slice:slice", "Run the selected checks"],
+		["proof-replay:replay", "Run the recorded operation"],
+		[
+			"proof-image:emission",
+			"Emit and produce on the runner and in the pinned image",
+		],
+		["upstream-pins:surface", "Extract the surface in the new image"],
+		["upstream-pins:retained", "Run the tests that write what HQ made"],
+	]);
+	const workflows = join(WORKTREE, ".github/workflows");
+	for (const file of await readdir(workflows)) {
+		if (!file.endsWith(".yml")) continue;
+		const workflow = parse(await readFile(join(workflows, file), "utf8"));
+		for (const [name, job] of Object.entries(
+			workflow.jobs as Record<string, Job>,
+		)) {
+			const id = `${file.slice(0, -4)}:${name}`;
+			const pull = pulls.get(id);
+			const delegates =
+				/^\.\/\.github\/workflows\/proof-(lane|shard-batch|slice)\.yml$/.test(
+					job.uses ?? "",
+				);
+			if (!pull && !delegates) continue;
+			expect((job.permissions ?? workflow.permissions)?.packages, id).toBe(
+				"read",
+			);
+			if (!pull) continue;
+			const steps = job.steps ?? [];
+			const login = steps.findIndex((step) =>
+				step.uses?.startsWith("docker/login-action@"),
+			);
+			expect(login, id).toBeGreaterThanOrEqual(0);
+			expect(steps[login].if, id).toBeUndefined();
+			expect(steps[login].with, id).toMatchObject({
+				registry: "ghcr.io",
+				username: expression("github.actor"),
+				password: expression("github.token"),
+			});
+			expect(
+				steps.findIndex((step) => step.name === pull),
+				id,
+			).toBeGreaterThan(login);
+			pulls.delete(id);
+		}
+	}
+	expect([...pulls.keys()]).toEqual([]);
 });
 
 it("pulls a shard's image and Postgres through the retrying script, on the lane's own Node", async () => {

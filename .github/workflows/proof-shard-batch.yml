@@ -60,6 +60,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 env:
   LABEL: ${{ inputs.label }}
@@ -126,6 +127,11 @@ jobs:
       - name: Put the candidate's retained trees in place
         if: ${{ inputs.retained != '' }}
         run: python3 -m proof.matrix.place unpack "$RUNNER_TEMP/retained" proof
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       # Postgres comes through mirror.gcr.io, whose per-minute quota is shared
       # by everyone pulling through it, and fourteen shards start at once, so
       # a pull is sometimes refused with nothing wrong with it. The script

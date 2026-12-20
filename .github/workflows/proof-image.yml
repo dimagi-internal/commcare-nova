@@ -46,7 +46,7 @@ name: Proof image
 # runner's own Node, and the lane reads them on amd64 in the image.
 #
 # The image holds only public, licensed upstream sources and the recipe's own
-# files, so the package is public; HQ's lock resolves its git and URL sources
+# files. The package is private. HQ's lock resolves its git and URL sources
 # here, at build time, and nothing the image runs later reaches the network.
 on:
   workflow_dispatch:
@@ -250,6 +250,7 @@ jobs:
     if: ${{ inputs.ref == '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       image: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.publish.outputs.digest }}
@@ -263,6 +264,7 @@ jobs:
     if: ${{ inputs.ref == '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       image: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.publish.outputs.full-digest }}
@@ -277,6 +279,7 @@ jobs:
     if: ${{ inputs.ref == '' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       image: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.publish.outputs.digest }}
@@ -294,6 +297,7 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' && needs.sample.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       image: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.publish.outputs.digest }}
@@ -307,6 +311,7 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' && needs.sample.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       image: ghcr.io/dimagi-internal/commcare-nova-proof@${{ needs.publish.outputs.full-digest }}
@@ -407,6 +412,11 @@ jobs:
           done
       - name: Install Nova's dependencies
         run: npm ci
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Emit and produce on the runner and in the pinned image
         env:
           ARCH: ${{ matrix.arch }}

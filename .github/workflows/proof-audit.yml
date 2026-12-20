@@ -153,6 +153,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.mechanics != '' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: mechanics
@@ -166,6 +167,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.slice != '' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-slice.yml
     with:
       selectors: ${{ inputs.slice }}
@@ -213,6 +215,7 @@ jobs:
     if: ${{ inputs.nightly == true || github.event.schedule == '23 3 * * 2-6' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: audit-no-readers
@@ -242,6 +245,7 @@ jobs:
     if: ${{ !cancelled() && (inputs.nightly == true || github.event.schedule == '23 3 * * 2-6') }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: audit
@@ -370,6 +374,7 @@ jobs:
     if: ${{ !cancelled() && needs.weekly-sample.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: weekly-baseline
@@ -382,6 +387,7 @@ jobs:
     if: ${{ !cancelled() && needs.weekly-sample.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: weekly-unseeded
@@ -396,6 +402,7 @@ jobs:
     if: ${{ !cancelled() && needs.weekly-sample.result == 'success' }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: weekly-unseamed
@@ -410,6 +417,7 @@ jobs:
     if: ${{ !cancelled() && (github.event.schedule == '7 19 * * 6' || inputs.weekly == true) }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: weekly-verified
@@ -429,6 +437,7 @@ jobs:
     if: ${{ !cancelled() && (github.event.schedule == '7 19 * * 6' || inputs.weekly == true) }}
     permissions:
       contents: read
+      packages: read
     uses: ./.github/workflows/proof-lane.yml
     with:
       label: weekly-no-readers
