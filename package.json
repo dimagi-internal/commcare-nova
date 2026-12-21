@@ -118,7 +118,7 @@
 		"file-type": "^22.3.0",
 		"fumadocs-core": "^16.20.1",
 		"fumadocs-mdx": "^16.0.1",
-		"fumadocs-ui": "^16.20.1",
+		"fumadocs-ui": "^17.0.1",
 		"fuse.js": "^7.5.0",
 		"gpt-tokenizer": "^4.1.2",
 		"hast-util-to-html": "^9.0.7",
