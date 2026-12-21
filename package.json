@@ -116,7 +116,7 @@
 		"domutils": "^4.1.2",
 		"entities": "^9.0.0",
 		"file-type": "^22.3.0",
-		"fumadocs-core": "^16.20.1",
+		"fumadocs-core": "^17.0.1",
 		"fumadocs-mdx": "^16.0.1",
 		"fumadocs-ui": "^16.20.1",
 		"fuse.js": "^7.5.0",
