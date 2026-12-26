@@ -946,8 +946,14 @@ A free answer inherits the same run and nonce on a different stream. After
 an ambiguous pause acknowledgement, only the writer that retires its original
 marker under the thread lock may settle the hold. A stale or uncertain writer
 records its usage and leaves the reservation to the current holder or reaper.
-A reaped app pause projects `expired_build_pause` in place of the expired
-invitation so a reload can resume the saved build.
+A reaped build pause projects its kind and a checkpoint fingerprint in
+`expired_build_pause`. An explicit restart presents that fingerprint as
+`expiredBuildPauseId`. Under the same actor, target and thread locks used by
+continuation, the claim verifies that the saved pause is still expired and
+the assistant message still matches. A successful restart retires the old
+invitation and binds the new stream with its reservation. A competing tab
+reconciles before any queueing, supersession or debit. The fingerprint grants
+no access and never substitutes for current editor authorization.
 Continuation checks the exact pending invitation under actor, target, and thread
 locks before renewing or replacing the holder, then admits history and consumes
 the invitation in the same transaction. Chargeable text and attachment answers

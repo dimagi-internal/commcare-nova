@@ -29,7 +29,7 @@ import type { Kysely } from "kysely";
 import { beforeEach, describe, expect, it as test, vi } from "vitest";
 import { readMaterializedGenesisReceipt } from "@/lib/agent/change-set/materializeGenesis";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { loadApp } from "@/lib/db/apps";
+import { completeAndSettleRun, loadApp } from "@/lib/db/apps";
 import { CREDITS_PER_BUILD } from "@/lib/db/creditPolicy";
 import {
 	createAndClaimDesignSessionRun,
@@ -670,6 +670,25 @@ describe("design-session build turns", () => {
 		);
 		expect(expired?.recovery_pending).toBeUndefined();
 		expect(expired?.resume_interrupted).toBe(true);
+		// A later lease on the same target must neither block navigation
+		// nor reconnect this failed thread, even if the run id was reused.
+		await appDb
+			.updateTable("design_sessions")
+			.set({
+				run_holder_nonce: crypto.randomUUID(),
+				run_lease_expires_at: new Date(Date.now() + 60_000),
+			})
+			.where("id", "=", session.id)
+			.execute();
+		const superseded = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(superseded?.active_stream_id).toBeNull();
+		expect(superseded?.recovery_pending).toBeUndefined();
+		expect(superseded?.resume_interrupted).toBeUndefined();
+		expect(superseded?.holder_nonce).toBeUndefined();
 	});
 
 	for (const materialize of [false, true]) {
@@ -705,6 +724,12 @@ describe("design-session build turns", () => {
 							runId: thread.run_id,
 							holderNonce: thread.holder_nonce,
 							inputRoundId: round.id,
+							// An older client may forward its renewal options to the
+							// automatic answer. The live invitation still rides free.
+							...(materialize && {
+								redrive: true,
+								expiredBuildPauseId: "a".repeat(64),
+							}),
 							messages: thread.messages.map((message) => ({
 								...message,
 								parts: message.parts.map((part) =>
@@ -1015,7 +1040,7 @@ describe("design-session build turns", () => {
 				expect(reopened).toMatchObject({
 					input_round: null,
 					active_stream_id: null,
-					expired_build_pause: "message",
+					expired_build_pause: { kind: "message", id: expect.any(String) },
 				});
 				expect(reopened?.holder_nonce).toBeUndefined();
 				const saved = await loadDesignSession(session.id);
@@ -1027,6 +1052,114 @@ describe("design-session build turns", () => {
 					),
 				).toBe("incomplete");
 				expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
+				if (!reopened?.expired_build_pause)
+					throw new Error("Missing recovery checkpoint");
+				const restart = (id: string) =>
+					POST(
+						new Request("http://localhost/api/chat", {
+							method: "POST",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({
+								appId: app.id,
+								designSessionId: session.id,
+								threadId: THREAD,
+								expiredBuildPauseId: reopened.expired_build_pause?.id,
+								messages: [
+									...reopened.messages,
+									{
+										id,
+										role: "user",
+										parts: [
+											{
+												type: "text",
+												text: "Please continue building the app.",
+											},
+										],
+									},
+								],
+							}),
+						}),
+					);
+				const stale = async (id: string) => {
+					const rejected = await restart(id);
+					expect(rejected.status).toBe(409);
+					expect(await rejected.json()).toMatchObject({
+						code: "input_round_stale",
+						threadId: THREAD,
+					});
+				};
+				const release = Promise.withResolvers<void>();
+				runBuildOrchestrationMock.mockImplementationOnce(async (next) => {
+					await release.promise;
+					next.writer.write({
+						type: "start",
+						messageId: next.responseMessageId,
+					});
+					next.writer.write({ type: "start-step" });
+					next.writer.write({ type: "text-start", id: "checkpoint" });
+					next.writer.write({
+						type: "text-delta",
+						id: "checkpoint",
+						delta: "Review paused.",
+					});
+					next.writer.write({ type: "text-end", id: "checkpoint" });
+					next.writer.write({ type: "finish-step" });
+					next.writer.write({ type: "finish" });
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "review",
+							origin: next.responseMessageId,
+							toolCallIds: [],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(next.designSessionId),
+								state: {
+									kind: "awaiting-input",
+									reviewCheckpoint: {
+										reviewId: crypto.randomUUID(),
+										contextId: crypto.randomUUID(),
+										summaryAvailable: true,
+									},
+								},
+							},
+						},
+					};
+				});
+				// The winner spends the balance. A stale restart still reconciles,
+				// never waits behind it or turns into a new paid edit.
+				await appDb
+					.updateTable("credit_months")
+					.set({ allowance: CREDITS_PER_BUILD })
+					.where("user_id", "=", USER)
+					.execute();
+				const winner = await restart("winning-tab");
+				const completed = responseText(winner);
+				try {
+					expect(winner.status).toBe(200);
+					await stale("while-running");
+				} finally {
+					release.resolve();
+					await completed;
+				}
+				const next = runBuildOrchestrationMock.mock.calls[1][0];
+				expect(next.runId).not.toBe(args.runId);
+				expect(next.holderNonce).not.toBe(args.holderNonce);
+				const newerPause = await threadRow();
+				expect(newerPause.input_round).toMatchObject({
+					kind: "review",
+					state: "pending",
+				});
+				await stale("while-paused-again");
+				expect(await threadRow()).toEqual(newerPause);
+				expect(
+					await completeAndSettleRun(app.id, next.runId, next.holderNonce),
+				).toBe("owned");
+				await stale("after-completion");
+				expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+					CREDITS_PER_BUILD,
+				);
+				expect(runBuildOrchestrationMock).toHaveBeenCalledTimes(2);
+				expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
 			},
 		);
 	}

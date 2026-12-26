@@ -97,6 +97,8 @@ interface ChatSidebarProps {
 		};
 	};
 	messages: NovaUIMessage[];
+	/** A reloaded transcript can restore the same question after a failed answer. */
+	questionActivationId: string | undefined;
 	/** Only question calls belonging to the server's committed pending round. */
 	pendingQuestionToolCallIds?: readonly string[];
 	status: "submitted" | "streaming" | "ready" | "error";
@@ -124,7 +126,7 @@ interface ChatSidebarProps {
 	activeThreadId?: string;
 	/** Open a conversation from the list (fetches + hydrates it). */
 	onSelectThread?: (threadId: string) => Promise<boolean>;
-	/** Start a fresh conversation. */
+	/** Available to editors even while a teammate owns the current pause. */
 	onNewChat?: () => void;
 	/** Reviewed-design and planned-work cards. They scroll with the transcript. */
 	designProgressDetails?: ReactNode;
@@ -156,6 +158,7 @@ export function ChatSidebar({
 	interactionBlocked = false,
 	interactionBlockedRecovery,
 	messages,
+	questionActivationId,
 	pendingQuestionToolCallIds = [],
 	status,
 	onSend,
@@ -322,7 +325,8 @@ export function ChatSidebar({
 		async (threadId: string) => {
 			if (interactionBlocked) return;
 			if (threadId === activeThreadId) {
-				setThreadListOpen(false);
+				// Reselecting a shared pause refreshes its current answering holder.
+				if (await onSelectThread?.(threadId)) setThreadListOpen(false);
 				return;
 			}
 			if (openingThreadId) return;
@@ -499,7 +503,7 @@ export function ChatSidebar({
 						</div>
 						{showThreadAffordances && !shortChatFallback && (
 							<div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-nova-border shrink-0">
-								{!readOnly && (
+								{onNewChat && (
 									<Button
 										type="button"
 										onClick={handleNewChat}
@@ -655,6 +659,7 @@ export function ChatSidebar({
 									addToolOutput={handleToolOutput}
 									pendingAnswerRef={pendingAnswerRef}
 									toolInteractionsDisabled={interactionBlocked || readOnly}
+									questionActivationId={questionActivationId}
 									pendingQuestionToolCallIds={pendingQuestionToolCallIds}
 									isStreaming={isLoading && msgIndex === messages.length - 1}
 								/>

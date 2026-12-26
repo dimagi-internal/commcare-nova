@@ -69,6 +69,7 @@ export { ThreadAttachmentUnavailableError } from "@/lib/chat/attachmentErrors";
 import { type ExpressionBuilder, sql, type Transaction } from "kysely";
 import { askQuestionsInputSchema } from "@/lib/agent/tools/askQuestions";
 import {
+	type ExpiredBuildPause,
 	type InputRound,
 	type InputRoundReconciliation,
 	inputRoundSchema,
@@ -160,9 +161,9 @@ export type LoadedThread = ThreadDoc & {
 	/** A sealed failure whose lease still owns the request. */
 	recovery_pending?: boolean;
 	run_paused?: boolean;
-	/** A reaped build has no live invitation. The kind selects the explicit
-	 * recovery action without returning an old nonce or round id. */
-	expired_build_pause?: InputRound["kind"];
+	/** A reaped build has no live invitation. The explicit recovery action
+	 * must still name the exact checkpoint it intends to restart. */
+	expired_build_pause?: ExpiredBuildPause;
 };
 
 /** First user text in the incoming history, truncated for the thread list. */
@@ -1286,8 +1287,9 @@ interface TargetHolderProjection {
 
 async function readTargetHolderProjection(
 	target: ThreadTarget,
+	transaction?: Transaction<AppDatabase>,
 ): Promise<TargetHolderProjection | null> {
-	const db = await getAppDb();
+	const db = transaction ?? (await getAppDb());
 	if (target.kind === "app") {
 		const app = await db
 			.selectFrom("apps")
@@ -1321,7 +1323,10 @@ async function readTargetHolderProjection(
 		.executeTakeFirst();
 	if (!mapping) return null;
 	if (mapping.app_id !== null) {
-		return readTargetHolderProjection({ kind: "app", appId: mapping.app_id });
+		return readTargetHolderProjection(
+			{ kind: "app", appId: mapping.app_id },
+			transaction,
+		);
 	}
 	const session = await db
 		.selectFrom("design_sessions")
@@ -1343,6 +1348,44 @@ async function readTargetHolderProjection(
 				? (session.run_actor_user_id ?? session.owner_user_id)
 				: null,
 		pausedBy: lease.pausedBy,
+	};
+}
+
+/** Project an expired invitation only while that generation remains reaped.
+ * A question's round id can recur on renewal, and public run ids can repeat.
+ * Bind the checkpoint to the retired holder generation as well, without
+ * disclosing its nonce. The claim repeats this read under both locks. */
+function expiredBuildPause(
+	holder: TargetHolderProjection | null,
+	row: {
+		thread_id: string;
+		run_id: string;
+		active_stream_id: string | null;
+		active_holder_nonce: string | null;
+		input_round: InputRound | null;
+	},
+): ExpiredBuildPause | undefined {
+	if (
+		!holder ||
+		holder.holderIdentity ||
+		!row.active_holder_nonce ||
+		row.active_stream_id !== null ||
+		row.input_round?.state !== "pending" ||
+		!(
+			holder.expiredDesignPause ||
+			(holder.expiredBuildHolder?.runId === row.run_id &&
+				holder.expiredBuildHolder.nonce === row.active_holder_nonce)
+		)
+	)
+		return undefined;
+	return {
+		kind: row.input_round.kind,
+		id: canonicalJsonDigest([
+			row.thread_id,
+			row.run_id,
+			row.active_holder_nonce,
+			row.input_round,
+		]),
 	};
 }
 
@@ -1450,13 +1493,18 @@ export async function loadThread(
 	} = reconciled;
 	// A failed cleanup can leave the reservation live. Let expiry decide
 	// recovery and charges, but never reconnect to that sealed failure.
-	const recoveryPending = holder?.live && sealedFailure;
+	const suppressReconnect = holder?.live && sealedFailure;
+	const recoveryPending =
+		suppressReconnect &&
+		storedHolderNonce !== null &&
+		holder.holderIdentity?.runId === publicRow.run_id &&
+		holder.holderIdentity.nonce === storedHolderNonce;
 	const doc = threadDocSchema.parse(
-		recoveryPending ? { ...publicRow, active_stream_id: null } : publicRow,
+		suppressReconnect ? { ...publicRow, active_stream_id: null } : publicRow,
 	);
 	let holderNonce: string | undefined;
 	let runPaused = false;
-	if (holder && !recoveryPending) {
+	if (holder && !suppressReconnect) {
 		const identity = holder.holderIdentity;
 		const threadRunHoldsTarget = identity?.runId === doc.run_id;
 		runPaused =
@@ -1497,14 +1545,7 @@ export async function loadThread(
 		...(recoveryPending ? { recovery_pending: true } : {}),
 		...(reconciled.resume_interrupted ? { resume_interrupted: true } : {}),
 		...(runPaused ? { run_paused: true } : {}),
-		...(storedHolderNonce !== null &&
-		row.active_stream_id === null &&
-		(holder?.expiredDesignPause ||
-			(holder?.expiredBuildHolder?.runId === doc.run_id &&
-				holder.expiredBuildHolder.nonce === storedHolderNonce)) &&
-		reconciled.input_round?.state === "pending"
-			? { expired_build_pause: reconciled.input_round.kind }
-			: {}),
+		expired_build_pause: expiredBuildPause(holder, row),
 	};
 }
 
@@ -1706,7 +1747,7 @@ export type ThreadContinuation = {
  * reconciliation data, so a replaced or mismatched row must read as absent. */
 async function lockContinuation(
 	tx: Transaction<AppDatabase>,
-	args: ThreadContinuation,
+	args: Pick<ThreadContinuation, "actorUserId" | "target" | "threadId">,
 ) {
 	const authority = await lockGenerationTargetAuthority(tx, args.target);
 	if (!authority)
@@ -1716,6 +1757,8 @@ async function lockContinuation(
 	const query = tx
 		.selectFrom("threads")
 		.select([
+			"thread_id",
+			"run_id",
 			"input_round",
 			"active_stream_id",
 			"active_holder_nonce",
@@ -1728,6 +1771,45 @@ async function lockContinuation(
 		: query.where("design_session_id", "=", args.target.designSessionId)
 	).executeTakeFirst();
 	return { authority, row };
+}
+
+/** An explicit recovery is a new paid build turn, only for the checkpoint
+ * the user saw. Claim callbacks run before busy handling, supersession and
+ * reservation. Even a same-actor loser must refresh instead of queueing. */
+export async function checkExpiredBuildPauseInTransaction(
+	tx: Transaction<AppDatabase>,
+	args: Pick<
+		ThreadContinuation,
+		"actorUserId" | "target" | "threadId" | "messages"
+	> & {
+		expiredBuildPauseId: string;
+		redrive: boolean;
+	},
+): Promise<void> {
+	const { row } = await lockContinuation(tx, args);
+	const pause =
+		row &&
+		expiredBuildPause(await readTargetHolderProjection(args.target, tx), row);
+	const stored = (row?.messages ?? []) as UIMessage[];
+	const seed = args.messages.at(args.redrive ? -1 : -2);
+	const request = args.messages.at(-1);
+	if (
+		pause?.id !== args.expiredBuildPauseId ||
+		(pause.kind === "questions") !== args.redrive ||
+		seed?.role !== "assistant" ||
+		seed.id !== row?.input_round?.assistantMessageId ||
+		!isDeepStrictEqual(seed, stored.at(-1)) ||
+		(!args.redrive &&
+			(request?.role !== "user" ||
+				stored.some((message) => message.id === request.id)))
+	) {
+		throw new InputRoundRejectedError({
+			code: "input_round_stale",
+			threadId: args.threadId,
+			inputRound: null,
+			activeStreamId: row?.active_stream_id ?? null,
+		});
+	}
 }
 
 /** Called under the actor gate and target UPDATE lock, before renewing a

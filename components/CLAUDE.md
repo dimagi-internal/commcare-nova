@@ -159,12 +159,16 @@ page without a loaded conversation can seed its id from the design itself.
 An app thread receives `data-build-session` for progress only. A reload or
 reconnect restores its own progress without changing the target of a send.
 The private run nonce enables the response controls. Other Project editors
-can read the shared conversation and pause status. After a timeout the old
+can read the shared status, reopen the conversation to refresh it, or start
+a new chat. After a timeout the old
 invitation can no longer accept an answer. Continue starts another review
 turn. Resume build renews an unanswered card in place or starts a new turn
 after the architect reaches its work limit. The live session app id decides
 whether a workflow has been saved, including a tab still mounted on its
 original new-app page.
+An explicit restart carries the current expired checkpoint fingerprint.
+Once a renewed invitation arrives, its answers carry only the new live
+identity, even if the SDK reused the recovery request options.
 
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
@@ -275,7 +279,10 @@ the sole owner of transcript following.
 
 Question-card answer handlers belong to the currently committed card identity.
 A final answer retires that handler synchronously, so repeated activation or a
-callback from an unmounted card cannot publish twice. Thread recovery keeps a
+callback from an unmounted card cannot publish twice. Local answers belong to
+one Chat activation. If the server restores the same question after an expired
+invitation, the new activation starts it unanswered. Temporarily disabling the
+card within one activation preserves partial answers. Thread recovery keeps a
 longer local text or reasoning part only when the server part is its strict
 prefix and the remaining part metadata agrees; equal part counts alone do not
 prove equal transcript progress.

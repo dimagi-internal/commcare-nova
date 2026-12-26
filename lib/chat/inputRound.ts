@@ -13,6 +13,10 @@ export const inputRoundSchema = z.object({
 
 export type InputRound = z.infer<typeof inputRoundSchema>;
 
+/** An optimistic concurrency check for an explicit restart. Never a nonce
+ * or authority to answer an invitation that has already expired. */
+export type ExpiredBuildPause = { kind: InputRound["kind"]; id: string };
+
 export const inputRoundReconciliationSchema = z.object({
 	code: z.enum(["input_round_consumed", "input_round_stale"]),
 	threadId: z.string(),

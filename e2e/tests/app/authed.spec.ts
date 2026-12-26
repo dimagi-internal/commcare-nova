@@ -5057,7 +5057,33 @@ test.describe("authenticated builder", () => {
 			`**/api/apps/${seed.threadsAppId}/threads/${seed.olderThreadId}`,
 			async (route) => {
 				await threadRequestGate;
-				await route.continue();
+				// Another editor owns the current reply, so this reader sees
+				// its status and transcript without the private holder nonce.
+				const response = await route.fetch();
+				try {
+					const body = await response.json();
+					await route.fulfill({
+						response,
+						json: {
+							...body,
+							thread: {
+								...body.thread,
+								run_paused: true,
+								holder_nonce: undefined,
+								input_round: {
+									id: "shared-pause",
+									kind: "message",
+									state: "pending",
+									assistantMessageId: body.thread.messages.at(-1).id,
+									toolCallIds: [],
+									acceptedStreamId: null,
+								},
+							},
+						},
+					});
+				} finally {
+					await response.dispose();
+				}
 			},
 		);
 		try {
@@ -5077,6 +5103,11 @@ test.describe("authenticated builder", () => {
 		// The requested transcript replaces the list in one commit and is already
 		// at the bottom — no smooth trip through historical messages.
 		await page.getByText(seed.olderThreadAssistantText).waitFor();
+		await expect(
+			page.getByText(
+				"This conversation is waiting for a reply from the person who started the request.",
+			),
+		).toBeVisible();
 		expect(await bottomGap(page)).toBeLessThanOrEqual(1);
 		await expect(page.getByText(seed.threadAssistantText)).toHaveCount(0);
 

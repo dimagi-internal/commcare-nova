@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
-import type { InputRound } from "./inputRound";
+import { v4 as uuidv4 } from "uuid";
+import type { ExpiredBuildPause, InputRound } from "./inputRound";
 
 export type InputRoundActivation = {
 	runId?: string;
@@ -7,7 +8,7 @@ export type InputRoundActivation = {
 	inputRound?: InputRound | null;
 	legacyInputPause?: boolean;
 	recoveryPending?: boolean;
-	expiredBuildPause?: InputRound["kind"];
+	expiredBuildPause?: ExpiredBuildPause;
 };
 
 /** Status is shared, but only the actor receiving the private holder nonce
@@ -32,12 +33,19 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		);
 	};
 	return {
+		// Never derive a React key from the private holder nonce.
+		activationId: uuidv4(),
 		recoveryPending,
 		get runId() {
 			return runId;
 		},
 		get requestIdentity() {
-			return { runId, holderNonce, inputRoundId: actionableRound()?.id };
+			return {
+				runId,
+				holderNonce,
+				inputRoundId: actionableRound()?.id,
+				expiredBuildPauseId: expiredBuildPause?.id,
+			};
 		},
 		beginRun(id: string) {
 			// Even a same-run replay must prove ownership afresh. Only the
@@ -63,7 +71,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		get canContinueReview() {
 			return (
 				actionableRound()?.kind === "review" ||
-				(!suspended && round === null && expiredBuildPause === "review")
+				(!suspended && round === null && expiredBuildPause?.kind === "review")
 			);
 		},
 		get expiredBuildPause() {

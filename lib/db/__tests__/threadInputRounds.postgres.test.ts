@@ -21,6 +21,7 @@ import type { GenerationTarget } from "../generationTargets";
 import { getCurrentPeriod } from "../period";
 import type { AppDatabase } from "../pg";
 import {
+	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	consumeInputRoundInTransaction,
@@ -823,11 +824,94 @@ for (const kind of ["app", "design-session"] as const)
 				expect(expired).toMatchObject({
 					input_round: null,
 					active_stream_id: null,
-					expired_build_pause: pause,
+					expired_build_pause: {
+						kind: pause,
+						id: expect.stringMatching(/^[0-9a-f]{64}$/),
+					},
 				});
 				expect(expired?.holder_nonce).toBeUndefined();
 				expect(expired?.run_paused).toBeUndefined();
 				expect(expired?.resume_interrupted).toBeUndefined();
+				if (!expired?.expired_build_pause)
+					throw new Error("Expected checkpoint");
+				const checkpoint = expired.expired_build_pause.id;
+				const frozen = expired.messages as UIMessage[];
+				const restart = (id: string, tab: string) => {
+					const messages =
+						pause === "questions" ? frozen : [...frozen, { ...user, id: tab }];
+					const continuation = {
+						check: (tx: Transaction<AppDatabase>) =>
+							checkExpiredBuildPauseInTransaction(tx, {
+								target,
+								actorUserId: ACTOR,
+								threadId: THREAD,
+								messages,
+								expiredBuildPauseId: id,
+								redrive: pause === "questions",
+							}),
+						commit: async (
+							tx: Transaction<AppDatabase>,
+							holderNonce: string,
+						) => {
+							await upsertThreadTurn(
+								{
+									target,
+									actorUserId: ACTOR,
+									threadId: THREAD,
+									threadType: "build",
+									expectedProjectId: PROJECT,
+									runId: tab,
+									streamId: tab,
+									holderNonce,
+									messages,
+									clearInputRound: true,
+								},
+								tx,
+							);
+						},
+					};
+					return target.kind === "app"
+						? claimAndReserveRun(
+								target.appId,
+								"build",
+								tab,
+								ACTOR,
+								100,
+								PROJECT,
+								crypto.randomUUID(),
+								{ continuation },
+							)
+						: claimAndReserveDesignSessionRun(
+								target.designSessionId,
+								tab,
+								ACTOR,
+								100,
+								PROJECT,
+								crypto.randomUUID(),
+								continuation,
+							);
+				};
+				await expect(restart("different", "ignored")).rejects.toBeInstanceOf(
+					InputRoundRejectedError,
+				);
+				const attempts = await Promise.allSettled([
+					restart(checkpoint, "tab-a"),
+					restart(checkpoint, "tab-b"),
+				]);
+				expect(
+					attempts.filter((result) => result.status === "fulfilled"),
+				).toHaveLength(1);
+				const refused = attempts.find((result) => result.status === "rejected");
+				expect(refused?.status === "rejected" && refused.reason).toBeInstanceOf(
+					InputRoundRejectedError,
+				);
+				const accepted = await snapshot(target);
+				expect(accepted.thread.input_round).toBeNull();
+				expect(accepted.thread.active_stream_id).toMatch(/^tab-[ab]$/);
+				expect(accepted.thread.active_holder_nonce).not.toBe(NONCE);
+				expect(accepted.consumed).toBe(100);
+				if (pause === "questions")
+					expect(accepted.thread.messages).toEqual(frozen);
 			},
 		);
 

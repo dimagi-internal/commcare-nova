@@ -353,7 +353,9 @@ function createChatInstance(
 						 * treats a re-drive's claim conflict as "someone else already
 						 * re-drove this" and closes clean instead of queueing a
 						 * duplicate run. */
-						...(chatRequestIsRedrive(trigger, body) ? { redrive: true } : {}),
+						...(chatRequestIsRedrive(trigger, body, continuation)
+							? { redrive: true }
+							: {}),
 					},
 				};
 			},
@@ -1517,7 +1519,8 @@ export function ChatContainer({
 	const openThread = useCallback(
 		async (threadId: string): Promise<boolean> => {
 			if (threadHydrationStateRef.current !== "ready") return false;
-			if (threadId === chat.id) return true;
+			if (threadId === chat.id && !chatInputRounds.get(chat)?.observingPause)
+				return true;
 			const start = sessionStoreRef.current?.getState();
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;
@@ -1647,7 +1650,11 @@ export function ChatContainer({
 			 * decide. */
 			if (resumeHealRef.current === chat.id) {
 				resumeHealRef.current = null;
-				void healAfterResume();
+				if (
+					!(chat.error instanceof InputRoundReconciliationError) &&
+					!chatsNeedingReconciliation.has(chat)
+				)
+					void healAfterResume();
 			}
 		}
 	}, [status, sessionApi, chat, healAfterResume, scopeEpoch]);
@@ -2001,6 +2008,7 @@ export function ChatContainer({
 			return;
 		}
 		clearError();
+		if (action.options?.body.redrive) resumeHealRef.current = chat.id;
 		void sendMessage(action.message, action.options);
 	};
 
@@ -2351,6 +2359,8 @@ export function ChatContainer({
 				canEdit &&
 				!readOnly &&
 				!threadScopeReloading &&
+				!continuationNeedsReload &&
+				sourceRejection === null &&
 				!buildUnfinished ? (
 					<PendingChatWork
 						key={`${appId}:${chat.id}:${scopeEpoch}`}
@@ -2367,6 +2377,7 @@ export function ChatContainer({
 			onSend={handleSend}
 			onAnswerAttachments={handleAnswerAttachments}
 			addToolOutput={handleToolOutput}
+			questionActivationId={continuation?.activationId}
 			pendingQuestionToolCallIds={
 				inputRound?.state === "pending" && inputRound.kind === "questions"
 					? inputRound.toolCallIds
@@ -2374,18 +2385,20 @@ export function ChatContainer({
 			}
 			readOnly={readOnly}
 			readOnlyNotice={
-				!canEdit
-					? isExistingApp
-						? "You have view-only access to this app. Ask a Project admin for edit access to make changes."
-						: "You have view-only access to this Project. Ask a Project admin for edit access to create an app."
-					: continuation?.observingPause
+				continuation?.observingPause
+					? canEdit
 						? "This conversation is waiting for a reply from the person who started the request."
+						: "You have view-only access. This conversation is waiting for a reply from the person who started the request."
+					: !canEdit
+						? isExistingApp
+							? "You have view-only access to this app. Ask a Project admin for edit access to make changes."
+							: "You have view-only access to this Project. Ask a Project admin for edit access to create an app."
 						: undefined
 			}
 			threads={threadMetas}
 			activeThreadId={chat.id}
 			onSelectThread={openThread}
-			onNewChat={startNewChat}
+			onNewChat={canEdit ? startNewChat : undefined}
 			designProgressDetails={
 				designProgress.active ? (
 					<DesignProgressDetails view={designProgress} />

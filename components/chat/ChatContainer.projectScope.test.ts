@@ -162,11 +162,16 @@ describe("design wait terminal", () => {
 
 describe("interrupted-turn request routing", () => {
 	it("preserves automatic regenerate redrive semantics", () => {
-		expect(chatRequestIsRedrive("regenerate-message", undefined)).toBe(true);
-		expect(chatRequestIsRedrive("submit-message", { redrive: true })).toBe(
-			true,
-		);
-		expect(chatRequestIsRedrive("submit-message", undefined)).toBe(false);
+		const continuation = createInputRoundContinuation({});
+		expect(
+			chatRequestIsRedrive("regenerate-message", undefined, continuation),
+		).toBe(true);
+		expect(
+			chatRequestIsRedrive("submit-message", { redrive: true }, continuation),
+		).toBe(true);
+		expect(
+			chatRequestIsRedrive("submit-message", undefined, continuation),
+		).toBe(false);
 	});
 
 	it("offers only a stopped recoverable build an resume", () => {
@@ -738,7 +743,10 @@ describe("post-resume transcript healing", () => {
 		});
 		expect(owned.requestIdentity.inputRoundId).toBe("review");
 		const afterTimeout = authoritativeThreadActivationOptions(
-			{ ...thread, expired_build_pause: "review" },
+			{
+				...thread,
+				expired_build_pause: { kind: "review", id: "checkpoint-review" },
+			},
 			true,
 		);
 		expect(threadActivationProgress({ ...input, ...afterTimeout })?.stage).toBe(
@@ -748,14 +756,29 @@ describe("post-resume transcript healing", () => {
 		expect(buildContinuationAction(paused, session, "ready", fresh)).toEqual(
 			deliberate,
 		);
-		expect(JSON.stringify(fresh.requestIdentity)).toBe("{}");
+		expect(JSON.parse(JSON.stringify(fresh.requestIdentity))).toEqual({
+			expiredBuildPauseId: "checkpoint-review",
+		});
+		for (const tab of [fresh, owned]) {
+			expect(
+				buildContinuationAction(
+					paused,
+					{ ...session, buildUnfinished: false },
+					"ready",
+					tab,
+				),
+			).toBeNull();
+		}
 		expect(
 			buildContinuationAction(paused, session, "streaming", fresh),
 		).toBeNull();
 		fresh.beginRun("new-review");
 		expect(buildContinuationAction(paused, session, "ready", fresh)).toBeNull();
 		const expired = authoritativeThreadActivationOptions(
-			{ ...thread, expired_build_pause: "questions" },
+			{
+				...thread,
+				expired_build_pause: { kind: "questions", id: "checkpoint-questions" },
+			},
 			true,
 		);
 		expect(expired.redrive).toBe(false);
@@ -802,7 +825,7 @@ describe("post-resume transcript healing", () => {
 		}
 		const exhausted = createInputRoundContinuation({
 			...expired,
-			expiredBuildPause: "message",
+			expiredBuildPause: { kind: "message", id: "checkpoint-message" },
 		});
 		expect(
 			buildContinuationAction(incomplete, session, "ready", exhausted),
@@ -811,7 +834,9 @@ describe("post-resume transcript healing", () => {
 			message: { text: "Please continue building the app." },
 			options: undefined,
 		});
-		expect(JSON.stringify(exhausted.requestIdentity)).toBe("{}");
+		expect(JSON.parse(JSON.stringify(exhausted.requestIdentity))).toEqual({
+			expiredBuildPauseId: "checkpoint-message",
+		});
 	});
 	it("uses the design-session authority before an app exists", () => {
 		const target = threadResumeHealTarget(undefined, "design-1");

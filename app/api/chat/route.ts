@@ -99,6 +99,7 @@ import { pruneChatStreamChunks } from "@/lib/db/streamChunks";
 import { loadThreadRetainedSources } from "@/lib/db/threadSources";
 import {
 	authorizeChatTurn,
+	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	clawBackThreadResponse,
@@ -213,6 +214,26 @@ export async function POST(req: Request) {
 			status: 400,
 		});
 	}
+	// The SDK may forward the preceding request's body when an answer
+	// arrives during streaming. An answer always uses its live invitation.
+	const answering = parsed.data.inputRoundId !== undefined;
+	const expiredBuildPauseId = answering
+		? undefined
+		: parsed.data.expiredBuildPauseId;
+	const redrive = !answering && parsed.data.redrive === true;
+	if (
+		expiredBuildPauseId !== undefined &&
+		(!parsed.data.threadId ||
+			(!parsed.data.appId && !parsed.data.designSessionId) ||
+			parsed.data.runId !== undefined ||
+			parsed.data.holderNonce !== undefined ||
+			(!redrive && messages.at(-1)?.role !== "user"))
+	) {
+		return Response.json(
+			{ error: "Invalid build recovery request", type: "invalid_request" },
+			{ status: 400 },
+		);
+	}
 	if (
 		parsed.data.inputRoundId !== undefined &&
 		(!parsed.data.threadId || !parsed.data.runId || !parsed.data.holderNonce)
@@ -290,7 +311,7 @@ export async function POST(req: Request) {
 	 * refund rejects an affordable answer. The locked claim verifies the
 	 * invitation, actor, holder and net debit before any generation. */
 	const replacesPausedHold =
-		parsed.data.redrive !== true &&
+		!redrive &&
 		parsed.data.runId !== undefined &&
 		parsed.data.holderNonce !== undefined &&
 		(parsed.data.appId !== undefined ||
@@ -301,7 +322,7 @@ export async function POST(req: Request) {
 		rawMessages: messages,
 		existingApp: parsed.data.appId !== undefined,
 		replacesPausedHold,
-		redrive: parsed.data.redrive,
+		redrive,
 	});
 	/* A holder nonce is a per-CLAIM capability, never thread attribution. A
 	 * chargeable instruction/redrive always gets a fresh server value even if a
@@ -344,7 +365,9 @@ export async function POST(req: Request) {
 			);
 		}
 
-		if (chargeable && preflightCost > 0) {
+		// Check a retired checkpoint under the claim lock before considering
+		// another charge. A stale tab may have spent the balance in its winner.
+		if (chargeable && preflightCost > 0 && !expiredBuildPauseId) {
 			const balance = await getCurrentCreditBalance(userId);
 			if (balance < preflightCost) {
 				return Response.json(
@@ -384,7 +407,10 @@ export async function POST(req: Request) {
 	try {
 		admission = await authorizeChatTurn({
 			actorUserId: userId,
-			mayStartThread: chargeable && parsed.data.inputRoundId === undefined,
+			mayStartThread:
+				chargeable &&
+				parsed.data.inputRoundId === undefined &&
+				!expiredBuildPauseId,
 			designSessionId: presentedSessionId,
 			appId: parsed.data.appId,
 			threadId,
@@ -587,12 +613,8 @@ export async function POST(req: Request) {
 			(!!presentedHolderNonce &&
 				parsed.data.runId !== undefined &&
 				existingThread !== null);
-		if (!resumesPause || parsed.data.redrive === true) return undefined;
-		if (
-			projectId === undefined ||
-			existingThread === null ||
-			parsed.data.runId === undefined
-		)
+		if (!expiredBuildPauseId && (!resumesPause || redrive)) return undefined;
+		if (projectId === undefined || existingThread === null)
 			throw new Error("Missing continuation identity");
 		const continuationTarget = existingThread.target;
 		const expectedProjectId = projectId;
@@ -603,6 +625,18 @@ export async function POST(req: Request) {
 				tx: import("kysely").Transaction<import("@/lib/db/pg").AppDatabase>,
 			) => {
 				admittedContinuation = null;
+				if (expiredBuildPauseId) {
+					await checkExpiredBuildPauseInTransaction(tx, {
+						target: continuationTarget,
+						actorUserId: userId,
+						threadId,
+						expiredBuildPauseId,
+						redrive,
+						messages,
+					});
+					return;
+				}
+				if (!priorRunId) throw new Error("Missing continuation run");
 				consumeRound = await checkThreadClaimContinuationInTransaction(tx, {
 					target: continuationTarget,
 					threadId,
@@ -2114,7 +2148,7 @@ export async function POST(req: Request) {
 					 * The clean close (the durable writer seals a terminal `finish`)
 					 * ends the client's send; its post-close heal re-fetches the
 					 * thread and attaches to whatever the winner is streaming. */
-					if (parsed.data.redrive) {
+					if (redrive) {
 						log.info("[chat] re-drive lost the claim race. Bailing clean", {
 							appId,
 							threadId,
@@ -2677,8 +2711,8 @@ export async function POST(req: Request) {
 							 * history, and the by-id merge would otherwise keep the
 							 * stored copy forever). */
 							admittedSources,
-							redrive: parsed.data.redrive === true,
-							clearInputRound: chargeable && parsed.data.redrive !== true,
+							redrive,
+							clearInputRound: chargeable && !redrive,
 						});
 				} catch (err) {
 					if (err instanceof RunHolderLostError) {
@@ -3325,7 +3359,7 @@ export async function POST(req: Request) {
 						/* Every retry replaces the volatile tail with current private work.
 						 * Completed checkpoints and pending edits both survive interruption. */
 						const continuation =
-							turnRetries > 0 || parsed.data.redrive
+							turnRetries > 0 || redrive
 								? buildWorkStateMessage(await work.status(), true)
 								: null;
 						const retrySourceContext = continuation

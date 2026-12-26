@@ -2,7 +2,7 @@
  * controller and its direct protocol tests. No transport or React ownership. */
 import type { ChatStatus } from "ai";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
-import type { InputRound } from "@/lib/chat/inputRound";
+import type { ExpiredBuildPause, InputRound } from "@/lib/chat/inputRound";
 import type { InputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
 import type { LoadedThread } from "@/lib/db/threads";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
@@ -106,6 +106,7 @@ export function buildContinuationAction(
 ) {
 	if (
 		!continuation ||
+		!session.buildUnfinished ||
 		continuation.observingPause ||
 		continuation.requiresReconciliation ||
 		status === "submitted" ||
@@ -119,7 +120,7 @@ export function buildContinuationAction(
 			options: undefined,
 		};
 	}
-	const expired = continuation.expiredBuildPause;
+	const expired = continuation.expiredBuildPause?.kind;
 	if (
 		continuation.round?.state === "pending" ||
 		expired === "review" ||
@@ -199,7 +200,7 @@ export function threadActivationProgress(args: {
 	resume: boolean;
 	redrive: boolean;
 	inputRound?: InputRound | null;
-	expiredBuildPause?: InputRound["kind"];
+	expiredBuildPause?: ExpiredBuildPause;
 	resumableDesignSessionIds: ReadonlySet<string>;
 }) {
 	const designSessionId =
@@ -223,7 +224,7 @@ export function threadActivationProgress(args: {
 						: ("needs-input" as const),
 			};
 		}
-		if (args.expiredBuildPause === "review")
+		if (args.expiredBuildPause?.kind === "review")
 			return { scope, stage: "review-paused" as const };
 		if (
 			args.expiredBuildPause ||
@@ -242,7 +243,12 @@ export function threadActivationProgress(args: {
 export function chatRequestIsRedrive(
 	trigger: "submit-message" | "regenerate-message",
 	body: Record<string, unknown> | undefined,
+	continuation: InputRoundContinuation,
 ): boolean {
+	// An automatic answer can inherit the preceding send's options when
+	// the last click arrives before finish. Only the live invitation applies.
+	if (continuation.actionableRound || continuation.awaitsTypedMessage)
+		return false;
 	return trigger === "regenerate-message" || body?.redrive === true;
 }
 

@@ -290,7 +290,7 @@ export default async function BuilderPage({
 				? deriveInterruptedMaterializedBuildStage(
 						materializedDesign,
 						materializedHead,
-						initialThread?.expired_build_pause,
+						initialThread?.expired_build_pause?.kind,
 					)
 				: deriveDesignBuildStage(materializedDesign, materializedHead);
 	if (
