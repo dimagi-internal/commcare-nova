@@ -23,6 +23,7 @@
 import type { UIMessageChunk } from "ai";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 
 const { requireSessionMock, readSessionMock } = vi.hoisted(() => ({
@@ -61,10 +62,11 @@ beforeEach(async () => {
 		project_id: "project-1",
 		status: "complete",
 	});
+	const session = await deploymentSession(appDb, USER);
 	requireSessionMock.mockReset();
-	requireSessionMock.mockResolvedValue({ user: { id: USER } });
+	requireSessionMock.mockResolvedValue(session);
 	readSessionMock.mockReset();
-	readSessionMock.mockResolvedValue({ user: { id: USER } });
+	readSessionMock.mockResolvedValue(session);
 });
 afterEach(async () => {
 	await closeStreamListener();

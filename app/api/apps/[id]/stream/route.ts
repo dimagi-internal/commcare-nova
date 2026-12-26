@@ -79,7 +79,8 @@ import { sql } from "kysely";
 import { greatestFoldBaselineSeq } from "@/lib/agent/change-set/baseLoader";
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { readSession, requireSession } from "@/lib/auth-utils";
+import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import { requireSession } from "@/lib/auth-utils";
 import type { AppStatusFrame } from "@/lib/collab/appStatusFrame";
 import { lookupManifestFrameSchema } from "@/lib/collab/lookupManifestFrame";
 import {
@@ -212,6 +213,7 @@ export async function GET(
 		const scope = await reauthorizeStreamScope(appId, userId);
 
 		return openStream({
+			session,
 			appId,
 			userId,
 			cursor,
@@ -237,6 +239,7 @@ export async function GET(
  * itself never throws synchronously out of the handler.
  */
 function openStream(args: {
+	session: Session;
 	appId: string;
 	userId: string;
 	cursor: number;
@@ -782,38 +785,19 @@ function openStream(args: {
 					 * pricing latch. */
 					sendAppStatus(scope.status);
 
-					/* Continuous revocation: re-run the session + scope check on a cadence and
-					 * close ONLY on a CONFIRMED denial: never on a transient backend blip.
-					 * The confirmed signals are:
-					 *   - `readSession` returns a session for a DIFFERENT user (the cookie
-					 *     now belongs to someone else: a real rotation).
-					 *   - `isUserActive(userId) === false`: a definitively banned/deleted
-					 *     user (`isUserActive` THROWS on a DB fault, so a throw is transient,
-					 *     not a ban).
-					 *   - `reauthorizeStreamScope` throws `AppAccessError`: a real non-member /
-					 *     insufficient-role.
-					 * Everything else: a bare `readSession` null (a lapsed cookie reads the
-					 * same as a signed-out one, so null alone is ambiguous), a session
-					 * check that could not run, an `isUserActive` throw, a
-					 * non-`AppAccessError` reauthorization throw (pool exhaustion, a DB
-					 * blip): SKIPS this tick and leaves the stream open. The next tick
-					 * re-checks; a real loss confirms then. This keeps the cadence at least as
-					 * forgiving as the connect path, which lets EventSource auto-reconnect
-					 * through a transient 500. */
+					/* A session refusal or lost access closes the relay. A failed
+					 * lookup leaves the decision to the next tick. */
 					cadencePump = createCoalescedStreamPump({
 						async run() {
 							if (closed) return;
-							let live: Session | null;
+							let current: boolean;
 							try {
-								live = await readSession(req);
+								current = await streamSessionIsCurrent(req, args.session);
 							} catch {
 								return; // the check could not run: re-check next tick
 							}
 							if (closed) return;
-							/* A confirmed identity change: a session that resolves to a
-							 * different user. A bare `null` is NOT confirmed, so it does
-							 * not revoke here. */
-							if (live && live.user.id !== userId) {
+							if (!current) {
 								revokeAndClose("session-revoked");
 								return;
 							}
