@@ -345,7 +345,7 @@ function createChatInstance(
 				const redrive = chatRequestIsRedrive(trigger, body, continuation);
 				// A new send takes priority over a pending History selection,
 				// even across a same-thread background refresh.
-				if (!redrive) threadSelectionRef.current++;
+				if (trigger === "submit-message") threadSelectionRef.current++;
 				continuation.markSubmitted(redrive);
 				return {
 					api,
@@ -1037,6 +1037,7 @@ export function ChatContainer({
 			reconcilerCtxRef,
 			ownUserIdRef,
 			pendingAnswerAttachmentsRef,
+			threadSelectionRef,
 			threadHydrationStateRef,
 			projectToast,
 			scopeEpoch,
@@ -1360,8 +1361,8 @@ export function ChatContainer({
 		void regenerate();
 	}, [chat, regenerate]);
 
-	/* The post-resume heal: ONE authoritative refetch after a clean close
-	 * with no actionable input receipt. Under barrier persistence the
+	/* The post-resume heal: one authoritative refetch after a clean replay
+	 * or a restart without an actionable receipt. Under barrier persistence the
 	 * transcript's shape can't decide whether healing is needed (every
 	 * persisted part is in a closed state, so a dead run's partial answer is
 	 * indistinguishable from a finished one by looking), so the close itself
@@ -1373,8 +1374,10 @@ export function ChatContainer({
 	const healAfterResume = useCallback(
 		async (authoritativeOnly = false) => {
 			if (!mountedRef.current || activeChatRef.current !== chat) return;
-			const currentRead = chatInputRounds.get(chat)?.guardTranscriptRead();
-			if (!currentRead) return;
+			const roundState = chatInputRounds.get(chat);
+			if (!roundState) return;
+			const currentRead = roundState.guardTranscriptRead();
+			const selection = threadSelectionRef.current;
 			const start = sessionStoreRef.current?.getState();
 			if (start?.accessPhase !== "authorized") return;
 			const target = threadResumeHealTarget(
@@ -1391,6 +1394,7 @@ export function ChatContainer({
 					!controller.signal.aborted &&
 					mountedRef.current &&
 					activeChatRef.current === chat &&
+					selection === threadSelectionRef.current &&
 					currentRead() &&
 					chat.status !== "submitted" &&
 					chat.status !== "streaming" &&
@@ -1421,6 +1425,20 @@ export function ChatContainer({
 				if (target.kind === "design-session" && materializedAppId) {
 					window.location.replace(`/build/${materializedAppId}`);
 					return;
+				}
+				if (
+					!authoritativeOnly &&
+					thread.run_paused &&
+					!thread.active_stream_id
+				) {
+					const restored = roundState.reconcileReplay(
+						{ ...thread, messages: thread.messages as NovaUIMessage[] },
+						chat.messages,
+					);
+					if (restored) {
+						chat.messages = restored;
+						return;
+					}
 				}
 				/* A LIVE marker here means another session's run owns this thread
 				 * right now: the shape a lost re-drive race leaves behind (this

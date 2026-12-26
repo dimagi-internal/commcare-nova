@@ -288,7 +288,10 @@ A final answer retires that handler synchronously, so repeated activation or a
 callback from an unmounted card cannot publish twice. Local answers belong to
 one Chat activation. If the server restores the same question after an expired
 invitation, the new activation starts it unanswered. Temporarily disabling the
-card within one activation preserves partial answers. Thread recovery keeps a
+card within one activation preserves partial answers. A cold reconnect reads
+the current thread after replay. A matching pending invitation restores the
+saved steps on the same Chat, preserving selections and staged files. A changed
+holder or consumed invitation requires a fresh activation. Thread recovery keeps a
 longer local text or reasoning part only when the server part is its strict
 prefix and the remaining part metadata agrees; equal part counts alone do not
 prove equal transcript progress.

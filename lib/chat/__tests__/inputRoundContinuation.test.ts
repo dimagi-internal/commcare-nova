@@ -28,7 +28,7 @@ const transcript: UIMessage[] = [
 
 describe("server-owned input invitation", () => {
 	it.each(["redrive", "reconnect"] as const)(
-		"heals a clean %s once unless it delivered an actionable pause or failed",
+		"checks a clean %s once and distinguishes a fresh invitation from a replay",
 		(source) => {
 			const continuation = createInputRoundContinuation({});
 			const begin = () =>
@@ -52,7 +52,7 @@ describe("server-owned input invitation", () => {
 			continuation.beginRun(actor.runId);
 			continuation.receiveHolder(actor.holderNonce);
 			continuation.adopt(round);
-			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			expect(continuation.takeResumeHeal("ready")).toBe(source === "reconnect");
 			expect(continuation.acceptsAnswer("ask-a")).toBe(true);
 			begin();
 			continuation.suspend();
@@ -60,6 +60,50 @@ describe("server-owned input invitation", () => {
 			expect(continuation.requiresReconciliation).toBe(true);
 		},
 	);
+
+	it("preserves a partial answer only under the same pending invitation and holder", () => {
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
+		const stored = {
+			run_id: actor.runId,
+			holder_nonce: actor.holderNonce,
+			input_round: round,
+			messages: [
+				{
+					...transcript[0],
+					parts: [
+						{ type: "step-start" as const },
+						{ ...answer, state: "input-available" as const, output: undefined },
+					],
+				},
+			],
+		};
+		expect(
+			continuation.reconcileReplay<UIMessage>(stored, transcript)?.[0]?.parts,
+		).toEqual([{ type: "step-start" }, answer]);
+		for (const update of [
+			{ run_id: "other" },
+			{ holder_nonce: "other" },
+			{ input_round: null },
+			{ input_round: { ...round, id: "new" } },
+			{
+				input_round: {
+					...round,
+					state: "consumed" as const,
+					acceptedStreamId: "next",
+				},
+			},
+		]) {
+			expect(
+				continuation.reconcileReplay<UIMessage>(
+					{ ...stored, ...update },
+					transcript,
+				),
+			).toBeNull();
+		}
+	});
 
 	it.each(["questions", "message", "review"] as const)(
 		"shares a %s pause without granting a teammate control on load, switch or replay",

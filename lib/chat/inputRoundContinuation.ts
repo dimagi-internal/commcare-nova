@@ -23,7 +23,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	const recoveryPending = initial.recoveryPending === true;
 	let suspended = recoveryPending;
 	let submitted = 0;
-	let resumeHealPending = false;
+	let resumeHealPending: "reconnect" | "redrive" | null = null;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
 		!suspended && holderNonce && round?.state === "pending" ? round : null;
@@ -101,23 +101,81 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		acceptsAnswer,
 		markSubmitted(redrive = false) {
 			submitted++;
-			resumeHealPending = redrive;
+			resumeHealPending = redrive ? "redrive" : null;
 			const invitation = actionableRound();
 			if (invitation) attempted.add(invitation.id);
 		},
 		markResuming() {
-			resumeHealPending = true;
+			resumeHealPending = "reconnect";
 		},
 		cancelResumeHeal() {
-			resumeHealPending = false;
+			resumeHealPending = null;
 		},
-		/** An empty close can mean a competing claim won. A committed
-		 * invitation already proves this Chat can answer. Replacing it would
-		 * discard the user's selections and the files staged with them. */
+		/** An empty close can mean a competing claim won. A fresh restart
+		 * can commit a new invitation, but a replay can show a historical
+		 * one that another tab has already answered. Recheck the latter. */
 		takeResumeHeal(status: ChatStatus) {
 			const pending = resumeHealPending;
-			resumeHealPending = false;
-			return pending && status === "ready" && !suspended && !actionableRound();
+			resumeHealPending = null;
+			return (
+				status === "ready" &&
+				!suspended &&
+				(pending === "reconnect" ||
+					(pending === "redrive" && !actionableRound()))
+			);
+		},
+		/** Restore the complete persisted transcript without remounting a
+		 * still-current card. Retain local answers to individual tools while
+		 * the rest of the round is waiting for input. A changed invitation
+		 * must instead go through normal authoritative activation. */
+		reconcileReplay<M extends UIMessage>(
+			stored: {
+				run_id: string;
+				holder_nonce?: string;
+				input_round?: InputRound | null;
+				messages: readonly M[];
+			},
+			local: readonly M[],
+		): M[] | null {
+			const live = actionableRound();
+			if (
+				!live ||
+				stored.run_id !== runId ||
+				stored.holder_nonce !== holderNonce ||
+				stored.input_round?.state !== "pending" ||
+				stored.input_round.id !== live.id
+			)
+				return null;
+			const current = local.find(
+				(message) => message.id === live.assistantMessageId,
+			);
+			return stored.messages.map((message) => {
+				if (
+					!current ||
+					message.id !== current.id ||
+					message.role !== "assistant"
+				)
+					return message;
+				return {
+					...message,
+					parts: message.parts.map((part) => {
+						if (
+							part.type !== "tool-askQuestions" ||
+							part.state !== "input-available" ||
+							!live.toolCallIds.includes(part.toolCallId)
+						)
+							return part;
+						return (
+							current.parts.find(
+								(answer) =>
+									answer.type === "tool-askQuestions" &&
+									answer.toolCallId === part.toolCallId &&
+									answer.state === "output-available",
+							) ?? part
+						);
+					}),
+				};
+			});
 		},
 		/** A GET that predates a newer POST cannot replace its transcript,
 		 * even when that POST has already finished on the same Chat. */

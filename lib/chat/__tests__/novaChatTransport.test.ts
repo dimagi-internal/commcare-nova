@@ -307,6 +307,97 @@ it.each(["http", "stream", "resume"])(
 	},
 );
 
+it("restores a saved question and its earlier steps on the same Chat after a cold replay", async () => {
+	const continuation = createInputRoundContinuation({});
+	const saved: UIMessage[] = [
+		{
+			id: "assistant",
+			role: "assistant",
+			parts: [
+				{ type: "step-start" },
+				{ type: "text", text: "Saved context" },
+				{ type: "step-start" },
+				{
+					type: "tool-askQuestions",
+					toolCallId: "ask",
+					state: "input-available",
+					input: {
+						header: "Team",
+						questions: [{ question: "Who?", options: [] }],
+					},
+				},
+			],
+		},
+	];
+	const activation = continuation.activationId;
+	const transport = new NovaChatTransport<UIMessage>(
+		{
+			fetch: async () =>
+				sse([
+					{ type: "data-seed-steps", data: { steps: 1 }, transient: true },
+					{ type: "data-run-id", data: { runId: "live" }, transient: true },
+					{
+						type: "data-holder-nonce",
+						data: { holderNonce: "private" },
+						transient: true,
+					},
+					{ type: "start", messageId: "assistant" },
+					{ type: "start-step" },
+					{
+						type: "tool-input-available",
+						toolCallId: "ask",
+						toolName: "askQuestions",
+						input: {},
+					},
+					{ type: "finish-step" },
+					{ type: "data-input-round", data: { round }, transient: true },
+					{ type: "finish" },
+				]),
+		},
+		() => chat.messages,
+	);
+	const chat: Chat<UIMessage> = new Chat<UIMessage>({
+		id: "thread",
+		messages: structuredClone(saved),
+		transport,
+		onData: ({ type, data }) => {
+			const value = data as Record<string, unknown>;
+			if (type === "data-run-id") continuation.beginRun(value.runId as string);
+			if (type === "data-holder-nonce")
+				continuation.receiveHolder(value.holderNonce as string);
+			if (type === "data-input-round")
+				continuation.adopt(inputRoundSchema.parse(value.round));
+		},
+	});
+	try {
+		continuation.markResuming();
+		await chat.resumeStream();
+		expect(chat.error).toBeUndefined();
+		expect(continuation.takeResumeHeal(chat.status)).toBe(true);
+		const restored = continuation.reconcileReplay(
+			{
+				run_id: "live",
+				holder_nonce: "private",
+				input_round: round,
+				messages: saved,
+			},
+			chat.messages,
+		);
+		if (!restored) throw new Error("Expected the same invitation");
+		chat.messages = restored;
+		expect(chat.messages).toEqual(saved);
+		expect(continuation.activationId).toBe(activation);
+		await chat.addToolOutput({
+			tool: "askQuestions",
+			toolCallId: "ask",
+			output: { "0": "Nurses" },
+		});
+		expect(continuation.claimAutomatic(chat.messages)).toBe(true);
+	} finally {
+		await chat.stop();
+	}
+});
+
 it("sends a last answer clicked before renewal finishes without reusing recovery flags", async () => {
 	const checkpoint = { kind: "questions" as const, id: "c".repeat(64) };
 	const continuation = createInputRoundContinuation({
