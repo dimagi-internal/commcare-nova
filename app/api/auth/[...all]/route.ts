@@ -8,7 +8,12 @@
  * singleton is initialized on first request via `getAuth()`, not at module
  * import time (which would crash during `next build`).
  */
-import { declaredBodyTooLarge, OAUTH_REVOKE_MAX_BYTES } from "@/lib/apiError";
+import { stripAccessTokenAuthorizationScheme } from "better-auth/oauth2";
+import {
+	ApiError,
+	OAUTH_REVOKE_MAX_BYTES,
+	readBodyBytes,
+} from "@/lib/apiError";
 import { getAuth } from "@/lib/auth";
 import { recordOAuthGrantRevocationForToken } from "@/lib/db/oauth-consents";
 import { log } from "@/lib/logger";
@@ -16,25 +21,6 @@ import {
 	classifyAuthorizeResponse,
 	connectionIssueUrl,
 } from "@/lib/oauth/authorize-errors";
-
-async function readRevokedToken(req: Request): Promise<string | null> {
-	// A revoke body is a single token. Bound this app-owned read so a public
-	// caller can't make the wrapper buffer a large body ahead of Better Auth's
-	// own handling; an over-cap body just skips the watermark bookkeeping (the
-	// cloned request still reaches the provider, which applies its own limits).
-	if (declaredBodyTooLarge(req, OAUTH_REVOKE_MAX_BYTES)) return null;
-	const contentType = req.headers.get("content-type") ?? "";
-	if (contentType.includes("application/json")) {
-		const body = (await req.json().catch(() => null)) as {
-			token?: unknown;
-		} | null;
-		return typeof body?.token === "string" && body.token ? body.token : null;
-	}
-
-	const raw = await req.text().catch(() => "");
-	const token = new URLSearchParams(raw).get("token");
-	return token || null;
-}
 
 /**
  * True when a person's browser is navigating to this URL, as opposed to a
@@ -68,8 +54,40 @@ const handler = async (req: Request) => {
 		req.method === "POST" && url.pathname.endsWith("/oauth2/revoke");
 	const isOAuthAuthorize = url.pathname.endsWith("/oauth2/authorize");
 
-	const authReq = isOAuthRevoke ? req.clone() : req;
-	const revokedToken = isOAuthRevoke ? await readRevokedToken(req) : null;
+	let authReq = req;
+	let revokedToken: string | null = null;
+	if (isOAuthRevoke) {
+		// Only tee a bounded body. Both the provider and the watermark
+		// read the same accepted bytes, including for chunked requests.
+		try {
+			const bytes = await readBodyBytes(req, OAUTH_REVOKE_MAX_BYTES);
+			authReq = new Request(req, { body: bytes.slice() });
+			// Better Auth accepts URL-encoded forms only, and keeps the last
+			// value of repeated keys. Refuse an ambiguous token altogether.
+			const type = req.headers
+				.get("content-type")
+				?.split(";")[0]
+				.trim()
+				.toLowerCase();
+			if (type === "application/x-www-form-urlencoded") {
+				const tokens = (await authReq.clone().formData()).getAll("token");
+				if (tokens.length > 1)
+					return Response.json({ error: "invalid_request" }, { status: 400 });
+				if (typeof tokens[0] === "string") {
+					revokedToken = stripAccessTokenAuthorizationScheme(tokens[0]);
+				}
+			}
+		} catch (error) {
+			// A declared oversize is refused before opening the stream.
+			if (!req.bodyUsed) await req.body?.cancel();
+			return Response.json(
+				{ error: "invalid_request" },
+				{
+					status: error instanceof ApiError ? error.status : 400,
+				},
+			);
+		}
+	}
 
 	let response: Response;
 	try {

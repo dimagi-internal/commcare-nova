@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { getMigrations } from "better-auth/db/migration";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createAuth } from "@/lib/auth";
+import { POST } from "@/app/api/auth/[...all]/route";
+import { OAUTH_REVOKE_MAX_BYTES } from "@/lib/apiError";
+import * as authModule from "@/lib/auth";
 import { runAuthAppMigrations } from "@/lib/auth/migrate";
 import { signSessionCookie } from "@/lib/auth/sessionCookie";
 import { authMigrateOptions } from "@/lib/auth-migrate-options";
+import * as connection from "@/lib/case-store/postgres/connection";
 import { setupPerTestDatabase } from "@/lib/case-store/sql/__tests__/perTestDatabase";
 import { MCP_RESOURCE_URL } from "@/lib/hostnames";
 
@@ -26,14 +29,17 @@ beforeEach(() => {
 	vi.stubEnv("BETTER_AUTH_SECRET", secret);
 	vi.stubEnv("BETTER_AUTH_URL", origin);
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
 
 type Tokens = { access_token: string; refresh_token: string };
 
 /** An MCP client signed in through the real authorize → consent → token
  * endpoints, holding its first refresh token. */
 async function signedInMcpClient() {
-	const auth = createAuth(database.pool);
+	const auth = authModule.createAuth(database.pool);
 	const client = await auth.api.registerOAuthClient({
 		body: {
 			client_name: "MCP client",
@@ -123,8 +129,63 @@ async function signedInMcpClient() {
 			refresh_token: refreshToken,
 			resource: MCP_RESOURCE_URL,
 		});
-	return { tokens, refresh };
+	return { auth, clientId: client.client_id, tokens, refresh };
 }
+
+it("revokes one refresh token and records its grant at the exact form byte limit", async () => {
+	const { auth, clientId, tokens } = await signedInMcpClient();
+	vi.spyOn(authModule, "getAuth").mockResolvedValue(auth);
+	vi.spyOn(connection, "getCaseStorePool").mockResolvedValue(database.pool);
+	const provider = vi.spyOn(auth, "handler");
+	const form = new URLSearchParams({
+		client_id: clientId,
+		token_type_hint: "refresh_token",
+		token: `Bearer ${tokens.refresh_token}`,
+		padding: "",
+	}).toString();
+	async function revoke(body: string, declared: boolean) {
+		const response = await POST(
+			new Request(`${origin}/api/auth/oauth2/revoke`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+					...(declared
+						? { "content-length": String(Buffer.byteLength(body)) }
+						: {}),
+				},
+				body,
+			}),
+		);
+		await response.body?.cancel();
+		return response.status;
+	}
+	const state = async () =>
+		(
+			await database.pool.query(
+				`SELECT t."userId", t."clientId", t.revoked IS NOT NULL AS revoked,
+				r."revokedAt" IS NOT NULL AS recorded
+		 FROM auth_oauth_refresh_token t
+		 LEFT JOIN auth_oauth_grant_revocation r USING ("userId", "clientId")`,
+			)
+		).rows;
+	const before = [
+		{ userId: "mcp-user", clientId, revoked: false, recorded: false },
+	];
+	expect(await state()).toEqual(before);
+	expect(await revoke(`token=other&${form}`, false)).toBe(400);
+	expect(
+		await revoke(form.padEnd(OAUTH_REVOKE_MAX_BYTES + 1, "x"), false),
+	).toBe(413);
+	expect(provider).not.toHaveBeenCalled();
+	expect(await state()).toEqual(before);
+	expect(await revoke(form.padEnd(OAUTH_REVOKE_MAX_BYTES, "x"), true)).toBe(
+		200,
+	);
+	expect(provider).toHaveBeenCalledOnce();
+	expect(await state()).toEqual([
+		{ userId: "mcp-user", clientId, revoked: true, recorded: true },
+	]);
+});
 
 it("a refresh the client sends twice returns the same tokens and keeps it signed in", async () => {
 	const { tokens, refresh } = await signedInMcpClient();
