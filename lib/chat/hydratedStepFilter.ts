@@ -83,21 +83,23 @@ export function countHydratedSteps(
  * The stateful per-chunk pass/drop decision — see the module doc. Pure of
  * stream machinery so the windowing rules are directly testable;
  * `createHydratedStepSkipFilter` is its TransformStream wrapper.
- * `getHydratedMessages` receives the id at the replay's first `start`.
+ * `getHydratedMessages` receives the id and seed offset at the first `start`.
  * The saved prefix and skip count must come from the same snapshot.
  */
 export function createHydratedStepWindow(
-	getHydratedMessages: (messageId: string | undefined) => readonly unknown[],
+	getHydratedMessages: (
+		messageId: string | undefined,
+		seedOffset: number,
+	) => readonly unknown[],
 ): (chunk: UIMessageChunk) => boolean {
 	let passing = false;
 	let seedOffset = 0;
 	let sawSeedOffset = false;
 	let skipTarget: number | null = null;
 	let streamStepsSeen = 0;
-	const skipped = createOpenPartTracker();
+	let parts = createOpenPartTracker();
 	let afterBoundary = false;
 	return (chunk) => {
-		if (passing) return true;
 		const type = (chunk as { type?: unknown }).type;
 		if (typeof type !== "string") return true;
 		if (type === SEED_STEPS_CHUNK_TYPE) {
@@ -123,6 +125,7 @@ export function createHydratedStepWindow(
 			return true;
 		}
 		if (type === "start") {
+			if (passing || skipTarget !== null) return true;
 			if (!sawSeedOffset) {
 				/* Pre-protocol stream (deploy window): no seed statement means
 				 * no barrier-persisted partial to collide with — replay all. */
@@ -132,39 +135,41 @@ export function createHydratedStepWindow(
 			const rawId = (chunk as { messageId?: unknown }).messageId;
 			const messageId = typeof rawId === "string" ? rawId : undefined;
 			skipTarget =
-				countHydratedSteps(getHydratedMessages(messageId), messageId) -
-				seedOffset;
+				countHydratedSteps(
+					getHydratedMessages(messageId, seedOffset),
+					messageId,
+				) - seedOffset;
 			if (skipTarget <= 0) passing = true;
 			return true;
 		}
 		if (type === "start-step") {
-			if (skipTarget === null) {
-				/* A step with no preceding `start` — not a shape the route
-				 * writes. Replay everything rather than guess a window. */
-				passing = true;
-				return true;
-			}
+			parts = createOpenPartTracker();
+			afterBoundary = false;
 			streamStepsSeen += 1;
-			if (streamStepsSeen > skipTarget) {
-				passing = true;
-				return true;
-			}
-			return false;
+			// With no start we cannot identify a saved prefix. Replay all.
+			passing = skipTarget === null || streamStepsSeen > skipTarget;
+			return passing;
 		}
-		if (streamStepsSeen === skipTarget) {
-			if (type === "finish-step") {
-				afterBoundary = true;
-				passing = !skipped.hasOpenParts();
-			} else if (afterBoundary && !skipped.isLateClosure(chunk)) {
+		if (afterBoundary && type !== "finish-step") {
+			if (parts.isLateClosure(chunk)) {
+				// Workflow inserts a synthetic start before a late end.
+				// The SDK still has the original part open by ID.
+				if (type === "text-start" || type === "reasoning-start") return false;
+			} else if (streamStepsSeen === skipTarget) {
 				// The first genuinely new part can be a standalone notice.
 				passing = true;
-				return true;
+				afterBoundary = false;
 			}
-			skipped.observe(chunk);
 		}
-		/* Content of an already-hydrated step (part opens/deltas/closes,
-		 * `finish-step`, tool chunks): the seeded message holds it. */
-		return false;
+		parts.observe(chunk);
+		if (type === "finish-step") {
+			afterBoundary = parts.hasOpenParts();
+			if (streamStepsSeen === skipTarget && !afterBoundary) {
+				passing = true;
+				return false;
+			}
+		}
+		return passing;
 	};
 }
 
@@ -176,7 +181,10 @@ export function createHydratedStepWindow(
 export function createHydratedStepSkipFilter<
 	Chunk extends UIMessageChunk = UIMessageChunk,
 >(
-	getHydratedMessages: (messageId: string | undefined) => readonly unknown[],
+	getHydratedMessages: (
+		messageId: string | undefined,
+		seedOffset: number,
+	) => readonly unknown[],
 ): TransformStream<Chunk, Chunk> {
 	const passes = createHydratedStepWindow(getHydratedMessages);
 	return new TransformStream<Chunk, Chunk>({

@@ -71,66 +71,121 @@ const saved: UIMessage = {
 	],
 };
 
-it("keeps late retry closures with the saved inputs and still shows the new answer and notice", async () => {
-	const interrupted: UIMessage = {
+it.each(["before", "after"] as const)(
+	"resumes a legacy retry saved %s cleanup and still shows the answer and notice",
+	async (when) => {
+		const interrupted: UIMessage = {
+			id: "assistant",
+			role: "assistant",
+			parts: [
+				{ type: "step-start" },
+				{ type: "text", text: "Checking", state: "done" },
+				{ type: "reasoning", id: "r", text: "Looking", state: "done" },
+				{
+					type: "tool-getLanguages",
+					toolCallId: "partial",
+					state: "output-error",
+					input: undefined,
+					errorText: "Interrupted",
+				},
+			],
+		};
+		const pending: UIMessage = {
+			...interrupted,
+			parts: [
+				{ type: "step-start" },
+				{ type: "text", text: "Checking", state: "streaming" },
+				{ type: "reasoning", id: "r", text: "Looking", state: "streaming" },
+				{
+					type: "tool-getLanguages",
+					toolCallId: "partial",
+					state: "input-streaming",
+					input: undefined,
+				},
+			],
+		};
+		const chat = coldChat(
+			[when === "before" ? pending : interrupted],
+			async () =>
+				response(
+					{ type: "data-seed-steps", data: { steps: 0 }, transient: true },
+					{ type: "start", messageId: interrupted.id },
+					{ type: "start-step" },
+					{ type: "text-start", id: "text" },
+					{ type: "text-delta", id: "text", delta: "Checking" },
+					{ type: "reasoning-start", id: "r" },
+					{ type: "reasoning-delta", id: "r", delta: "Looking" },
+					{
+						type: "tool-input-start",
+						toolName: "getLanguages",
+						toolCallId: "partial",
+					},
+					// Older logs included the provider's step boundary before retry cleanup.
+					{ type: "finish-step" },
+					{ type: "text-end", id: "text" },
+					{ type: "reasoning-end", id: "r" },
+					{
+						type: "tool-output-error",
+						toolCallId: "partial",
+						errorText: "Interrupted",
+					},
+					{ type: "finish-step" },
+					{ type: "start-step" },
+					...text("The retry worked."),
+					{ type: "finish-step" },
+					...text("Work is pending."),
+				),
+		);
+		try {
+			await chat.resumeStream();
+			expect(chat.error).toBeUndefined();
+			expect(chat.messages).toEqual([
+				{
+					...interrupted,
+					parts: [
+						...interrupted.parts,
+						{ type: "step-start" },
+						{ type: "text", text: "The retry worked.", state: "done" },
+						{ type: "text", text: "Work is pending.", state: "done" },
+					],
+				},
+			]);
+		} finally {
+			await chat.stop();
+		}
+	},
+);
+
+it("leaves a pending part from an earlier stream in the prefix", async () => {
+	const original: UIMessage = {
 		id: "assistant",
 		role: "assistant",
 		parts: [
 			{ type: "step-start" },
-			{ type: "text", text: "Checking", state: "done" },
-			{ type: "reasoning", id: "r", text: "Looking", state: "done" },
 			{
-				type: "tool-getLanguages",
-				toolCallId: "partial",
-				state: "output-error",
-				input: undefined,
-				errorText: "Interrupted",
+				type: "tool-askQuestions",
+				toolCallId: "earlier",
+				state: "input-available",
+				input: {},
 			},
 		],
 	};
-	const chat = coldChat([interrupted], async () =>
+	const chat = coldChat([original], async () =>
 		response(
-			{ type: "data-seed-steps", data: { steps: 0 }, transient: true },
-			{ type: "start", messageId: interrupted.id },
+			{ type: "data-seed-steps", data: { steps: 1 }, transient: true },
+			{ type: "start", messageId: original.id },
 			{ type: "start-step" },
-			{ type: "text-start", id: "text" },
-			{ type: "text-delta", id: "text", delta: "Checking" },
-			{ type: "reasoning-start", id: "r" },
-			{ type: "reasoning-delta", id: "r", delta: "Looking" },
-			{
-				type: "tool-input-start",
-				toolName: "getLanguages",
-				toolCallId: "partial",
-			},
-			// Older logs included the provider's step boundary before retry cleanup.
+			...text("Continuing"),
 			{ type: "finish-step" },
-			{ type: "text-end", id: "text" },
-			{ type: "reasoning-end", id: "r" },
-			{
-				type: "tool-output-error",
-				toolCallId: "partial",
-				errorText: "Interrupted",
-			},
-			{ type: "finish-step" },
-			{ type: "start-step" },
-			...text("The retry worked."),
-			{ type: "finish-step" },
-			...text("Work is pending."),
 		),
 	);
 	try {
 		await chat.resumeStream();
 		expect(chat.error).toBeUndefined();
-		expect(chat.messages).toEqual([
-			{
-				...interrupted,
-				parts: [
-					...interrupted.parts,
-					{ type: "step-start" },
-					{ type: "text", text: "The retry worked.", state: "done" },
-					{ type: "text", text: "Work is pending.", state: "done" },
-				],
-			},
+		expect(chat.messages[0].parts).toEqual([
+			...original.parts,
+			{ type: "step-start" },
+			{ type: "text", text: "Continuing", state: "done" },
 		]);
 	} finally {
 		await chat.stop();

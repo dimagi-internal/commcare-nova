@@ -24,7 +24,10 @@
 import type { WorkflowChatTransportOptions } from "@ai-sdk/workflow";
 import { WorkflowChatTransport } from "@ai-sdk/workflow";
 import type { UIMessage, UIMessageChunk } from "ai";
-import { createHydratedStepSkipFilter } from "./hydratedStepFilter";
+import {
+	countHydratedSteps,
+	createHydratedStepSkipFilter,
+} from "./hydratedStepFilter";
 import {
 	type InputRoundReconciliation,
 	inputRoundReconciliationSchema,
@@ -56,6 +59,32 @@ type ReplayStart<M extends UIMessage> = {
 	signal?: AbortSignal;
 	seed?: M;
 };
+
+/** A legacy step boundary could precede retry cleanup. Rebuild that
+ * entire step from its opens if the snapshot still holds pending parts.
+ * A step from a previous stream is never available to replay here. */
+function completedPrefix<M extends UIMessage>(
+	message: M,
+	seedOffset: number,
+): M {
+	const start = message.parts.findLastIndex(
+		(part) => part.type === "step-start",
+	);
+	if (start < 0) return message;
+	const pending = message.parts
+		.slice(start + 1)
+		.some(
+			(part) =>
+				"state" in part &&
+				(part.state === "streaming" ||
+					part.state === "input-streaming" ||
+					part.state === "input-available" ||
+					(part.state === "output-available" && part.preliminary)),
+		);
+	if (!pending || countHydratedSteps([message], message.id) <= seedOffset)
+		return message;
+	return { ...message, parts: message.parts.slice(0, start) };
+}
 
 /** Run after the workflow transport has consumed terminal framing, so a
  * refused request is not mistaken for a broken connection and reconnected.
@@ -159,12 +188,14 @@ export class NovaChatTransport<
 		const stream = await super.reconnectToStream(options);
 		if (!stream) return stream;
 		return stream.pipeThrough(sourceRejectionFilter()).pipeThrough(
-			createHydratedStepSkipFilter<UIMessageChunk>((messageId) => {
+			createHydratedStepSkipFilter<UIMessageChunk>((messageId, seedOffset) => {
 				const messages = barrier ?? this.hydratedMessages();
-				replay.seed = messages.find(
+				const message = messages.find(
 					(message) => message.role === "assistant" && message.id === messageId,
 				);
-				return messages;
+				if (!message) return [];
+				replay.seed = completedPrefix(message, seedOffset);
+				return [replay.seed];
 			}),
 		);
 	}
