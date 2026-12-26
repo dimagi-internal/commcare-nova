@@ -27,7 +27,7 @@
 		"postinstall": "node scripts/harden-agent-react-devtools.mjs && node scripts/fix-yazl-descriptors.mjs",
 		"predev": "node scripts/check-node.mjs && npm run build:xpath-worker && npm run build:office-parser",
 		"dev": "npm run db:dev && NEXT_TELEMETRY_DISABLED=1 next dev",
-		"db:dev": "docker compose up -d --wait && NOVA_DB_LOCAL_URL=postgres://nova:nova@localhost:5432/nova_cases?sslmode=disable npm run db:migrate",
+		"db:dev": "docker compose up -d --wait && NOVA_DB_LOCAL_URL=postgres://nova:nova@127.0.0.1:5432/nova_cases?sslmode=disable npm run db:migrate",
 		"db:migrate": "NOVA_DB_WORKLOAD=migration tsx --conditions=react-server scripts/migrate.ts",
 		"db:dev:down": "docker compose down",
 		"verify:java-pattern-runtime": "node scripts/java-pattern-runtime/verify.mjs",

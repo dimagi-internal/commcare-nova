@@ -29,7 +29,10 @@ services:
       POSTGRES_PASSWORD: nova
       POSTGRES_DB: nova_cases
     ports:
-      - "5432:5432"
+      # The fixed development credentials and persistent data stay on the local host.
+      - target: 5432
+        published: "5432"
+        host_ip: 127.0.0.1
     volumes:
       # Postgres 18+ stores data in a major-version subdirectory, so the
       # mount point is `/var/lib/postgresql` (NOT `/.../data` — pg18 rejects a
