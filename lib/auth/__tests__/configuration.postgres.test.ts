@@ -25,6 +25,40 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 
+it("admits ten Google callbacks per client in a minute, then reopens after the window", async () => {
+	const auth = createAuth(database.pool);
+	// Enable the production limiter in test mode, keeping its rules and storage.
+	(await auth.$context).rateLimit.enabled = true;
+	async function callback(ip: string) {
+		// No state or code. An admitted callback follows Better Auth's
+		// incomplete sign-in redirect without ever contacting Google.
+		const response = await auth.handler(
+			new Request(`${origin}/api/auth/callback/google`, {
+				headers: { "x-nova-client-ip": ip },
+			}),
+		);
+		await response.body?.cancel();
+		return response.status;
+	}
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		const start = Date.now();
+		const ip = "192.0.2.4";
+		for (let i = 0; i < 10; i++) expect(await callback(ip)).toBe(302);
+		expect(await callback(ip)).toBe(429);
+		expect(
+			(await database.pool.query("SELECT count FROM auth_rate_limit")).rows,
+		).toEqual([{ count: 10 }]);
+		expect(await callback("192.0.2.5")).toBe(302);
+		vi.setSystemTime(start + 59_999);
+		expect(await callback(ip)).toBe(429);
+		vi.setSystemTime(start + 60_000);
+		expect(await callback(ip)).toBe(302);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 it("retries a failed pool acquisition and shares the recovered auth instance", async () => {
 	vi.resetModules();
 	const connection = await import("@/lib/case-store/postgres/connection");

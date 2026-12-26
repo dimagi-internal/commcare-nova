@@ -410,7 +410,9 @@ export function createAuth(
 			storage: "database",
 			modelName: AUTH_TABLE_NAMES.rateLimit,
 			customRules: {
-				"/api/auth/callback/:path": { window: 60, max: 10 },
+				// Rules match base-relative paths. A named router parameter
+				// isn't a wildcard in the rate limiter.
+				"/callback/*": { window: 60, max: 10 },
 				/* Per-IP cap on the MCP route. The rule key is the path
 				 * after Better Auth strips its `/api/auth` basePath
 				 * (`normalizePathname` in
