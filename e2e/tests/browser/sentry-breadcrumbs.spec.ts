@@ -34,6 +34,10 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 			.getByRole("button", { name: "Preview private-file.jpg" })
 			.click();
 		await page.getByRole("textbox").press("a");
+		await page.evaluate(() => {
+			history.pushState({}, "", "/build/app/module/cases/private-navigation");
+			history.pushState({}, "", "/build/app/module/results");
+		});
 		const crumbs = await page.evaluate(() => window.sentryBreadcrumbs.read());
 		expect(crumbs).toEqual(
 			expect.arrayContaining([
@@ -50,6 +54,8 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 		expect(JSON.stringify(crumbs)).not.toContain("private-");
 		const spans = await page.evaluate(() => window.sentryBreadcrumbs.measure());
 		expect(spans).toContain("synthetic measurement");
+		expect(spans).toContain("synthetic diagnostic");
+		expect(spans).toContain("Case detail");
 		expect(spans).toContain("browser.web_vital.lcp.size");
 		expect(spans).toContain("4567");
 		expect(spans).not.toContain("private-");
@@ -63,6 +69,46 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 		}
 	}
 });
+
+for (const phase of ["load", "navigation"] as const) {
+	test(`Replay keeps case addresses off the wire on ${phase}`, async ({
+		page,
+	}) => {
+		const peer = await componentPeer(
+			"e2e/lib/sentry-replay-client.ts",
+			[],
+			{},
+			{ "process.env": "{}" },
+		);
+		try {
+			const address = "/build/app/module/cases/private-123%2F456";
+			if (phase === "load") {
+				await page.addInitScript(
+					(url) => history.replaceState({}, "", url),
+					address,
+				);
+			}
+			await page.goto(peer.origin);
+			if (phase === "navigation") {
+				await page.evaluate((url) => {
+					history.pushState({}, "", url);
+					history.pushState({}, "", "/build/app/module/results");
+				}, address);
+			}
+			await page.getByRole("checkbox").check();
+			const recording = await page.evaluate(() => window.sentryReplay.read());
+			expect(recording).toBe("");
+		} finally {
+			try {
+				await page.evaluate(async () => {
+					await window.sentryReplay?.close();
+				});
+			} finally {
+				await peer.close();
+			}
+		}
+	});
+}
 
 test("Replay keeps the page layout without DOM case identifiers, reference text or rich editor content", async ({
 	page,

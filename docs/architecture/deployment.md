@@ -400,6 +400,13 @@ without their contents or destinations. A link can hold a value from a
 case or form. When adding a control that puts private text in a new attribute,
 include it in the Replay policy and check both initial and changed values.
 
+Case detail links also put the case ID in the browser address. A recording can
+contain that address in its compressed snapshot and its navigation history.
+When the browser opens a case, Nova drops the affected Replay segment and the
+rest of that page's recording. Loading a new document starts the check again.
+Error reports and performance measurements continue with case addresses
+removed from navigation breadcrumbs, page and referrer fields and spans.
+
 Server `log.error` and `log.critical` preserve the original thrown value for
 Sentry exception grouping and attach the SDK's returned event ID to the Cloud
 Logging record as `labels.sentryEventId`. Search Cloud Logging by that exact ID

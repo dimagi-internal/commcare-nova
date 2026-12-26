@@ -105,6 +105,10 @@ assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow
   category and node identity in place of its selector. The
   [Chromium cases](../../e2e/tests/browser/sentry-breadcrumbs.spec.ts) exercise error breadcrumbs
   and synthetic measurement spans with reporting disabled and collect Replay in memory.
+  A direct visit or navigation to a case exposes its address in the recording and its metadata.
+  The [event processor](https://docs.sentry.io/platforms/javascript/enriching-events/event-processors/)
+  rejects those together, including later recording segments in the same page. DOM masking alone
+  cannot edit the recorder's initial URL. See the [SDK privacy options](https://docs.sentry.io/platforms/javascript/session-replay/privacy/).
 - The standalone probe boots the generated instrumentation with a local transport. It checks release and
   frame identity, preserves diagnostic fields, and refuses synthetic cookies and identifying header and
   query values in captured events. The full Linux image check belongs to PR CI.

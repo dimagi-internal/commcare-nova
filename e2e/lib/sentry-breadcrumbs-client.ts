@@ -24,6 +24,7 @@ const api = {
 				name: "synthetic measurement",
 				op: "ui.webvital.lcp",
 				attributes: {
+					"url.full": "https://example.test/build/app/module/cases/private-id",
 					"browser.web_vital.inp.target": "input#private-id",
 					"browser.web_vital.lcp.element": "button[title=private-name]",
 					"browser.web_vital.lcp.id": "private-id",
@@ -32,6 +33,21 @@ const api = {
 					"browser.web_vital.lcp.size": 4567,
 				},
 			}).end();
+			Sentry.startInactiveSpan({
+				name: "/build/app/module/cases/private-id",
+				op: "navigation",
+			}).end();
+			Sentry.captureEvent({
+				message: "synthetic diagnostic",
+				transaction: "/build/app/module/cases/private-id",
+				request: {
+					url: "https://example.test/build/app/module/cases/private-request",
+					headers: {
+						Referer:
+							"https://example.test/build/app/module/cases/private-referrer",
+					},
+				},
+			});
 			await client.flush();
 			return JSON.stringify(envelopes);
 		} finally {

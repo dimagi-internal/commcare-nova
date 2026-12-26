@@ -1,5 +1,8 @@
 import * as Sentry from "@sentry/nextjs";
-import { browserReplayPrivacy } from "../../sentry.dataCollection";
+import {
+	browserReplayPrivacy,
+	caseReplayGuard,
+} from "../../sentry.dataCollection";
 
 // Use a fresh client and an in-memory transport. The real recorder writes
 // uncompressed segments so the test can inspect both snapshots and edits.
@@ -30,11 +33,13 @@ const replay = Sentry.replayIntegration({
 Sentry.init({
 	dsn: "https://local@localhost/1",
 	defaultIntegrations: false,
-	integrations: [replay],
+	integrations: [caseReplayGuard(), replay],
 	replaysSessionSampleRate: 1,
 	transport: () => ({
 		send(envelope) {
 			for (const [header, payload] of envelope[1]) {
+				if (header.type === "replay_event")
+					recordings.push(JSON.stringify(payload));
 				if (header.type === "replay_recording" && typeof payload === "string")
 					recordings.push(payload);
 			}

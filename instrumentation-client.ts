@@ -4,7 +4,11 @@
 
 import * as Sentry from "@sentry/nextjs";
 import { SENTRY_TUNNEL_PATH } from "./lib/hostnames";
-import { browserReplayPrivacy } from "./sentry.dataCollection";
+import {
+	browserReplayPrivacy,
+	caseReplayGuard,
+	includesCaseAddress,
+} from "./sentry.dataCollection";
 
 Sentry.init({
 	tunnel: { path: SENTRY_TUNNEL_PATH },
@@ -26,11 +30,18 @@ Sentry.init({
 		Sentry.breadcrumbsIntegration({
 			dom: { maskAttribute: () => "[Filtered]" },
 		}),
+		caseReplayGuard(),
 		Sentry.replayIntegration(browserReplayPrivacy),
 	],
 	// The SDK copies the nearest component annotation separately from
 	// its masked path.
 	beforeBreadcrumb(crumb) {
+		if (
+			includesCaseAddress(crumb.data?.from) ||
+			includesCaseAddress(crumb.data?.to) ||
+			includesCaseAddress(crumb.data?.url)
+		)
+			return null;
 		if (
 			!crumb.data ||
 			(crumb.category !== "ui.click" && crumb.category !== "ui.input")
@@ -39,11 +50,25 @@ Sentry.init({
 		const { "ui.component_name": _annotation, ...data } = crumb.data;
 		return { ...crumb, data };
 	},
+	beforeSend(event) {
+		// Keep the error when a page or its referrer names an open case.
+		if (includesCaseAddress(event.request?.url)) delete event.request?.url;
+		if (includesCaseAddress(event.transaction)) delete event.transaction;
+		const headers = event.request?.headers;
+		if (headers) {
+			for (const name of Object.keys(headers)) {
+				if (includesCaseAddress(headers[name])) delete headers[name];
+			}
+		}
+		return event;
+	},
 	// Streamed Web Vitals build their own DOM selectors. Keep timings and
 	// sizes without the HTML attributes, element IDs or resource addresses.
 	beforeSendSpan(span) {
+		if (includesCaseAddress(span.name)) span.name = "Case detail";
 		for (const key of Object.keys(span.attributes)) {
 			if (
+				includesCaseAddress(span.attributes[key]) ||
 				key === "browser.web_vital.inp.target" ||
 				key === "browser.web_vital.lcp.element" ||
 				key === "browser.web_vital.lcp.id" ||

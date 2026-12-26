@@ -1,7 +1,38 @@
 import type {
 	ExhaustiveDataCollection,
 	replayIntegration,
+	Event as SentryEvent,
 } from "@sentry/nextjs";
+
+/** The builder represents an open case as a URL segment. Case IDs are
+ * arbitrary text, including percent-encoded slashes and spaces. */
+export function includesCaseAddress(value: unknown): boolean {
+	return (
+		typeof value === "string" &&
+		value.includes("/cases/") &&
+		/\/build\/[^/?#]+\/[^/?#]+\/cases\/[^/?#]/.test(value)
+	);
+}
+
+/** The recorder's initial URL is inside the compressed DOM snapshot.
+ * A Replay processor can reject that recording together with its metadata.
+ * Later segments depend on the missing snapshot, so keep the guard for
+ * this document. A new document creates a fresh integration. */
+export function caseReplayGuard() {
+	let visited =
+		typeof window !== "undefined" && includesCaseAddress(window.location.href);
+	return {
+		name: "NovaCaseReplayGuard",
+		processEvent(event: SentryEvent) {
+			if (event.type !== "replay_event") return event;
+			visited ||=
+				includesCaseAddress(window.location.href) ||
+				!("urls" in event && Array.isArray(event.urls)) ||
+				event.urls.some(includesCaseAddress);
+			return visited ? null : event;
+		},
+	};
+}
 
 /** Replay records a separate DOM snapshot and its own interaction paths.
  * Keep the SDK's three default masks when supplying additional attribute
