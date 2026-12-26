@@ -8,5 +8,12 @@
 	},
 	"devDependencies": {
 		"esbuild": "0.28.2"
+	},
+	"overrides": {
+		"@actions/artifact@6.2.1": {
+			"archiver-utils@5.0.2": {
+				"glob": "14.0.9"
+			}
+		}
 	}
 }
