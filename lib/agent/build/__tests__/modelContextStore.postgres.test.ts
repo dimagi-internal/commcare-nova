@@ -117,11 +117,11 @@ beforeEach(async () => {
 	});
 });
 
-it.each(["holder", "membership", "month", "aborted", "deletion"])(
+it.each(["holder", "membership", "month", "aborted", "deletion", "app-expiry"])(
 	"accounts an admitted response exactly once after %s changes, without supplying stale actions",
 	async (change) => {
 		let appId: string | undefined;
-		if (change === "deletion") {
+		if (change === "deletion" || change === "app-expiry") {
 			appId = await h.seedApp({
 				id: crypto.randomUUID(),
 				owner: ACTOR,
@@ -162,11 +162,11 @@ it.each(["holder", "membership", "month", "aborted", "deletion"])(
 					.query("UPDATE auth_member SET role='viewer' WHERE \"userId\"=$1", [
 						ACTOR,
 					]);
-			if (change === "month") {
+			if (change === "month" || change === "app-expiry") {
 				vi.useFakeTimers({ toFake: ["Date"] });
 				vi.setSystemTime(new Date(Date.now() + 40 * 86400_000));
 			}
-			if (appId)
+			if (appId && change === "deletion")
 				await h
 					.db()
 					.updateTable("apps")
@@ -186,15 +186,11 @@ it.each(["holder", "membership", "month", "aborted", "deletion"])(
 			// after the usage write. Neither can append expired response content.
 			for (let attempt = 0; attempt < 2; attempt++) {
 				const completionResult = completeDesignModelStep(response);
-				if (change === "aborted") expect(await completionResult).toBeNull();
-				else
+				if (change === "deletion" || change === "membership")
 					await expect(completionResult).rejects.toBeInstanceOf(
-						change === "deletion"
-							? AppUnavailableError
-							: change === "membership"
-								? CommitReauthError
-								: RunHolderLostError,
+						change === "deletion" ? AppUnavailableError : CommitReauthError,
 					);
+				else expect(await completionResult).toBeNull();
 			}
 			const rows = await storedRows(opened.id);
 			expect(rows.items).toEqual([]);
@@ -233,7 +229,7 @@ it.each(["holder", "membership", "month", "aborted", "deletion"])(
 				{ user_id: ACTOR, period, input_tokens: "12", output_tokens: "4" },
 			]);
 		} finally {
-			if (change === "month") vi.useRealTimers();
+			if (change === "month" || change === "app-expiry") vi.useRealTimers();
 		}
 	},
 );

@@ -722,7 +722,8 @@ export async function completeDesignModelStep(args: {
 	// that call. Return it from the transaction and propagate it only after
 	// the accounting evidence has committed, without storing the response.
 	const result = await withAppTx(async (tx) => {
-		let denied: RunHolderLostError | CommitReauthError | null = null;
+		let denied: CommitReauthError | null = null;
+		let live = !args.accountingOnly;
 		try {
 			await authorize(tx, args.designSessionId, args.authority);
 		} catch (error) {
@@ -733,7 +734,11 @@ export async function completeDesignModelStep(args: {
 				)
 			)
 				throw error;
-			denied = error;
+			live = false;
+			// An expired lease can still have this exact holder. Keep the
+			// non-live result so the route's nonce-checked failure settlement
+			// can distinguish expiry from an actual successor.
+			if (error instanceof CommitReauthError) denied = error;
 		}
 		const context = await tx
 			.selectFrom("design_model_contexts")
@@ -790,7 +795,7 @@ export async function completeDesignModelStep(args: {
 			)
 			.orderBy("generation", "desc")
 			.executeTakeFirstOrThrow();
-		const live = !args.accountingOnly && !denied && latest.id === context.id;
+		live &&= latest.id === context.id;
 		const replayItems = await tx
 			.selectFrom("design_model_context_items")
 			.select(["append_index", "item_digest"])

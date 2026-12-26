@@ -15,8 +15,9 @@ changes are valid. CommCare wire details belong in `lib/commcare`.
   adding new input or making another model request. `build/modelContextStore.ts`
   owns that append-only history and its compatibility checks. If the app
   is deleted or the run loses authority during a provider call, completion
-  commits the reported usage once and then propagates the access or holder
-  refusal. The response supplies no further messages or actions.
+  commits the reported usage once and then propagates any access refusal.
+  An expired lease still goes through exact-holder settlement. The response
+  supplies no further messages or actions.
 - `build/authoringSession.ts` supplies a private workspace during construction.
   `saveWork` creates the app from its first complete workflow, then commits later
   checkpoints through the same kernel. Read `change-set/CLAUDE.md` for authority,
