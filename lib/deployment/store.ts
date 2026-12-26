@@ -94,6 +94,7 @@ import {
 	journalLookupJsonOperation,
 	type LookupJsonDestinationKey,
 	type LookupJsonDispatch,
+	type LookupJsonDispatchGrant,
 	type LookupJsonJournalEntry,
 	type LookupJsonRewriteRequest,
 	type LookupJsonSettlement,
@@ -4495,8 +4496,10 @@ export function dispatchLookupJsonWrite(
 	key: LookupJsonDestinationKey,
 	operationId: string,
 	writeIds: readonly string[],
+	authorize?: LookupJsonDispatchGrant,
 ): Promise<LookupJsonDispatch> {
 	return withAppTx(async (tx) => {
+		await authorize?.(tx);
 		const dispatch = await dispatchLookupJsonOperation(
 			tx,
 			key,
@@ -4507,7 +4510,7 @@ export function dispatchLookupJsonWrite(
 			await tx
 				.updateTable("hq_remote_writes")
 				.set({
-					held_until: sql<Date>`greatest(held_until, now() + make_interval(secs => ${REMOTE_WRITE_HOLD_SECONDS["lookup-json"]}))`,
+					held_until: sql<Date>`greatest(held_until, clock_timestamp() + make_interval(secs => ${REMOTE_WRITE_HOLD_SECONDS["lookup-json"]}))`,
 				})
 				.where(sql<SqlBool>`id = ANY(${sql.val(writeIds)}::uuid[])`)
 				.where("settled_at", "is", null)

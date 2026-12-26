@@ -13,6 +13,7 @@ import { Client } from "pg";
 import { v7 } from "uuid";
 import { describe, expect, it } from "vitest";
 import { installationCredential } from "@/__tests__/helpers/installationCredential";
+import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import type { ProjectDataGrant } from "@/lib/auth/dataGrant";
 import { inlineWorkbookReceipts } from "@/lib/commcare/lookup/workbookReceipt";
@@ -1084,19 +1085,31 @@ it("starts a JSON lookup write's holds again as it leaves, and settles one whose
 	}
 	expect(await openWrites()).toBe(writeIds.length);
 
-	/* The publisher stalls past the hold before the request leaves: nothing
-	 * goes, and the request and its remote writes are settled as not sent. */
-	await h
-		.db()
-		.updateTable("lookup_json_operations")
-		.set({
-			admitted_at: sql`now() - make_interval(secs => ${LOOKUP_JSON_HOLD_MS / 1000 + 60})`,
-		})
-		.where("id", "=", operationId)
-		.execute();
-	expect(await dispatchLookupJsonWrite(key, operationId, writeIds)).toBe(
-		"expired",
+	/* Simulate the last grant waiting past the hold. It was still open
+	 * at transaction start, but a dispatch must check the current time
+	 * after the grant lock, then close both holds without sending. */
+	const dispatch = await whileBlocked(
+		h,
+		(pg) =>
+			pg.query("SELECT id FROM auth_user WHERE id=$1 FOR UPDATE", [OWNER]),
+		() =>
+			dispatchLookupJsonWrite(key, operationId, writeIds, async (tx) => {
+				await sql`SELECT id FROM auth_user WHERE id=${OWNER} FOR SHARE`.execute(
+					tx,
+				);
+			}),
+		async (_, pg) => {
+			await pg.query(
+				`UPDATE lookup_json_operations
+				 SET admitted_at=date_trunc('milliseconds', clock_timestamp()) - make_interval(secs => $1)
+				 WHERE id=$2`,
+				[LOOKUP_JSON_HOLD_MS / 1000, operationId],
+			);
+		},
+		undefined,
+		"COMMIT",
 	);
+	expect(dispatch).toBe("expired");
 	const expired = await state();
 	expect(expired.operation.state).toBe("not-applied");
 	for (const write of expired.writes) expect(write.settled_at).not.toBeNull();

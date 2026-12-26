@@ -58,3 +58,39 @@ it("charges the permission read to the journaled HQ write deadline", async () =>
 		vi.useRealTimers();
 	}
 });
+
+it("keeps a write unsent if the deadline passes during the final grant check", async () => {
+	vi.useFakeTimers();
+	try {
+		vi.mocked(checkHqLookupJsonWrite).mockResolvedValueOnce("confirmed");
+		const before = vi.mocked(createHqLookupTableJson).mock.calls.length;
+		const port = hqLookupJsonPort(
+			{
+				username: "worker@example.org",
+				apiKey: "fixture-key",
+				server: "production",
+			},
+			"clinic",
+			1,
+			undefined,
+			0,
+			() =>
+				new Promise<void>((resolve) =>
+					setTimeout(resolve, HQ_LOOKUP_JSON_WRITE_DEADLINE_MS + 1),
+				),
+		);
+		const settled = port.createTable({
+			tag: "types",
+			fields: [],
+			itemAttributes: [],
+		});
+		await vi.advanceTimersByTimeAsync(HQ_LOOKUP_JSON_WRITE_DEADLINE_MS + 1);
+		await expect(settled).resolves.toEqual({
+			kind: "not-applied",
+			error: { success: false, status: 503, cause: "timeout" },
+		});
+		expect(createHqLookupTableJson).toHaveBeenCalledTimes(before);
+	} finally {
+		vi.useRealTimers();
+	}
+});

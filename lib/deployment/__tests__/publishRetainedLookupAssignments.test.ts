@@ -13,6 +13,7 @@ import {
 	type HqLookupTable,
 	uploadLookupTableWorkbook,
 } from "@/lib/commcare/hq/lookupTables";
+import { withAppTx } from "@/lib/db/pg";
 import type { LookupTableId } from "@/lib/domain/lookupIds";
 import type { LookupJsonJournal } from "../lookupJsonExecutor";
 import type {
@@ -85,9 +86,11 @@ function journalOf(
 			operationId: "operation",
 			writeIds: ["remote-write"],
 		}),
-		dispatch: async () => {
+		dispatch: async (_operationId, _writeIds, authorize) => {
 			recorded.push("dispatch");
-			return answers(++calls);
+			const answer = answers(++calls);
+			if (authorize) await withAppTx(authorize);
+			return answer;
 		},
 		settle: async (_operationId, settlement) => {
 			recorded.push(`settle:${settlement.kind}`);
@@ -99,6 +102,7 @@ function journalOf(
 function writerOver(
 	journal: LookupJsonJournal,
 	authorize: () => Promise<void> = async () => {},
+	cancel?: AbortSignal,
 ) {
 	return retainedLookupAssignmentWriter({
 		creds: { username: "publisher", apiKey: "key" } as CommCareCredentials,
@@ -110,6 +114,7 @@ function writerOver(
 		},
 		desired: { definition: {} as never, rows: [] },
 		authorize,
+		cancel,
 		change: {
 			directoryDigest: "directory",
 			rows: [],
@@ -168,6 +173,24 @@ it("settles a workbook as unsent when the connection ended before the ownership 
 	await expect(
 		writer.updateAssignments(NATIVE, DESTINATION, async () => null, {}),
 	).rejects.toBe(lost);
+	expect(uploadLookupTableWorkbook).not.toHaveBeenCalled();
+	expect(recorded).toEqual(["dispatch", "settle:not-applied"]);
+});
+
+it("settles the unsent workbook if the wave ends during its dispatch grant", async () => {
+	ownershipReads(0);
+	const recorded: Recorded = [];
+	const cancel = new AbortController();
+	const writer = writerOver(
+		journalOf(recorded, () => "sending"),
+		async () => {
+			if (recorded.includes("dispatch")) cancel.abort();
+		},
+		cancel.signal,
+	);
+	await expect(
+		writer.updateAssignments(NATIVE, DESTINATION, async () => null, {}),
+	).resolves.toEqual({ writes: 0, stop: { kind: "checkpoint" } });
 	expect(uploadLookupTableWorkbook).not.toHaveBeenCalled();
 	expect(recorded).toEqual(["dispatch", "settle:not-applied"]);
 });

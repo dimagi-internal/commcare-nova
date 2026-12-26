@@ -130,6 +130,7 @@ import {
 	accessLostWhilePublishing,
 	appDeletedWhilePublishing,
 	DeploymentAppDeletedError,
+	DeploymentCredentialInactiveError,
 	DeploymentEndedError,
 	DeploymentError,
 	deploymentNotFound,
@@ -2921,7 +2922,26 @@ export async function publishAppToHq(
 			 * deployment is answered what it sent and nothing of the record
 			 * (`landedRecord` null), and no media goes, since its admission
 			 * needs `edit`. */
-			const landedRecord = imported.deployment;
+			let landedRecord = imported.deployment;
+			function mediaStopWarning(error: unknown): string {
+				if (error instanceof HqConnectionChangedError)
+					return MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING;
+				if (error instanceof DeploymentCredentialInactiveError) {
+					// The client lost its Nova grant after admission. It can
+					// learn what its upload sent, but no more about the Project.
+					landedRecord = null;
+					return "CommCare HQ received the app, but this client lost access before Nova could send all its pictures and sounds. You can check the client's access and publish again.";
+				}
+				if (error instanceof DeploymentEndedError)
+					return MEDIA_NOT_SENT_AFTER_STOP_WARNING;
+				if (error instanceof DeploymentError) {
+					if (error.code === "not_found" || error.code === "not_permitted")
+						return MEDIA_NOT_SENT_AFTER_ACCESS_WARNING;
+					if (error.code === "stale")
+						return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
+				}
+				throw error;
+			}
 
 			if (!prepareContent && !resumed && imported.pushToken !== null)
 				entryPointManifest = {
@@ -4512,8 +4532,8 @@ export async function pushLookupTablesJson(
 						}
 						return admission;
 					},
-					dispatch: (operationId, writeIds) =>
-						dispatchLookupJsonWrite(key, operationId, writeIds),
+					dispatch: (operationId, writeIds, authorize) =>
+						dispatchLookupJsonWrite(key, operationId, writeIds, authorize),
 					settle: (operationId, settlement, writes) =>
 						settleLookupJsonWrite(key, operationId, settlement, writes),
 				},
@@ -5310,20 +5330,6 @@ async function pushLocations(
 		recorded,
 		readBackFailed: read.failed,
 	};
-}
-
-function mediaStopWarning(error: unknown): string {
-	if (error instanceof HqConnectionChangedError)
-		return MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING;
-	if (error instanceof DeploymentEndedError)
-		return MEDIA_NOT_SENT_AFTER_STOP_WARNING;
-	if (error instanceof DeploymentError) {
-		if (error.code === "not_found" || error.code === "not_permitted")
-			return MEDIA_NOT_SENT_AFTER_ACCESS_WARNING;
-		if (error.code === "stale")
-			return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
-	}
-	throw error;
 }
 
 /**

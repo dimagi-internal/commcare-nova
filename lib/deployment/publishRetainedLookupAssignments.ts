@@ -19,6 +19,7 @@ import {
 import type {
 	LookupJsonDestination,
 	LookupJsonDestinationKey,
+	LookupJsonDispatch,
 } from "./lookupJsonLedger";
 import { verifyRetainedLookupPublish } from "./lookupJsonRetainedVerification";
 import {
@@ -278,21 +279,21 @@ export function retainedLookupAssignmentWriter(input: {
 			return unsent(stopBeforeSend.stop);
 		if (!nativeAssignmentIntervalIsOpen(destination))
 			return unsent({ kind: "rewrite-window" });
-		const dispatch = await journal.dispatch(operationId, writeIds);
+		// The ownership read can outlive the grant, and the grant check
+		// can outlive the hold. Check both in the dispatch transaction.
+		let dispatch: LookupJsonDispatch;
+		try {
+			dispatch = await journal.dispatch(operationId, writeIds, authorize);
+		} catch (error) {
+			await journal.settle(operationId, { kind: "not-applied" }, answered);
+			throw error;
+		}
 		if (dispatch !== "sending")
 			return {
 				writes: 0,
 				stop: { kind: dispatch === "expired" ? "checkpoint" : "busy" },
 			};
-
-		// The dispatch renewed the hold. The ownership read that preceded
-		// it may have outlived the publisher's credential or connection.
-		try {
-			await withAppTx(authorize);
-		} catch (error) {
-			await journal.settle(operationId, { kind: "not-applied" }, answered);
-			throw error;
-		}
+		if (cancel?.aborted) return unsent({ kind: "checkpoint" });
 		if (!nativeAssignmentIntervalIsOpen(destination))
 			return unsent({ kind: "rewrite-window" });
 

@@ -20,6 +20,7 @@ import { isSaveCounterPath } from "@/__tests__/helpers/hqSaveCounter";
 import {
 	readHttpRequestBody,
 	readMultipartRequest,
+	withHttpPeer,
 } from "@/__tests__/helpers/httpPeer";
 import { installationCredential } from "@/__tests__/helpers/installationCredential";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
@@ -1841,6 +1842,105 @@ it.each(
 	},
 );
 
+async function seedPublishImage() {
+	const image = testMediaAssetId("publish-image");
+	const png = readFileSync("public/nova-icons/household.png");
+	const hash = createHash("sha256").update(png).digest("hex");
+	const key = `projects/${PROJECT}/${hash}.png`;
+	const wire = `commcare/${hash}.png`;
+	const doc = editDoc(document(), (doc) => {
+		const field = Object.values(doc.fields)[0];
+		if (field.kind !== "text") throw new Error("Expected text field");
+		field.label_media = { image };
+	});
+	await seed(doc);
+	await h
+		.db()
+		.insertInto("media_assets")
+		.values({
+			id: image,
+			project_id: PROJECT,
+			owner: "creator",
+			kind: "image",
+			content_hash: hash,
+			mime_type: "image/png",
+			extension: ".png",
+			size_bytes: png.length,
+			gcs_object_key: key,
+			original_filename: "household.png",
+			display_name: "Household",
+			status: "ready",
+			media_format: "png",
+		})
+		.execute();
+	storeBytes(png, key);
+	return { png, wire };
+}
+
+it("reports the landed app without projecting its deployment if the client loses access during media preparation", async () => {
+	await seedPublishImage();
+	await withHttpPeer(async (peer) => {
+		shellCreated(peer);
+		imported(peer);
+		let revoked = false;
+		request(peer, "/a/clinic/apps/view/working-app/current_version/")
+			.reply(async () => {
+				const pending = await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where("write_kind", "=", "media")
+					.where(openRemoteWrite)
+					.executeTakeFirst();
+				if (pending && !revoked) {
+					await sql`DELETE FROM auth_oauth_consent WHERE "userId"=${ACTOR}`.execute(
+						h.db(),
+					);
+					revoked = true;
+				}
+				return {
+					statusCode: 200,
+					data: JSON.stringify({
+						currentVersion: hqSaves.at("working-app"),
+						latestBuild: null,
+						latestReleasedBuild: null,
+					}),
+				};
+			})
+			.persist();
+
+		const result = await asUser(async (client) => body(await call(client)));
+		expect(revoked).toBe(true);
+		expect(result).toMatchObject({
+			stage: "upload_complete",
+			hq_app_id: "working-app",
+			deployment: null,
+			sent: expect.arrayContaining([
+				expect.objectContaining({ kind: "app", hq_id: "working-app" }),
+			]),
+			warnings: [
+				expect.stringContaining(
+					"lost access before Nova could send all its pictures and sounds",
+				),
+			],
+		});
+		expect(result).not.toHaveProperty("deployment_state");
+		expect((await state())?.deployment.state).toBe("uploaded");
+		expect(requests(peer).filter((line) => line.startsWith("POST "))).toEqual([
+			`POST ${HOST}${IMPORT}`,
+			`POST ${HOST}${IMPORT}`,
+		]);
+		expect(
+			await h
+				.db()
+				.selectFrom("hq_remote_writes")
+				.select("id")
+				.where(openRemoteWrite)
+				.execute(),
+		).toEqual([]);
+	});
+});
+
 it.each([
 	"complete",
 	"upload-disconnect",
@@ -1849,37 +1949,7 @@ it.each([
 ])(
 	"keeps the imported app and reports actual media attachment outcome: %s",
 	async (outcome) => {
-		const image = testMediaAssetId("publish-image");
-		const png = readFileSync("public/nova-icons/household.png");
-		const hash = createHash("sha256").update(png).digest("hex");
-		const key = `projects/${PROJECT}/${hash}.png`;
-		const wire = `commcare/${hash}.png`;
-		const doc = editDoc(document(), (doc) => {
-			const field = Object.values(doc.fields)[0];
-			if (field.kind !== "text") throw new Error("Expected text field");
-			field.label_media = { image };
-		});
-		await seed(doc);
-		await h
-			.db()
-			.insertInto("media_assets")
-			.values({
-				id: image,
-				project_id: PROJECT,
-				owner: "creator",
-				kind: "image",
-				content_hash: hash,
-				mime_type: "image/png",
-				extension: ".png",
-				size_bytes: png.length,
-				gcs_object_key: key,
-				original_filename: "household.png",
-				display_name: "Household",
-				status: "ready",
-				media_format: "png",
-			})
-			.execute();
-		storeBytes(png, key);
+		const { png, wire } = await seedPublishImage();
 		await withManagedPeer(async (peer) => {
 			shellCreated(peer);
 			imported(peer);

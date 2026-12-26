@@ -229,6 +229,7 @@ import { LARGE_RESULT_META } from "../resultSize";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { resolveHqTarget } from "@/lib/db/settings";
+import { DeploymentCredentialInactiveError } from "@/lib/deployment/errors";
 import { LOOKUP_ADOPTION_NOTE } from "@/lib/deployment/remoteChanges";
 import { activeRemoteApp } from "@/lib/deployment/resources";
 import { landedDeploymentKept, publishAppToHq } from "@/lib/deployment/service";
@@ -266,10 +267,29 @@ import { loadAppBlueprint } from "../loadApp";
 import { fitsReviewResult } from "../paging";
 import { deriveRunId } from "../runId";
 import { registerScopedTool } from "../scopedTool";
-import { assertScope, SCOPES } from "../scopes";
+import { assertScope, McpCredentialInactiveError, SCOPES } from "../scopes";
 import type { ToolContext } from "../types";
 import { describeDeployment } from "./deploymentProjection";
 import { landedNovaRevisions, landedResourceIdentities } from "./landedReads";
+
+/** Publishing can lose its credential after the app has reached HQ. Let
+ * the publisher finish accounting for the import without exposing a fresh
+ * deployment to a client that no longer has access. */
+function publishGrant(
+	grant: ReturnType<typeof credentialWriteGrant>,
+): typeof grant {
+	return async (...args) => {
+		try {
+			await grant(...args);
+		} catch (error) {
+			if (error instanceof McpCredentialInactiveError)
+				throw new DeploymentCredentialInactiveError(error.message, {
+					cause: error,
+				});
+			throw error;
+		}
+	};
+}
 
 /**
  * Canonical `error_type` strings for each upload-gate failure mode.
@@ -857,16 +877,19 @@ export function registerUploadAppToHq(
 							assertScope(ctx, SCOPES.hqImport, "upload_app_to_hq");
 						},
 						scope: {
-							requireInstallationManagement: credentialWriteGrant(
-								ctx,
-								"upload_app_to_hq",
-								[SCOPES.hqWrite, SCOPES.hqImport],
+							requireInstallationManagement: publishGrant(
+								credentialWriteGrant(ctx, "upload_app_to_hq", [
+									SCOPES.hqWrite,
+									SCOPES.hqImport,
+								]),
 							),
 							appId,
 							projectId: access.projectId,
 							role: access.role,
 							actorUserId: ctx.userId,
-							requireOperation: toolWriteGrant(ctx, "upload_app_to_hq"),
+							requireOperation: publishGrant(
+								toolWriteGrant(ctx, "upload_app_to_hq"),
+							),
 						},
 						doc,
 						compiledAtSeq: app.mutation_seq,

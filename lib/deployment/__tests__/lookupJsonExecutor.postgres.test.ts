@@ -1312,6 +1312,64 @@ describe("a table published through CommCare HQ's JSON resources", () => {
 		}
 	});
 
+	it("closes the journal as answered if the wave ends after the HQ permission read but before dispatching the mutation", async () => {
+		const { key, hq } = await setup();
+		const journal = journalFor(key);
+		const cancel = new AbortController();
+		await withHttpPeer(async (peer) => {
+			let confirmed = false;
+			peer
+				.get("https://india.commcarehq.org")
+				.intercept({
+					method: "GET",
+					path: /^\/a\/clinic\/api\/device-log\/v1\/\?/,
+				})
+				.reply(() => {
+					confirmed = true;
+					return { statusCode: 200, data: { objects: [] } };
+				});
+			const port = hqLookupJsonPort(
+				{
+					server: "india",
+					username: "editor@example.org",
+					apiKey: "synthetic",
+				},
+				"clinic",
+				1,
+				cancel.signal,
+				0,
+				async () => {
+					if (confirmed) cancel.abort();
+				},
+			);
+			const target: LookupJsonHq = hq;
+			target.createTable = port.createTable;
+			const settled = vi.spyOn(journal, "settle");
+			try {
+				await expect(publish(hq, journal, rows("a"))).resolves.toMatchObject({
+					kind: "stopped",
+					stop: { kind: "refused", error: { status: 503 } },
+				});
+				expect(cancel.signal.aborted).toBe(true);
+				expect(
+					peer
+						.getCallHistory()
+						?.calls()
+						.map(({ method }) => method),
+				).toEqual(["GET"]);
+				expect(settled).toHaveBeenCalledExactlyOnceWith(
+					expect.any(String),
+					{ kind: "not-applied" },
+					{ writeIds: [], answered: true },
+				);
+			} finally {
+				settled.mockRestore();
+			}
+			expect(await journalStates()).toEqual(["create-table:not-applied"]);
+			expect((await journal.read()).open).toBeNull();
+		});
+	});
+
 	it("creates a table tagged types with its exact values, and a second publish from another app writes nothing", async () => {
 		const { key, hq } = await setup();
 		const first = await publish(hq, journalFor(key), rows("a", "b", "c"));

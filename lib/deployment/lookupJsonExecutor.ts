@@ -28,7 +28,10 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 import { HQ_LOOKUP_DETAIL_MAX_BYTES } from "@/lib/commcare/hq/bounds";
-import { withHqRequestDeadline } from "@/lib/commcare/hq/deadline";
+import {
+	hqDeadlineReached,
+	withHqRequestDeadline,
+} from "@/lib/commcare/hq/deadline";
 import type {
 	CommCareApiError,
 	CommCareCredentials,
@@ -75,6 +78,7 @@ import type {
 	LookupJsonComparison,
 	LookupJsonDestination,
 	LookupJsonDispatch,
+	LookupJsonDispatchGrant,
 	LookupJsonJournalEntry,
 	LookupJsonOpenOperation,
 	LookupJsonRewriteRequest,
@@ -222,6 +226,7 @@ export interface LookupJsonJournal {
 	dispatch(
 		operationId: string,
 		writeIds: readonly string[],
+		authorize?: LookupJsonDispatchGrant,
 	): Promise<LookupJsonDispatch>;
 	/** Settle an operation, its remote writes with it. Answers the destination's revision. */
 	settle(
@@ -2548,7 +2553,7 @@ export function hqLookupJsonPort(
 		writeBefore?: number,
 	): Promise<LookupJsonWriteResult<T>> =>
 		withHqRequestDeadline(
-			async (signal) => {
+			async (signal, deadline) => {
 				let access: Awaited<ReturnType<typeof checkHqLookupJsonWrite>>;
 				try {
 					access = await checkHqLookupJsonWrite(
@@ -2566,6 +2571,23 @@ export function hqLookupJsonPort(
 				}
 				if (writeBefore !== undefined && Date.now() >= writeBefore)
 					return { kind: "rewrite-window-ended" };
+				// The final grant can wait on a database lock past the
+				// deadline. Before send, we still know the write never left.
+				if (
+					access === "confirmed" &&
+					(signal.aborted || Date.now() >= deadline)
+				)
+					return {
+						kind: "not-applied",
+						error: {
+							success: false,
+							status: 503,
+							cause:
+								signal.aborted && !hqDeadlineReached(signal)
+									? "network"
+									: "timeout",
+						},
+					};
 				return access === "confirmed"
 					? send(signal)
 					: {
