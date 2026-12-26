@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { designSessionIdSchema } from "@/lib/db/generationTargets";
 
 /**
  * Opaque chat-thread attribution accepted at the HTTP trust boundary. New ids
@@ -14,7 +15,7 @@ export const chatRunIdSchema = z
 	.refine((value) => value.trim().length > 0);
 
 /** Server-minted per-claim holder generation echoed only by continuations. */
-export const chatHolderNonceSchema = z.uuid();
+export const chatHolderNonceSchema = z.uuid().toLowerCase();
 
 /**
  * Wire shape of the chat endpoint's request body.
@@ -57,7 +58,7 @@ export const chatRequestSchema = z.object({
 	 *  resume from Designs in progress). A fresh build sends neither this nor
 	 *  `appId`. The same conversation keeps its session after materialization.
 	 *  If it also sends `appId`, that id must match the session's bound app. */
-	designSessionId: z.uuid().optional(),
+	designSessionId: designSessionIdSchema.optional(),
 	/** Project captured by the server-rendered `/build/new` page. New-app
 	 *  creation targets this exact Project after a fresh server-side edit gate;
 	 *  it never re-resolves the session's mutable active Project mid-request. */

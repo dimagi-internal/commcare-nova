@@ -1,4 +1,3 @@
-import { loadThreadRetainedSources } from "@/lib/db/threadSources";
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type { UIMessage, UIMessageChunk } from "ai";
@@ -40,8 +39,6 @@ import {
 	buildArchitectPrompt,
 } from "@/lib/agent/prompts";
 import {
-	includeSelectedSource,
-	loadSourceMaterial,
 	type SourceMaterialDeps,
 	SourceMaterialError,
 	sourceAttachmentsMessage,
@@ -49,7 +46,6 @@ import {
 import { productionSourceMaterialDeps } from "@/lib/agent/sources.server";
 import { askQuestionsInputSchema } from "@/lib/agent/tools/askQuestions";
 import { translateLanguage } from "@/lib/agent/translation/translateLanguage";
-import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
 import { resolveAppScopeInTransaction } from "@/lib/db/appAccess";
 import {
 	loadApp,
@@ -61,11 +57,8 @@ import {
 	loadDesignSession,
 	refreshDesignSessionLiveness,
 } from "@/lib/db/designSessions";
+import type { GenerationTarget } from "@/lib/db/generationTargets";
 import { withAppTx } from "@/lib/db/pg";
-import {
-	loadThreadSelectedSources,
-	selectThreadSource,
-} from "@/lib/db/threads";
 import type { PersistableDoc } from "@/lib/domain";
 import { log } from "@/lib/logger";
 import { MODEL_CONTEXT_VERSION, MODEL_ROLES } from "@/lib/models";
@@ -86,6 +79,7 @@ import {
 	translateLanguageInputSchema,
 	writePlanInputSchema,
 } from "./authoringTools";
+import { openBuildConversationSources } from "./conversationSources";
 import {
 	appendOrchestrationEvent,
 	type BuildOrchestratorState,
@@ -163,6 +157,9 @@ export interface BuildOrchestrationDeps {
 	) => void | Promise<void>;
 }
 export interface RunBuildOrchestrationArgs {
+	/** The conversation keeps its original owner even when an app thread
+	 * continues a materialized design's build. */
+	readonly threadTarget: GenerationTarget;
 	readonly designSessionId: string;
 	readonly proposedAppId: string;
 	readonly projectId: string;
@@ -375,53 +372,16 @@ export async function runBuildOrchestration(
 				authorize: () => runtime.authorize(),
 				signal: args.signal,
 			});
-		const threadTarget = {
-			kind: "design-session" as const,
-			designSessionId: args.designSessionId,
-		};
-		let source = await loadSourceMaterial({
-			retainedSources: await loadThreadRetainedSources(
-				threadTarget,
-				args.threadId,
-				args.projectId,
-			),
-			projectId: args.projectId,
-			messages: args.messages as NovaUIMessage[],
-			selectedSources: await loadThreadSelectedSources(
-				threadTarget,
-				args.threadId,
-			),
-		});
-		runtime.sourceDocuments = {
-			signal: args.signal,
-			prepare: sourceDeps.prepareDocument,
-			retained: () =>
-				loadThreadRetainedSources(threadTarget, args.threadId, args.projectId),
-			selected: async (selected, _requestId, retainedContent) => {
-				const snapshot = includeSelectedSource({
-					material: source,
-					selected,
-					retainedContent,
-				});
-				await selectThreadSource({
-					target: threadTarget,
-					expectedProjectId: args.projectId,
-					actorUserId: args.actorUserId,
-					threadId: args.threadId,
-					threadType: "build",
-					runId: args.runId,
-					holderNonce: args.holderNonce,
-					streamId: args.streamId ?? args.responseMessageId,
-					source: selected,
-					retainedContent,
-				});
-				source = snapshot;
-			},
-		};
+		const conversation = await openBuildConversationSources(
+			args,
+			runtime.appId,
+			sourceDeps.prepareDocument,
+		);
+		runtime.sourceDocuments = conversation.documents;
 		const sourceMessages = () => {
-			const attachmentMessage = sourceAttachmentsMessage(source);
+			const attachmentMessage = sourceAttachmentsMessage(conversation.material);
 			return [
-				...source.requests,
+				...conversation.material.requests,
 				...(attachmentMessage
 					? [
 							{
@@ -432,7 +392,8 @@ export async function runBuildOrchestration(
 					: []),
 			];
 		};
-		const turnId = source.requests.at(-1)?.key ?? args.responseMessageId;
+		const turnId =
+			conversation.material.requests.at(-1)?.key ?? args.responseMessageId;
 		const roleConfig = {
 			architect: MODEL_ROLES.architect,
 			peer: MODEL_ROLES.peer,
@@ -669,7 +630,7 @@ export async function runBuildOrchestration(
 				);
 			const current = await runtime.snapshot(true);
 			const review = await beginPlanReview(authority, requestId, {
-				sourceDigest: source.digest,
+				sourceDigest: conversation.material.digest,
 				issuingTurnId: turnId,
 				appSeq: app ? current.canonicalSeq : null,
 				focus,
@@ -720,7 +681,7 @@ export async function runBuildOrchestration(
 							]
 						: []),
 					{
-						key: `review-context:${review.reviewId}:${source.digest}`,
+						key: `review-context:${review.reviewId}:${conversation.material.digest}`,
 						message: {
 							role: "user",
 							content: JSON.stringify({
@@ -728,7 +689,7 @@ export async function runBuildOrchestration(
 								predecessorReviewId: review.review.predecessor_review_id,
 								planRevision: review.plan.revision,
 								appRevision: current.canonicalSeq,
-								sourceDigest: source.digest,
+								sourceDigest: conversation.material.digest,
 								plan: review.plan.markdown,
 								app: await runtime.overview(true),
 								focus: review.review.focus,
@@ -781,13 +742,13 @@ export async function runBuildOrchestration(
 			const plan = await finishPlanReview(authority, review.reviewId, {
 				contextId: peer.contextId,
 				summary: peer.text,
-				sourceDigest: source.digest,
+				sourceDigest: conversation.material.digest,
 			});
 			await emitPlan();
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: source.digest },
+					: { kind: "planning", sourceDigest: conversation.material.digest },
 			);
 			return {
 				revision: plan.revision,
@@ -830,7 +791,7 @@ export async function runBuildOrchestration(
 				else if (call.toolName === "startBuilding") {
 					const currentReview = await latestPlanReview(
 						authority,
-						source.digest,
+						conversation.material.digest,
 						null,
 					);
 					const review = !currentReview
@@ -889,7 +850,7 @@ export async function runBuildOrchestration(
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: source.digest },
+					: { kind: "planning", sourceDigest: conversation.material.digest },
 			);
 		const system = buildArchitectPrompt();
 		const result = await runArchitectLoop({
@@ -925,18 +886,18 @@ export async function runBuildOrchestration(
 					const snapshot = await runtime.snapshot(true);
 					let review = await latestPlanReview(
 						authority,
-						source.digest,
+						conversation.material.digest,
 						app ? snapshot.canonicalSeq : null,
 					);
 					if (!review) {
 						const planRevision = (await readAppPlan(authority))?.revision ?? 0;
 						await peerReview(
-							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${source.digest}`,
+							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${conversation.material.digest}`,
 							app,
 						);
 						review = await latestPlanReview(
 							authority,
-							source.digest,
+							conversation.material.digest,
 							app ? snapshot.canonicalSeq : null,
 						);
 					}

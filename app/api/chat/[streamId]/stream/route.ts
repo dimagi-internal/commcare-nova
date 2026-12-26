@@ -164,7 +164,7 @@ export async function GET(
 			));
 		} else {
 			const thread = await resolveThreadStream(streamId);
-			if (!thread) throw new ApiError("Stream not found", 404);
+			if (!thread) throw new AppAccessError("not_found");
 			target = thread.target;
 			({ projectId } = await resolveGenerationTargetScope(
 				target,
@@ -190,7 +190,7 @@ export async function GET(
 					: target.kind !== "design-session" ||
 						target.designSessionId !== owner.target.designSessionId)
 			)
-				throw new ApiError("Stream not found", 404);
+				throw new AppAccessError("not_found");
 		}
 
 		const startIndex = parseStartIndex(req);

@@ -451,6 +451,10 @@ it.each([
 					"unified-test",
 				);
 				const args: RunBuildOrchestrationArgs = {
+					threadTarget: {
+						kind: "design-session",
+						designSessionId: claim.designSessionId,
+					},
 					designSessionId: claim.designSessionId,
 					proposedAppId: claim.proposedAppId,
 					projectId,
@@ -906,6 +910,10 @@ it.each([false, true])(
 			},
 			async (provider) => {
 				const args: RunBuildOrchestrationArgs = {
+					threadTarget: {
+						kind: "design-session",
+						designSessionId: claim.designSessionId,
+					},
 					designSessionId: claim.designSessionId,
 					proposedAppId: claim.proposedAppId,
 					projectId,

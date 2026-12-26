@@ -600,9 +600,7 @@ describe("auth posture", () => {
 			{ params: Promise.resolve({ streamId: "nope" }) },
 		);
 		expect(res.status).toBe(404);
-		// Drain the JSON body: an unread `NextResponse.json` stream is an
-		// async resource the leak gate flags.
-		await res.text();
+		expect(await res.json()).toEqual({ error: "App not found" });
 	});
 
 	it("404s a scope denial identically to a missing stream", async () => {
@@ -613,7 +611,7 @@ describe("auth posture", () => {
 			params: Promise.resolve({ streamId: "s8" }),
 		});
 		expect(res.status).toBe(404);
-		await res.text();
+		expect(await res.json()).toEqual({ error: "App not found" });
 	});
 
 	it("closes on a CONFIRMED mid-stream membership loss, not on a transient throw", async () => {
@@ -851,7 +849,7 @@ describe("materialized conversation access", () => {
 			params: Promise.resolve({ streamId: threadId }),
 		});
 		expect(denied.status).toBe(404);
-		expect(await denied.json()).toEqual({ error: "Stream not found" });
+		expect(await denied.json()).toEqual({ error: "App not found" });
 	});
 });
 
@@ -940,7 +938,7 @@ describe("thread resolution", () => {
 			{ params: Promise.resolve({ streamId: "thread-foreign" }) },
 		);
 		expect(res.status).toBe(404);
-		await res.text();
+		expect(await res.json()).toEqual({ error: "App not found" });
 	});
 });
 

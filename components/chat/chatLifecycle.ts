@@ -432,6 +432,17 @@ export function shouldAutoRedrive(
 	return !(askParts.length > 0 && thread.run_paused === true);
 }
 
+/** An app thread can continue a materialized build. The page's build
+ * progress belongs to that design, but the thread still addresses the app. */
+export function initialThreadDesignSessionId(
+	thread: Pick<LoadedThreadDoc, "design_session_id"> | null | undefined,
+	pageSessionId?: string,
+): string | undefined {
+	return thread == null
+		? pageSessionId
+		: (thread.design_session_id ?? undefined);
+}
+
 /** Authority carried by a server-loaded thread. Every activation must adopt
  * both values together; an omitted nonce is itself authoritative and clears a
  * capability retained from an older activation. `buildUnfinished` is the

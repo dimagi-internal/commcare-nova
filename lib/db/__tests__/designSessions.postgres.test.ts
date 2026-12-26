@@ -792,7 +792,7 @@ describe("discard (§11.12) and edit sessions", () => {
 			clawed_back_ids: JSON.stringify([]),
 		});
 
-		await discardDesignSession(sessionId, ACTOR, PROJECT);
+		await discardDesignSession(sessionId, ACTOR);
 
 		expect(
 			await h
@@ -846,9 +846,9 @@ describe("discard (§11.12) and edit sessions", () => {
 			},
 		});
 		/* Busy while its run is live. */
-		await expect(
-			discardDesignSession(sessionId, ACTOR, PROJECT),
-		).rejects.toBeInstanceOf(DesignSessionBusyError);
+		await expect(discardDesignSession(sessionId, ACTOR)).rejects.toBeInstanceOf(
+			DesignSessionBusyError,
+		);
 		/* A paused own round discards (supersede semantics). */
 		await setDesignSessionAwaitingInput(
 			sessionId,
@@ -859,9 +859,9 @@ describe("discard (§11.12) and edit sessions", () => {
 			PROJECT,
 		);
 		await expect(
-			discardDesignSession(sessionId, "co-member", PROJECT),
+			discardDesignSession(sessionId, "co-member"),
 		).rejects.toBeInstanceOf(DesignSessionStateError);
-		expect(await discardDesignSession(sessionId, ACTOR, PROJECT)).toEqual({
+		expect(await discardDesignSession(sessionId, ACTOR)).toEqual({
 			outcome: "discarded",
 		});
 		expect(await h.readConsumed(ACTOR, PERIOD)).toBe(0);
@@ -871,7 +871,7 @@ describe("discard (§11.12) and edit sessions", () => {
 			res_period: null,
 		});
 		/* Idempotent. */
-		expect(await discardDesignSession(sessionId, ACTOR, PROJECT)).toEqual({
+		expect(await discardDesignSession(sessionId, ACTOR)).toEqual({
 			outcome: "already_abandoned",
 		});
 		/* No app was ever created. */

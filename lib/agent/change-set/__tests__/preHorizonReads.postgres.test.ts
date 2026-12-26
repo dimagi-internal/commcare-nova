@@ -153,6 +153,7 @@ describe("pre-horizon reads", () => {
 
 		const written: unknown[] = [];
 		const outcome = await runBuildOrchestration({
+			threadTarget: { kind: "design-session", designSessionId },
 			designSessionId,
 			proposedAppId: appId,
 			projectId: PROJECT,
@@ -322,6 +323,7 @@ describe("pre-horizon reads", () => {
 
 			const written: unknown[] = [];
 			const outcome = await runBuildOrchestration({
+				threadTarget: { kind: "design-session", designSessionId },
 				designSessionId,
 				proposedAppId: appId,
 				projectId: PROJECT,
@@ -507,6 +509,7 @@ describe("pre-horizon reads", () => {
 
 			const written: unknown[] = [];
 			const outcome = await runBuildOrchestration({
+				threadTarget: { kind: "design-session", designSessionId },
 				designSessionId,
 				proposedAppId: appId,
 				projectId: PROJECT,

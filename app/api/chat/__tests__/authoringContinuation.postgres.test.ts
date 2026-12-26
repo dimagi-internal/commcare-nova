@@ -229,8 +229,10 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 									threadId: THREAD,
 									expectedProjectId: PROJECT,
 									runId,
-									holderNonce,
-									designSessionId,
+									// Equivalent UUID spellings must resume the exact stored holder
+									// and conversation, including after a transport reconnect.
+									holderNonce: holderNonce?.toUpperCase(),
+									designSessionId: designSessionId?.toUpperCase(),
 									inputRoundId:
 										continuation.round?.state === "pending"
 											? continuation.round.id

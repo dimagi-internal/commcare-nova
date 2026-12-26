@@ -27,6 +27,7 @@ import {
 	EXTRACTOR_VERSION,
 	extractGcsObjectKeyFor,
 } from "@/lib/domain/multimedia";
+import { openBuildConversationSources } from "../build/conversationSources";
 import { resolveAttachments } from "../resolveAttachments";
 import {
 	readSourceDocument,
@@ -418,6 +419,113 @@ it("reopens saved attachment history after a refused deletion without reattachin
 			.where("thread_id", "=", threadId)
 			.execute(),
 	).toEqual([{ asset_id: asset.id }]);
+});
+
+it("continues a materialized design on an app thread with retained and newly selected sources", async () => {
+	const actorUserId = "source-owner";
+	const projectId = "source-project";
+	const runId = "build-run";
+	const holderNonce = crypto.randomUUID();
+	const appId = await h.seedApp({
+		owner: actorUserId,
+		project_id: projectId,
+		status: "generating",
+		run_id: runId,
+		run_holder_nonce: holderNonce,
+	});
+	const designSessionId = await h.seedDesignSession({
+		owner_user_id: actorUserId,
+		project_id: projectId,
+		proposed_app_id: appId,
+		app_id: appId,
+		state: "materialized",
+	});
+	const text = "Add a visit date";
+	const asset = await seed({ text });
+	const selected = await seed({
+		name: "Follow-up.md",
+		text: "Also record a referral",
+	});
+	const threadTarget = { kind: "app", appId } as const;
+	const held = {
+		actorUserId,
+		threadId: "app-thread",
+		holderNonce,
+		runId,
+		streamId: "app-stream",
+	};
+	await upsertThreadTurn({
+		...held,
+		target: threadTarget,
+		expectedProjectId: projectId,
+		threadType: "build",
+		messages: [
+			{
+				id: "request",
+				role: "user",
+				parts: [{ type: "text", text: "Use these requirements" }],
+				metadata: {
+					attachments: [
+						{
+							assetId: asset.id,
+							kind: "text",
+							filename: asset.originalFilename,
+							mimeType: asset.mimeType,
+						},
+					],
+				},
+			},
+		],
+		admittedSources: new Map([
+			[
+				asset.id,
+				{
+					asset,
+					content: {
+						kind: "document",
+						text,
+						version: EXTRACTOR_VERSION,
+						truncated: false,
+					},
+				},
+			],
+		]),
+	});
+	const thread = await loadThread(threadTarget, held.threadId);
+	if (!thread) throw new Error("Build thread missing");
+	const validated = validateChatMessages(thread.messages);
+	if (!validated.ok) throw new Error("Invalid build thread");
+	const args = {
+		...held,
+		projectId,
+		threadTarget,
+		designSessionId,
+		responseMessageId: "reply",
+		messages: validated.messages,
+		signal: new AbortController().signal,
+	};
+	const first = await openBuildConversationSources(args, appId);
+	expect(first.material.documents).toMatchObject([{ id: asset.id, text }]);
+	expect(await read(selected.id, {}, first.documents)).toMatchObject({
+		status: "ready",
+	});
+	expect(new Set(first.material.documents.map((doc) => doc.id))).toEqual(
+		new Set([asset.id, selected.id]),
+	);
+	expect(
+		await loadThreadSelectedSources(threadTarget, held.threadId),
+	).toMatchObject([{ assetId: selected.id }]);
+	expect(
+		await loadThreadSelectedSources(
+			{ kind: "design-session", designSessionId },
+			held.threadId,
+		),
+	).toEqual([]);
+	const resumed = await openBuildConversationSources(args, appId);
+	expect(resumed.material.documents).toEqual(first.material.documents);
+	await expect(
+		openBuildConversationSources(args, "different-app"),
+	).rejects.toThrow("different build");
 });
 
 it("pages retained revisions after extractor changes and Library deletion, with explicit selection of a new version", async () => {

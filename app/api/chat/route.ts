@@ -384,6 +384,7 @@ export async function POST(req: Request) {
 	try {
 		admission = await authorizeChatTurn({
 			actorUserId: userId,
+			mayStartThread: chargeable && parsed.data.inputRoundId === undefined,
 			designSessionId: presentedSessionId,
 			appId: parsed.data.appId,
 			threadId,
@@ -2721,6 +2722,7 @@ export async function POST(req: Request) {
 					const orchestrationAbort = new AbortController();
 					try {
 						const outcome = await runBuildOrchestration({
+							threadTarget: target,
 							streamId,
 							designSessionId: design.designSessionId,
 							proposedAppId: design.proposedAppId,

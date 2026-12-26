@@ -83,7 +83,12 @@ import { log } from "@/lib/logger";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
 import { DESIGN_SESSION_LEASE_COLUMNS } from "./actorGenerationGate";
 import { AppAccessError } from "./appAccess";
-import { CommitReauthError, RunHolderLostError } from "./commitGuard";
+import {
+	AppProjectChangedError,
+	AppUnavailableError,
+	CommitReauthError,
+	RunHolderLostError,
+} from "./commitGuard";
 import {
 	authorizedGenerationRole,
 	type LockedGenerationAuthority,
@@ -918,7 +923,10 @@ export async function persistResponseSnapshot(
 	const now = new Date().toISOString();
 	const write = async (tx: Transaction<AppDatabase>) => {
 		const authority = await lockGenerationTargetAuthority(tx, args.target);
-		if (!authority) return;
+		if (!authority) {
+			if (args.inputRound) throw new RunHolderLostError("released");
+			return;
+		}
 		await lockThreadIdentity(tx, args.threadId);
 		/* Inline `selectFrom` + row lock (not the shared target-select helper):
 		 * the row-lock privilege scanner must statically prove the locked
@@ -942,8 +950,9 @@ export async function persistResponseSnapshot(
 			return;
 		}
 		if (args.inputRound) {
-			if (authority.deleted || authority.projectId !== args.expectedProjectId)
-				throw new RunHolderLostError("released");
+			if (authority.deleted) throw new AppUnavailableError();
+			if (authority.projectId !== args.expectedProjectId)
+				throw new AppProjectChangedError();
 			if (
 				row.input_round?.id === args.inputRound.id &&
 				row.input_round.state === "consumed"
@@ -1504,6 +1513,7 @@ export async function resolveThreadStream(threadId: string) {
  * read used for stale-round replies and attachment admission. */
 export async function authorizeChatTurn(args: {
 	actorUserId: string;
+	mayStartThread: boolean;
 	designSessionId?: string;
 	appId?: string;
 	threadId: string;
@@ -1544,6 +1554,9 @@ export async function authorizeChatTurn(args: {
 						])
 						.executeTakeFirst();
 		if (!row) {
+			// A continuation needs an existing thread at this exact target. A
+			// foreign thread and an unused id must produce the same denial.
+			if (!args.mayStartThread) throw new AppAccessError("not_found");
 			// An unused id may start a conversation. A collision never authorizes
 			// loading the other target or minting a new session for this id.
 			const collision = await tx

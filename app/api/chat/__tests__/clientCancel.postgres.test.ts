@@ -1868,6 +1868,7 @@ describe("server-derived build-vs-edit mode", () => {
 		expect(runBuildOrchestrationMock.mock.calls[0]?.[0]).toMatchObject({
 			designSessionId: DIRECT_ADOPT_SESSION,
 			proposedAppId: DIRECT_ADOPT_APP,
+			threadTarget: { kind: "app", appId: DIRECT_ADOPT_APP },
 			materializedAppId: DIRECT_ADOPT_APP,
 		});
 

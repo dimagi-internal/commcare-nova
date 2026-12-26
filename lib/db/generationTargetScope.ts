@@ -73,9 +73,9 @@ export async function resolveGenerationTargetScopeInTransaction(
 	userId: string,
 	required: AppCapability,
 ): Promise<ResolvedGenerationTarget> {
-	if (!generationTargetSchema.safeParse(target).success)
-		throw new AppAccessError("not_found");
-	const authority = await lockGenerationTargetAuthority(tx, target);
+	const parsed = generationTargetSchema.safeParse(target);
+	if (!parsed.success) throw new AppAccessError("not_found");
+	const authority = await lockGenerationTargetAuthority(tx, parsed.data);
 	if (!authority) throw new AppAccessError("not_found");
 	const role = await authorizedGenerationRole(tx, authority, userId, required);
 	if (role === null) throw new AppAccessError("not_found");
@@ -84,7 +84,7 @@ export async function resolveGenerationTargetScopeInTransaction(
 	);
 	if (state === "retired") throw new AppAccessError("not_found");
 	return {
-		target,
+		target: parsed.data,
 		projectId: authority.projectId,
 		role,
 		actorUserId: userId,

@@ -22,6 +22,7 @@ import {
 	designProgressTracksBuildFailure,
 	designSessionScopeTracksProgress,
 	expectedProjectIdForChatRequest,
+	initialThreadDesignSessionId,
 	mergeRetainedUserTextSuffix,
 	parseAppMaterializationReceipt,
 	rememberDesignBuildResumeEligibility,
@@ -344,6 +345,15 @@ describe("design progress activity ownership", () => {
 });
 
 describe("authoritative thread activation", () => {
+	it("uses the page design on refresh only if the page has no conversation", () => {
+		expect(initialThreadDesignSessionId(null, "page")).toBe("page");
+		expect(
+			initialThreadDesignSessionId({ design_session_id: null }, "page"),
+		).toBeUndefined();
+		expect(
+			initialThreadDesignSessionId({ design_session_id: "saved" }, "page"),
+		).toBe("saved");
+	});
 	it("passes through the actor-bound holder nonce and clears it when omitted", () => {
 		expect(
 			authoritativeThreadActivationOptions(

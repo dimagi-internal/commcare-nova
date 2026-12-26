@@ -235,6 +235,21 @@ describe("design-session build turns", () => {
 				messages: "[]",
 			});
 		}
+		const state = async () => ({
+			apps: await appDb.selectFrom("apps").selectAll().orderBy("id").execute(),
+			designs: await appDb
+				.selectFrom("design_sessions")
+				.selectAll()
+				.orderBy("id")
+				.execute(),
+			threads: await appDb
+				.selectFrom("threads")
+				.selectAll()
+				.select(threadMessagesSql().as("messages"))
+				.orderBy("thread_id")
+				.execute(),
+		});
+		const before = await state();
 		const answer = (
 			threadId: string,
 			appId?: string,
@@ -261,6 +276,8 @@ describe("design-session build turns", () => {
 				}),
 			);
 		for (const [threadId, appId, designSessionId] of [
+			["unused-thread", own, bound],
+			["unused-thread", own, undefined],
 			["foreign-thread", foreign, draft],
 			["foreign-thread", foreign, bound],
 			["foreign-thread", own, bound],
@@ -292,6 +309,7 @@ describe("design-session build turns", () => {
 				activeStreamId: `${threadId}-stream`,
 			});
 		}
+		expect(await state()).toEqual(before);
 		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
 		expect(runBuildOrchestrationMock).not.toHaveBeenCalled();
 		expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
@@ -405,6 +423,7 @@ describe("design-session build turns", () => {
 		/* The orchestrator received the session's exact scope, pre-app. */
 		expect(runBuildOrchestrationMock).toHaveBeenCalledTimes(1);
 		expect(runBuildOrchestrationMock.mock.calls[0]?.[0]).toMatchObject({
+			threadTarget: { kind: "design-session", designSessionId: session.id },
 			designSessionId: session.id,
 			proposedAppId: session.proposed_app_id,
 			projectId: PROJECT,

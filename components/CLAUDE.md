@@ -152,6 +152,11 @@ reads the query through `useBuilderSearchFrom`, seeded by the server so the
 first paint agrees. One key in the tab's session storage lets a reload during a
 create send that create again.
 
+On refresh and every thread switch, a loaded conversation keeps its stored
+design-session id, including a null id for an app thread. An app thread can
+continue a build and show its progress while still addressing the app. Only a
+page without a loaded conversation can seed its id from the design itself.
+
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
 question tool part alone grants no interaction: cards and the typed-answer

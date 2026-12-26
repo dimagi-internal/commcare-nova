@@ -13,11 +13,15 @@
 
 import { z } from "zod";
 
+/** PostgreSQL returns UUIDs in lowercase. Canonicalize request aliases before
+ * the first claim so in-memory target comparisons match the locked row. */
+export const designSessionIdSchema = z.uuid().toLowerCase();
+
 export const generationTargetSchema = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("app"), appId: z.string().min(1) }),
 	z.strictObject({
 		kind: z.literal("design-session"),
-		designSessionId: z.uuid(),
+		designSessionId: designSessionIdSchema,
 	}),
 ]);
 export type GenerationTarget = z.infer<typeof generationTargetSchema>;

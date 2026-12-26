@@ -804,6 +804,7 @@ async function main() {
 			if (!threadStarted)
 				throw new Error("The trial thread could not be opened.");
 			const outcome = await runBuildOrchestration({
+				threadTarget,
 				designSessionId: claim.designSessionId,
 				proposedAppId: claim.proposedAppId,
 				projectId: project.id,

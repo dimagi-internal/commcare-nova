@@ -495,14 +495,14 @@ async function finishConversationRead(
  * offering a second surface onto it.
  */
 async function resumedDesignPage(
-	designSessionId: string,
+	requestedId: string,
 	userId: string,
 	commcareSettings: CommCareSettingsPublic,
 ) {
 	let scope: Awaited<ReturnType<typeof resolveGenerationTargetScope>>;
 	try {
 		scope = await resolveGenerationTargetScope(
-			{ kind: "design-session", designSessionId },
+			{ kind: "design-session", designSessionId: requestedId },
 			userId,
 			"view",
 		);
@@ -514,8 +514,10 @@ async function resumedDesignPage(
 	if (scope.state !== "active") notFound();
 
 	/* Cold loads receive the current authoring stage and the actual saved plan. */
-	const designSession = await loadDesignSession(designSessionId);
+	const designSession = await loadDesignSession(requestedId);
 	if (designSession?.mode !== "build") notFound();
+	// Keep the database UUID spelling on the page and in subsequent sends.
+	const designSessionId = designSession.id;
 	const orchestrationHead = await readOrchestrationHead(designSessionId);
 	const stage = deriveDesignBuildStage(designSession, orchestrationHead);
 
