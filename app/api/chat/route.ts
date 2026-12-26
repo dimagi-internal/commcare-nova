@@ -403,9 +403,8 @@ export async function POST(req: Request) {
 	// Authorize exactly one conversation target before returning activity or
 	// consulting a previous attachment. A bound design also proves its app.
 	const presentedSessionId = parsed.data.designSessionId;
-	let admission: Awaited<ReturnType<typeof authorizeChatTurn>>;
-	try {
-		admission = await authorizeChatTurn({
+	const authorizeConversation = () =>
+		authorizeChatTurn({
 			actorUserId: userId,
 			mayStartThread:
 				chargeable &&
@@ -415,23 +414,24 @@ export async function POST(req: Request) {
 			appId: parsed.data.appId,
 			threadId,
 			messages,
-		});
-	} catch (err) {
-		if (err instanceof AppAccessError) {
+		}).catch((err: unknown) => {
+			if (err instanceof AppAccessError) {
+				return Response.json(
+					{ error: "App not found", type: "not_found" },
+					{ status: 404 },
+				);
+			}
+			log.error("[chat] conversation admission failed", err);
 			return Response.json(
-				{ error: "App not found", type: "not_found" },
-				{ status: 404 },
+				{
+					error: "Couldn't load this conversation. Please try again shortly.",
+					type: "internal",
+				},
+				{ status: 503 },
 			);
-		}
-		log.error("[chat] conversation admission failed", err);
-		return Response.json(
-			{
-				error: "Couldn't load this conversation. Please try again shortly.",
-				type: "internal",
-			},
-			{ status: 503 },
-		);
-	}
+		});
+	const admission = await authorizeConversation();
+	if (admission instanceof Response) return admission;
 	const { existingThread, references, scope } = admission;
 	if (
 		!chargeable &&
@@ -794,6 +794,33 @@ export async function POST(req: Request) {
 							{ error: MESSAGES.out_of_credits, type: "out_of_credits" },
 							{ status: 429 },
 						);
+					}
+					if (
+						expiredBuildPauseId &&
+						err instanceof DesignSessionStateError &&
+						err.reason === "not_active"
+					) {
+						// A competing restart can save the app during file admission.
+						// The session claim then fails before checking the checkpoint.
+						// Reauthorize the same thread on its new authority before sharing activity.
+						const current = await authorizeConversation();
+						if (current instanceof Response) return current;
+						if (
+							current.scope?.state === "materialized" &&
+							current.scope.appId === scope.proposedAppId &&
+							current.scope.projectId === scope.projectId &&
+							current.existingThread
+						) {
+							return Response.json(
+								{
+									code: "input_round_stale",
+									threadId,
+									inputRound: null,
+									activeStreamId: current.existingThread.activeStreamId,
+								},
+								{ status: 409 },
+							);
+						}
 					}
 					if (
 						err instanceof DesignSessionStateError ||

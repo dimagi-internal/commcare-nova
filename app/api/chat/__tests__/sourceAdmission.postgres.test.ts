@@ -11,14 +11,17 @@ import {
 	sourceAdmissionRejectionSchema,
 } from "@/lib/chat/sourceAdmission";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { COST_BACKSTOP_USD } from "@/lib/db/creditPolicy";
+import { COST_BACKSTOP_USD, CREDITS_PER_BUILD } from "@/lib/db/creditPolicy";
+import { refundStaleDesignSessionRun } from "@/lib/db/credits";
+import { claimAndReserveDesignSessionRun } from "@/lib/db/designSessions";
 import { insertReadyAsset } from "@/lib/db/mediaAssets";
 import { getCurrentPeriod } from "@/lib/db/period";
-import { loadThread } from "@/lib/db/threads";
+import { loadThread, upsertThreadTurn } from "@/lib/db/threads";
 import { estimateCost, getMonthlyUsage } from "@/lib/db/usage";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
 import { MODEL_ROLES } from "@/lib/models";
 import { ChatResponsesPeer } from "./chatResponsesPeer";
+import { materializeDesignFixture } from "./materializeDesignFixture";
 
 const {
 	resolveOpenAIKey,
@@ -231,6 +234,103 @@ it.each(["build", "edit"] as const)(
 			expect(
 				await h.db().selectFrom("threads").select("thread_id").execute(),
 			).toEqual([{ thread_id: THREAD }]);
+		});
+	},
+);
+
+it.each(["editor", "viewer"] as const)(
+	"rechecks %s access when another restart saves the app during file admission",
+	async (role) => {
+		await prepareSource();
+		await withPeer(async (peer) => {
+			finalText(peer);
+			const first = await POST(
+				request([{ ...message, id: "opening", metadata: undefined }]),
+			);
+			await first.text();
+			expect(first.status).toBe(200);
+		});
+		const session = await h
+			.db()
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("owner_user_id", "=", USER)
+			.returning(["id", "proposed_app_id", "run_id", "run_holder_nonce"])
+			.executeTakeFirstOrThrow();
+		const { id: designSessionId, proposed_app_id: appId } = session;
+		if (!appId || !session.run_id || !session.run_holder_nonce)
+			throw new Error("Expected a paused design");
+		expect(
+			await refundStaleDesignSessionRun(designSessionId, {
+				mode: "build",
+				runId: session.run_id,
+				nonce: session.run_holder_nonce,
+			}),
+		).toBe("reaped");
+		const target = { kind: "design-session" as const, designSessionId };
+		const retired = await loadThread(target, THREAD, USER);
+		if (retired?.expired_build_pause?.kind !== "message")
+			throw new Error("Expected an expired message checkpoint");
+		const history = retired.messages as NovaUIMessage[];
+		const winner: NovaUIMessage = {
+			id: "winning-tab",
+			role: "user",
+			parts: [{ type: "text", text: "The nurses collect visits." }],
+		};
+		// Commit the other tab's claim and first save between the route's
+		// original authorization and its attempt to claim the same design.
+		readTextObject.mockImplementationOnce(async () => {
+			const runId = "winner";
+			const { holderNonce } = await claimAndReserveDesignSessionRun(
+				designSessionId,
+				runId,
+				USER,
+				CREDITS_PER_BUILD,
+				PROJECT,
+			);
+			const claim = { actorUserId: USER, runId, holderNonce };
+			await upsertThreadTurn({
+				...claim,
+				target,
+				expectedProjectId: PROJECT,
+				threadId: THREAD,
+				threadType: "build",
+				streamId: "winning-stream",
+				messages: [...history, winner],
+				clearInputRound: true,
+			});
+			await materializeDesignFixture({
+				...claim,
+				designSessionId,
+				appId,
+				projectId: PROJECT,
+			});
+			await h.seedProjectMember(USER, PROJECT, role);
+			return "Visit workflow";
+		});
+		const response = await POST(
+			request([...history, message], {
+				designSessionId,
+				expiredBuildPauseId: retired.expired_build_pause.id,
+			}),
+		);
+		const body = await response.json();
+		if (role === "viewer") {
+			expect(response.status).toBe(404);
+			expect(body).toEqual({ error: "App not found", type: "not_found" });
+		} else {
+			expect(response.status).toBe(409);
+			expect(body).toEqual({
+				code: "input_round_stale",
+				threadId: THREAD,
+				inputRound: null,
+				activeStreamId: "winning-stream",
+			});
+		}
+		expect(await consumed()).toBe(CREDITS_PER_BUILD);
+		expect(await loadThread(target, THREAD, USER)).toMatchObject({
+			active_stream_id: "winning-stream",
+			messages: [...history, winner],
 		});
 	},
 );
