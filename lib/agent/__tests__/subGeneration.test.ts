@@ -391,13 +391,31 @@ it("finishes an enabled local diagnostic write before returning malformed output
 	}
 });
 
-it("meters a replaced stream and a completed extraction once each before returning the final receipt", async () => {
-	let retries = 0;
+it("meters a replaced stream, an opening failure and the completed extraction once each in order", async () => {
+	const settledBeforeRetry: number[] = [];
 	const tracked: unknown[] = [];
 	const result = await withAcceptedStreamFailure(
 		MODEL,
 		(response) => {
-			retries++;
+			settledBeforeRetry.push(tracked.length);
+			if (settledBeforeRetry.length === 1) {
+				// The provider rejects this attempt while opening the stream.
+				// Its receipt must replace neither neighbor, even on the last retry.
+				response.writeHead(200, {
+					"content-type": "text/event-stream",
+					"retry-after-ms": "0",
+				});
+				const event = {
+					type: "response.failed",
+					sequence_number: 0,
+					response: {
+						error: { code: "server_error", message: "Please try again." },
+						usage: { input_tokens: 5, output_tokens: 0 },
+					},
+				};
+				response.end(`data: ${JSON.stringify(event)}\n\n`);
+				return;
+			}
 			respondWithObject(response, '{"answer":"yes","note":null}');
 		},
 		(model) =>
@@ -405,7 +423,7 @@ it("meters a replaced stream and a completed extraction once each before returni
 				tracked.push(usage);
 			}),
 	);
-	expect(retries).toBe(1);
+	expect(settledBeforeRetry).toEqual([1, 2]);
 	expect(result.object).toEqual({ answer: "yes" });
 	expect(result.usage).toMatchObject({ inputTokens: 11, outputTokens: 7 });
 	expect(tracked).toEqual([
@@ -420,6 +438,11 @@ it("meters a replaced stream and a completed extraction once each before returni
 			},
 			outputTokenDetails: { textTokens: 1, reasoningTokens: 1 },
 		},
+		expect.objectContaining({
+			inputTokens: 5,
+			outputTokens: 0,
+			totalTokens: 5,
+		}),
 		result.usage,
 	]);
 });
