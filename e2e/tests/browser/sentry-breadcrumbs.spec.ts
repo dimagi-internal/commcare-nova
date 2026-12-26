@@ -56,6 +56,7 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 		expect(spans).toContain("synthetic measurement");
 		expect(spans).toContain("synthetic diagnostic");
 		expect(spans).toContain("Case detail");
+		expect(spans).toContain("kept-label");
 		expect(spans).toContain("browser.web_vital.lcp.size");
 		expect(spans).toContain("4567");
 		expect(spans).not.toContain("private-");
@@ -70,7 +71,7 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 	}
 });
 
-for (const phase of ["load", "navigation"] as const) {
+for (const phase of ["load", "navigation", "buffer reset"] as const) {
 	test(`Replay keeps case addresses off the wire on ${phase}`, async ({
 		page,
 	}) => {
@@ -83,18 +84,22 @@ for (const phase of ["load", "navigation"] as const) {
 		try {
 			const address = "/build/app/module/cases/private-123%2F456";
 			if (phase === "load") {
-				await page.addInitScript(
-					(url) => history.replaceState({}, "", url),
-					address,
-				);
+				await page.addInitScript((url) => {
+					if (window === window.top && location.protocol === "http:")
+						history.replaceState({}, "", url);
+				}, address);
 			}
-			await page.goto(peer.origin);
-			if (phase === "navigation") {
+			await page.goto(
+				phase === "buffer reset" ? peer.origin + "/?buffer" : peer.origin,
+			);
+			if (phase !== "load") {
 				await page.evaluate((url) => {
 					history.pushState({}, "", url);
 					history.pushState({}, "", "/build/app/module/results");
 				}, address);
 			}
+			if (phase === "buffer reset")
+				await page.evaluate(() => window.sentryReplay.resetBuffer());
 			await page.getByRole("checkbox").check();
 			const recording = await page.evaluate(() => window.sentryReplay.read());
 			expect(recording).toBe("");
@@ -122,7 +127,11 @@ test("Replay keeps the page layout without DOM case identifiers, reference text 
 		},
 	);
 	try {
-		await page.goto(peer.origin);
+		// An older document can still supply the full referrer. Keep this
+		// unrelated page's recording without the previous page's case ID.
+		const referer = `${peer.origin}/build/app/module/cases/private-previous`;
+		await page.goto(peer.origin, { referer });
+		expect(await page.evaluate(() => document.referrer)).toBe(referer);
 		await page.evaluate(() => {
 			const button = document.createElement("button");
 			button.className = "case-row-layout";

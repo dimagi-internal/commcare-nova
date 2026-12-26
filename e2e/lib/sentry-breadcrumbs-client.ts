@@ -25,6 +25,10 @@ const api = {
 				op: "ui.webvital.lcp",
 				attributes: {
 					"url.full": "https://example.test/build/app/module/cases/private-id",
+					"http.request.header.referer": [
+						"https://example.test/build/app/module/cases/private-header",
+					],
+					"test.labels": ["kept-label"],
 					"browser.web_vital.inp.target": "input#private-id",
 					"browser.web_vital.lcp.element": "button[title=private-name]",
 					"browser.web_vital.lcp.id": "private-id",
@@ -39,6 +43,7 @@ const api = {
 			}).end();
 			Sentry.captureEvent({
 				message: "synthetic diagnostic",
+				extra: { url: "/build/app/module/cases/private-legacy" },
 				transaction: "/build/app/module/cases/private-id",
 				request: {
 					url: "https://example.test/build/app/module/cases/private-request",

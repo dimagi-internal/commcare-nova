@@ -5,7 +5,13 @@
 import * as Sentry from "@sentry/nextjs";
 import { SENTRY_TUNNEL_PATH } from "./lib/hostnames";
 import { includesCaseAddress } from "./lib/routing/caseAddress";
-import { browserReplayPrivacy, caseReplayGuard } from "./sentry.dataCollection";
+import {
+	browserReplayPrivacy,
+	caseReplayGuard,
+	filterBrowserCaseFields,
+} from "./sentry.dataCollection";
+
+const guard = caseReplayGuard();
 
 Sentry.init({
 	tunnel: { path: SENTRY_TUNNEL_PATH },
@@ -27,18 +33,13 @@ Sentry.init({
 		Sentry.breadcrumbsIntegration({
 			dom: { maskAttribute: () => "[Filtered]" },
 		}),
-		caseReplayGuard(),
+		guard,
 		Sentry.replayIntegration(browserReplayPrivacy),
 	],
 	// The SDK copies the nearest component annotation separately from
 	// its masked path.
 	beforeBreadcrumb(crumb) {
-		if (
-			includesCaseAddress(crumb.data?.from) ||
-			includesCaseAddress(crumb.data?.to) ||
-			includesCaseAddress(crumb.data?.url)
-		)
-			return null;
+		if (!guard.beforeBreadcrumb(crumb)) return null;
 		if (
 			!crumb.data ||
 			(crumb.category !== "ui.click" && crumb.category !== "ui.input")
@@ -49,14 +50,7 @@ Sentry.init({
 	},
 	beforeSend(event) {
 		// Keep the error when a page or its referrer names an open case.
-		if (includesCaseAddress(event.request?.url)) delete event.request?.url;
-		if (includesCaseAddress(event.transaction)) delete event.transaction;
-		const headers = event.request?.headers;
-		if (headers) {
-			for (const name of Object.keys(headers)) {
-				if (includesCaseAddress(headers[name])) delete headers[name];
-			}
-		}
+		filterBrowserCaseFields(event);
 		return event;
 	},
 	// Streamed Web Vitals build their own DOM selectors. Keep timings and
@@ -64,8 +58,10 @@ Sentry.init({
 	beforeSendSpan(span) {
 		if (includesCaseAddress(span.name)) span.name = "Case detail";
 		for (const key of Object.keys(span.attributes)) {
+			const value = span.attributes[key];
 			if (
-				includesCaseAddress(span.attributes[key]) ||
+				includesCaseAddress(value) ||
+				(Array.isArray(value) && value.some(includesCaseAddress)) ||
 				key === "browser.web_vital.inp.target" ||
 				key === "browser.web_vital.lcp.element" ||
 				key === "browser.web_vital.lcp.id" ||

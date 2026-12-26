@@ -7,6 +7,8 @@ import {
 // Use a fresh client and an in-memory transport. The real recorder writes
 // uncompressed segments so the test can inspect both snapshots and edits.
 const recordings: string[] = [];
+const guard = caseReplayGuard();
+const buffer = window.location.search === "?buffer";
 const initial = document.createElement("section");
 initial.className = "initial-view";
 initial.dataset.detailCaseId = "private-initial";
@@ -33,8 +35,15 @@ const replay = Sentry.replayIntegration({
 Sentry.init({
 	dsn: "https://local@localhost/1",
 	defaultIntegrations: false,
-	integrations: [caseReplayGuard(), replay],
-	replaysSessionSampleRate: 1,
+	integrations: [
+		Sentry.breadcrumbsIntegration({ dom: false }),
+		Sentry.httpContextIntegration(),
+		guard,
+		replay,
+	],
+	beforeBreadcrumb: guard.beforeBreadcrumb,
+	replaysSessionSampleRate: buffer ? 0 : 1,
+	replaysOnErrorSampleRate: buffer ? 1 : 0,
 	transport: () => ({
 		send(envelope) {
 			for (const [header, payload] of envelope[1]) {
@@ -50,6 +59,14 @@ Sentry.init({
 } satisfies Sentry.BrowserOptions);
 
 const api = {
+	resetBuffer: async () => {
+		if (replay.getRecordingMode() !== "buffer")
+			throw new Error("Expected an error buffer");
+		await replay.stop({ flush: false });
+		replay.start();
+		if (replay.getRecordingMode() !== "session")
+			throw new Error("Expected a fresh recording");
+	},
 	read: async () => {
 		await replay.stop();
 		return recordings.join("\n");
