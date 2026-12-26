@@ -73,6 +73,38 @@ describe("createOpenPartTracker", () => {
 		expect(t.closures()).toEqual([c({ type: "finish-step" })]);
 	});
 
+	it("keeps preliminary output open, leaves a denial final and preserves the step metadata", () => {
+		const tracker = createOpenPartTracker();
+		tracker.observe({ type: "start-step" });
+		for (const toolCallId of ["pending", "denied"]) {
+			tracker.observe({
+				type: "tool-input-available",
+				toolName: "getLanguages",
+				toolCallId,
+				input: {},
+			});
+		}
+		tracker.observe({
+			type: "tool-output-available",
+			toolCallId: "pending",
+			output: {},
+			preliminary: true,
+		});
+		tracker.observe({ type: "tool-output-denied", toolCallId: "denied" });
+		const boundary = {
+			type: "finish-step" as const,
+			lateToolCallIds: ["previous"],
+		};
+		expect(tracker.closures("Stopped", boundary)).toEqual([
+			{
+				type: "tool-output-error",
+				toolCallId: "pending",
+				errorText: "Stopped",
+			},
+			boundary,
+		]);
+	});
+
 	it("resets after closures — the retried attempt starts clean", () => {
 		const t = createOpenPartTracker();
 		t.observe(c({ type: "start-step" }));

@@ -71,6 +71,72 @@ const saved: UIMessage = {
 	],
 };
 
+it("keeps late retry closures with the saved inputs and still shows the new answer and notice", async () => {
+	const interrupted: UIMessage = {
+		id: "assistant",
+		role: "assistant",
+		parts: [
+			{ type: "step-start" },
+			{ type: "text", text: "Checking", state: "done" },
+			{ type: "reasoning", id: "r", text: "Looking", state: "done" },
+			{
+				type: "tool-getLanguages",
+				toolCallId: "partial",
+				state: "output-error",
+				input: undefined,
+				errorText: "Interrupted",
+			},
+		],
+	};
+	const chat = coldChat([interrupted], async () =>
+		response(
+			{ type: "data-seed-steps", data: { steps: 0 }, transient: true },
+			{ type: "start", messageId: interrupted.id },
+			{ type: "start-step" },
+			{ type: "text-start", id: "text" },
+			{ type: "text-delta", id: "text", delta: "Checking" },
+			{ type: "reasoning-start", id: "r" },
+			{ type: "reasoning-delta", id: "r", delta: "Looking" },
+			{
+				type: "tool-input-start",
+				toolName: "getLanguages",
+				toolCallId: "partial",
+			},
+			// Older logs included the provider's step boundary before retry cleanup.
+			{ type: "finish-step" },
+			{ type: "text-end", id: "text" },
+			{ type: "reasoning-end", id: "r" },
+			{
+				type: "tool-output-error",
+				toolCallId: "partial",
+				errorText: "Interrupted",
+			},
+			{ type: "finish-step" },
+			{ type: "start-step" },
+			...text("The retry worked."),
+			{ type: "finish-step" },
+			...text("Work is pending."),
+		),
+	);
+	try {
+		await chat.resumeStream();
+		expect(chat.error).toBeUndefined();
+		expect(chat.messages).toEqual([
+			{
+				...interrupted,
+				parts: [
+					...interrupted.parts,
+					{ type: "step-start" },
+					{ type: "text", text: "The retry worked.", state: "done" },
+					{ type: "text", text: "Work is pending.", state: "done" },
+				],
+			},
+		]);
+	} finally {
+		await chat.stop();
+	}
+});
+
 it("uses only completed steps to resume a second time after an interrupted step", async () => {
 	const local: UIMessage = {
 		...saved,

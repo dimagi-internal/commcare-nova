@@ -2085,6 +2085,96 @@ describe("barrier persistence", () => {
 		await wirePromise;
 	}, 30_000);
 
+	it("closes partial tool input before the saved step boundary when a provider retry follows", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.beginTool("getLanguages", "partial");
+		first.fail("The server had an error.", "server_error");
+		const retry = peer.response();
+		const response = await post(editTurnRequest());
+		const streamId = response.headers.get("x-workflow-run-id");
+		if (!streamId) throw new Error("no stream id");
+		const body = responseText(response);
+		await pollFor(async () => (peer.requests.length === 2 ? true : undefined));
+		const saved = await pollFor(async () => {
+			const row = await threadRowMaybe(THREAD);
+			return row?.messages.find((m) => m.role === "assistant");
+		});
+		const chunks = (await chunkRows(streamId)).flatMap(
+			(row) => row.chunks as UIMessageChunk[],
+		);
+		expect(
+			chunks
+				.map((chunk) => chunk.type)
+				.filter(
+					(type) =>
+						type === "start-step" ||
+						type === "finish-step" ||
+						type.startsWith("tool-"),
+				),
+		).toEqual([
+			"start-step",
+			"tool-input-start",
+			"tool-output-error",
+			"finish-step",
+		]);
+		expect(saved.parts).toMatchObject([
+			{ type: "step-start" },
+			{
+				type: "tool-getLanguages",
+				toolCallId: "partial",
+				state: "output-error",
+			},
+		]);
+		retry.text("Recovered");
+		retry.finish();
+		await body;
+		const row = await threadRow(THREAD);
+		expect(row.active_stream_id).toBeNull();
+		expect(row.messages.at(-1)?.parts).toMatchObject([
+			...saved.parts,
+			{ type: "step-start" },
+			{ type: "text", text: "Recovered", state: "done" },
+		]);
+	});
+
+	it("reports a terminal interruption without promising a retry or leaving a tool pending", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.beginTool("getLanguages", "unfinished");
+		first.fail("Invalid request.");
+		const response = await post(editTurnRequest());
+		const streamId = response.headers.get("x-workflow-run-id");
+		if (!streamId) throw new Error("no stream id");
+		await responseText(response);
+		const chunks = (await chunkRows(streamId)).flatMap(
+			(row) => row.chunks as UIMessageChunk[],
+		);
+		expect(
+			chunks.filter(
+				(chunk) =>
+					chunk.type === "finish-step" || chunk.type === "tool-output-error",
+			),
+		).toMatchObject([
+			{
+				type: "tool-output-error",
+				toolCallId: "unfinished",
+				errorText: expect.not.stringMatching(/retr/i),
+			},
+			{ type: "finish-step" },
+		]);
+		const row = await threadRow(THREAD);
+		expect(row.active_stream_id).toBeNull();
+		expect(row.messages.at(-1)?.parts).toMatchObject([
+			{ type: "step-start" },
+			{
+				type: "tool-getLanguages",
+				toolCallId: "unfinished",
+				state: "output-error",
+			},
+		]);
+	});
+
 	it("claws a failed turn back keeping its partial for display, with the marker cleared and the id tombstoned", async () => {
 		await seedFeedEditApp();
 		const model = peer.response();

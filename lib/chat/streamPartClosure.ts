@@ -14,13 +14,14 @@
  * the route forwards; at retry time `closures()` returns the chunks that
  * close everything currently open — `text-end`/`reasoning-end` for open
  * streaming parts, a `tool-output-error` for tool calls the failure orphaned
- * (honest: the attempt was interrupted; the retry re-plans against committed
- * state), and a `finish-step` so the client resets its active-part maps
- * exactly where a completed step would. The result reads as a step that
+ * (the retry re-plans against committed state), and a single `finish-step`
+ * so persistence and replay agree on the boundary. The result reads as a step that
  * stopped, followed by the retried step — one message, nothing dangling.
  */
 
 import type { UIMessageChunk } from "ai";
+
+type StepFinish = Extract<UIMessageChunk, { type: "finish-step" }>;
 
 /** The message shown on a tool card whose call the aborted attempt orphaned. */
 const INTERRUPTED_TOOL_MESSAGE =
@@ -29,12 +30,16 @@ const INTERRUPTED_TOOL_MESSAGE =
 export interface OpenPartTracker {
 	/** Observe every SA chunk the route forwards, in order. */
 	observe(chunk: UIMessageChunk): void;
+	hasOpenParts(): boolean;
+	/** Recognize cleanup for a skipped input, including the starts that
+	 * Workflow synthesizes when an old log closes a part after finish-step. */
+	isLateClosure(chunk: UIMessageChunk): boolean;
 	/**
 	 * The chunks that cleanly close everything currently open, in safe order
 	 * (parts first, then the step). Resets the tracker — the retried attempt
 	 * starts from a clean slate, exactly like the client does.
 	 */
-	closures(toolErrorText?: string): UIMessageChunk[];
+	closures(toolErrorText?: string, boundary?: StepFinish): UIMessageChunk[];
 }
 
 export function createOpenPartTracker(): OpenPartTracker {
@@ -71,17 +76,42 @@ export function createOpenPartTracker(): OpenPartTracker {
 				openToolCalls.add(chunk.toolCallId);
 				break;
 			case "tool-input-error":
-			case "tool-output-available":
+			case "tool-output-denied":
 			case "tool-output-error":
 				openToolCalls.delete(chunk.toolCallId);
+				break;
+			case "tool-output-available":
+				if (!chunk.preliminary) openToolCalls.delete(chunk.toolCallId);
 				break;
 			default:
 				break;
 		}
 	}
 
+	function hasOpenParts(): boolean {
+		return (
+			openText.size > 0 || openReasoning.size > 0 || openToolCalls.size > 0
+		);
+	}
+
+	function isLateClosure(chunk: UIMessageChunk): boolean {
+		switch (chunk.type) {
+			case "text-start":
+			case "text-end":
+				return openText.has(chunk.id);
+			case "reasoning-start":
+			case "reasoning-end":
+				return openReasoning.has(chunk.id);
+			case "tool-output-error":
+				return openToolCalls.has(chunk.toolCallId);
+			default:
+				return false;
+		}
+	}
+
 	function closures(
 		toolErrorText = INTERRUPTED_TOOL_MESSAGE,
+		boundary?: StepFinish,
 	): UIMessageChunk[] {
 		const out: UIMessageChunk[] = [];
 		for (const id of openText) {
@@ -97,8 +127,8 @@ export function createOpenPartTracker(): OpenPartTracker {
 				errorText: toolErrorText,
 			} as UIMessageChunk);
 		}
-		if (stepOpen || out.length > 0) {
-			out.push({ type: "finish-step" } as UIMessageChunk);
+		if (boundary || stepOpen || out.length > 0) {
+			out.push(boundary ?? { type: "finish-step" });
 		}
 		openText.clear();
 		openReasoning.clear();
@@ -107,5 +137,5 @@ export function createOpenPartTracker(): OpenPartTracker {
 		return out;
 	}
 
-	return { observe, closures };
+	return { observe, hasOpenParts, isLateClosure, closures };
 }

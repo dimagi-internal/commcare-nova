@@ -27,8 +27,8 @@
  *    has never seen (a newer turn claimed between hydration and the GET)
  *    correctly windows nothing.
  *  - Skip the first `hydratedSteps − seedOffset` steps through their
- *    `finish-step` chunks. Anything that follows the last saved step is new,
- *    including a terminal notice without a step of its own.
+ *    `finish-step` chunks, including retry cleanup for those same parts in
+ *    older logs. Keep a terminal notice without a step of its own.
  *
  * Three chunk classes always pass, mid-skip or not:
  *  - transient `data-*` chunks: session/event state (conversation events,
@@ -51,6 +51,7 @@
  */
 
 import type { UIMessageChunk } from "ai";
+import { createOpenPartTracker } from "./streamPartClosure";
 
 /** The stream's first chunk: `{ steps }` = the fold seed's `step-start`
  *  count. Written by the chat route, read only by this filter; transient, so
@@ -93,6 +94,8 @@ export function createHydratedStepWindow(
 	let sawSeedOffset = false;
 	let skipTarget: number | null = null;
 	let streamStepsSeen = 0;
+	const skipped = createOpenPartTracker();
+	let afterBoundary = false;
 	return (chunk) => {
 		if (passing) return true;
 		const type = (chunk as { type?: unknown }).type;
@@ -148,8 +151,17 @@ export function createHydratedStepWindow(
 			}
 			return false;
 		}
-		if (type === "finish-step" && streamStepsSeen === skipTarget)
-			passing = true;
+		if (streamStepsSeen === skipTarget) {
+			if (type === "finish-step") {
+				afterBoundary = true;
+				passing = !skipped.hasOpenParts();
+			} else if (afterBoundary && !skipped.isLateClosure(chunk)) {
+				// The first genuinely new part can be a standalone notice.
+				passing = true;
+				return true;
+			}
+			skipped.observe(chunk);
+		}
 		/* Content of an already-hydrated step (part opens/deltas/closes,
 		 * `finish-step`, tool chunks): the seeded message holds it. */
 		return false;
