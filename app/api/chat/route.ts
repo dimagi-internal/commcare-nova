@@ -3548,11 +3548,10 @@ export async function POST(req: Request) {
 								: null;
 						const retry =
 							failure && shouldRetryTurn(failure, turnRetries) ? failure : null;
-						if (
-							sawFatalError &&
-							!ctx.pausedOnInput() &&
-							(retry || openParts.hasOpenParts())
-						) {
+						// A valid question can arrive before the provider reports
+						// failure. That run never commits an invitation, so the live
+						// card must close just like the stored one.
+						if (sawFatalError && (retry || openParts.hasOpenParts())) {
 							for (const closure of openParts.closures(
 								retry
 									? undefined
