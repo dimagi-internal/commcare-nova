@@ -127,7 +127,7 @@ export interface EditScrollMemory {
 	/** Virtualizer scroll offset in px (`virtualizer.scrollOffset`). */
 	offset: number;
 	/** Snapshot of measured row sizes (`virtualizer.measurementsCache`). */
-	measurements: VirtualItem[];
+	measurements: VirtualItem<string>[];
 }
 
 /**

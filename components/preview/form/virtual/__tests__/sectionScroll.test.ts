@@ -65,7 +65,7 @@ const rows: FormRow[] = [
 ];
 
 /** Every row 100px tall: row i starts at 100 * i. */
-const measured: VirtualItem[] = rows.map((row, index) => ({
+const measured: VirtualItem<string>[] = rows.map((row, index) => ({
 	index,
 	key: row.id,
 	start: index * 100,
