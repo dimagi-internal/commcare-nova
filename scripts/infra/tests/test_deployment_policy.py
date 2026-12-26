@@ -49,6 +49,7 @@ class JobExecutionTests(unittest.TestCase):
             "cpu": lambda job: job["template"]["template"]["containers"][0]["resources"]["limits"].update(cpu="1"),
             "command": lambda job: job["template"]["template"]["containers"][0].update(command=["sh"]),
             "args": lambda job: job["template"]["template"]["containers"][0].update(args=["unexpected.cjs"]),
+            "working-directory": lambda job: job["template"]["template"]["containers"][0].update(workingDir="/tmp"),
             "task-count": lambda job: job["template"].update(taskCount=2),
         }
         for name, mutate in mutations.items():
@@ -223,12 +224,39 @@ class MigrationAdmissionTests(unittest.TestCase):
 
     def test_identical_successful_artifact_uses_only_read_evidence(self):
         job, execution = completed_job_fixture(), execution_fixture()
+        # Empty defaults and omitted fields are the same task.
+        for task in (job["template"]["template"], execution["template"]):
+            task["volumes"] = []
+            task["containers"][0].update(workingDir="", volumeMounts=[])
         with patch.object(gate.policy, "_access_token", return_value="synthetic"), patch(
             "urllib.request.urlopen", side_effect=http_responses(job, execution, job),
         ) as http:
             result = self.admit()
         self.assertEqual(result, {"mode": "reused", "image": IMAGE, "execution": EXECUTION})
         self.assertEqual([request.get_method() for request in requests(http)], ["GET", "GET", "GET"])
+
+    def test_filesystem_overrides_block_job_updates_and_execution_reuse(self):
+        for field, value, reason in (
+            ("workingDir", "/tmp", "working directory"),
+            ("volumeMounts", [{"name": "extra", "mountPath": "/app"}], "volume mounts"),
+            ("volumes", [{"name": "extra", "emptyDir": {}}], "volumes"),
+        ):
+            for target in ("job", "completed", "active"):
+                job, execution = completed_job_fixture(), execution_fixture()
+                if target == "active":
+                    del job["latestCreatedExecution"]["completionTime"]
+                    del execution["completionTime"]
+                task = job["template"]["template"] if target == "job" else execution["template"]
+                owner = task if field == "volumes" else task["containers"][0]
+                owner[field] = value
+                image = IMAGE.replace("a" * 64, "b" * 64) if target == "job" else IMAGE
+                with self.subTest(field=field, target=target), patch.object(
+                    gate.policy, "_access_token", return_value="synthetic",
+                ), patch("urllib.request.urlopen", side_effect=http_responses(job, execution)) as http:
+                    with self.assertRaisesRegex(gate.policy.DeploymentPolicyError, reason):
+                        self.admit(image)
+                    self.assertEqual([request.get_method() for request in requests(http)],
+                                     ["GET"] if target == "job" else ["GET", "GET"])
 
     def test_job_or_latest_execution_change_refuses_cached_success(self):
         for change in ("etag", "latest"):

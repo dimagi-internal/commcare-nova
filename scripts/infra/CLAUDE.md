@@ -31,6 +31,9 @@ deploys it. Keep that shared Dockerfile + `.dockerignore` boundary intact: a
 host-side `npm run build` cannot prove that production's filtered context
 contains every build and runner input.
 
+Job provisioning resets the working directory to the image default and clears
+all volumes and mounts. Both the Job and the Execution must retain those
+defaults so their relative script paths resolve to the image's own files.
 Each Job execution first reads the reconciled Job generation, proves its sole
 container image, service account, command, dry-run/default args, task count,
 parallelism, retry policy, and timeout match the checked-in contract, then

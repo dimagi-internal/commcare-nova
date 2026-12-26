@@ -221,6 +221,8 @@ class InfrastructureTests(unittest.TestCase):
             process.assert_not_called()
         self.assertIn("PLAN gcloud run jobs deploy", output.getvalue())
         self.assertIn("--args=legacy-preplan-repair.cjs", output.getvalue())
+        for flag in ("--workdir=", "--clear-volume-mounts", "--clear-volumes"):
+            self.assertIn(flag, output.getvalue().split())
         self.assertNotIn("--execute", output.getvalue())
 
 
