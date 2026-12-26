@@ -66,9 +66,11 @@ capability and the next step. A change made in CommCare HQ is yours to decide
 on; see [Changes made in CommCare HQ](#changes-made-in-commcare-hq).
 
 If Nova cannot confirm the complete list of project spaces your key can reach,
-it reports the connection problem instead of showing an incomplete list. A
-status check that cannot read reliable build or release information keeps the
-last confirmed status.
+it reports the connection problem instead of showing an incomplete list.
+If you replace your key while the list is refreshing, Nova keeps the spaces
+for your new key. If another tab changes the connection while Nova verifies
+a key, Nova leaves that change in place. A status check that cannot read reliable build or release
+information keeps the last confirmed status.
 
 #### What the project space's plan includes
 
@@ -653,6 +655,11 @@ stands in.
 **Every new account comes with a password, shown once.** Copy them before you
 leave the page. Nova keeps no copy, so a password you lose has to be reset on
 CommCare HQ.
+
+If you disconnect or change your API key while Nova is making workers, Nova
+stops before the next account or place assignment. You still get the passwords
+for accounts already made. Once you've checked the connection in Settings, you
+can choose **Make workers** again to finish assigning places.
 
 Ticking a persona that already has an account brings that account into step with
 what the app says now, rather than making a second one. Its password is

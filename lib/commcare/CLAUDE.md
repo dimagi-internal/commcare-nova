@@ -2835,6 +2835,10 @@ The `interval` kind covers both relative-interval and threshold-flag UX through 
 
 ## CommCare HQ upload
 
+`importApp` rechecks the publisher's grant after any 429 wait and after a
+successful save-counter check, before sending the app. If that grant ends,
+the publisher settles its hold as unsent.
+
 `importApp` creates an app, or — given the optional HQ app id — updates that
 app in place: HQ's import endpoint takes an `app_id` multipart field
 (`corehq/apps/app_manager/views/app_import_api.py::_handle_import_app`,

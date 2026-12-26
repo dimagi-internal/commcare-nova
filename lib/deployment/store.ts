@@ -3576,7 +3576,7 @@ const REMOTE_WRITE_HOLD_SECONDS = {
 	"lookup-json": HQ_LOOKUP_JSON_WRITE_DEADLINE_MS / 1_000 + 5 * 60,
 	/** One batch of places: its 30-second deadline, then five minutes. */
 	places: 30 + 5 * 60,
-	/** A worker's create and its places' update, 30 seconds each, then five minutes. */
+	/** Keep the create open through a possible place assignment and the grace period. */
 	worker: 2 * 30 + 5 * 60,
 } as const;
 
@@ -3930,6 +3930,30 @@ export async function admitAppWrite(
 				}),
 		};
 	});
+}
+
+/** An import may wait for a throttle window or a final save-counter read.
+ * Recheck the grant and deployment under the original fence, without
+ * opening another write or consuming the publish's confirmations again. */
+export async function recheckImportAuthority(
+	scope: DeploymentScope,
+	target: DeploymentTargetKey,
+	fence: DeploymentFence,
+): Promise<void> {
+	await withDeploymentRow(
+		scope,
+		target,
+		{ ensure: false, ...fence },
+		async (tx, row) => {
+			await scope.requireOperation?.(tx);
+			await authorizePublishDecision(
+				tx,
+				scope,
+				row.id,
+				fence.manageInstallations,
+			);
+		},
+	);
 }
 
 /** The last read stopped an admitted import before a byte was sent. Settle
@@ -7136,7 +7160,8 @@ export async function recordPushedResources(
 
 /**
  * Record the levels a person confirmed take workers in the project space,
- * immediately before provisioning writes the first account there. Under the
+ * immediately before the username search. Even a search without new
+ * confirmations needs current permission and the original HQ connection. Under the
  * fence: an ending since throws `DeploymentEndedError` and records nothing.
  * One already in force is kept as it is, so its first confirmer stays on
  * record.
@@ -7147,13 +7172,13 @@ export async function recordWorkerLevelConfirmations(
 	levelCodes: readonly string[],
 	fence: DeploymentFence,
 ): Promise<void> {
-	if (levelCodes.length === 0) return;
 	await withDeploymentRow(
 		scope,
 		target,
 		{ ensure: false, expectedEndings: fence.expectedEndings },
 		async (tx, row) => {
 			await scope.requireOperation?.(tx);
+			if (levelCodes.length === 0) return;
 			await insertDeploymentConfirmationsInTransaction(
 				tx,
 				row.id,

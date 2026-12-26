@@ -194,6 +194,9 @@ export const MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING =
 export const MEDIA_NOT_SENT_AFTER_ACCESS_WARNING =
 	"This app was deleted, or you can no longer edit it, right after it landed, so Nova didn't send its pictures and sounds. Once you can edit it again, publishing again sends them.";
 
+export const MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING =
+	"CommCare HQ received the app, but your connection changed before Nova could send all its pictures and sounds. You can check your connection in Settings and publish again.";
+
 /** The warning when a table or place could not be read back after its push. */
 export const RESOURCES_READ_BACK_FAILED_WARNING =
 	"Nova published this app's lookup tables and places but couldn't read every one of them back, so the next publish will ask before it writes over those.";

@@ -48,6 +48,7 @@ import { mediaUploadBatches } from "@/lib/commcare/multimedia/uploadBatches";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { restoreApp, softDeleteApp } from "@/lib/db/apps";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
+import { deleteCommCareSettings } from "@/lib/db/settings";
 import type { BlueprintDoc, MediaAssetId } from "@/lib/domain";
 import { createLookupTable, replaceLookupRows } from "@/lib/lookup/service";
 import { PLAN_FEATURE_IDS } from "@/lib/publish/planFeatures";
@@ -56,6 +57,7 @@ import {
 	APP_READ_BACK_FAILED_WARNING,
 	HQ_CHANGED_DURING_PUSH_MESSAGE,
 	MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+	MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
 	MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING,
 } from "../remoteChanges";
 import type { PublishOutcome } from "../service";
@@ -1264,6 +1266,11 @@ describe("the record after an upload", () => {
 	 * record that names the Project's other members. */
 	const COLLEAGUE = "colleague-who-confirmed";
 	it.each([
+		[
+			"left on a disconnected HQ account",
+			() => deleteCommCareSettings(ACTOR),
+			true,
+		],
 		["deleted", () => softDeleteApp(APP, "creator"), false],
 		[
 			"left to a publisher who can only view it",
@@ -1306,7 +1313,11 @@ describe("the record after an upload", () => {
 				serve(peer, "source-live");
 				const outcome = await publish(doc);
 				if (!outcome.landed) throw new Error("Expected the publish to land");
-				expect(outcome.warnings).toContain(MEDIA_NOT_SENT_AFTER_ACCESS_WARNING);
+				expect(outcome.warnings).toContain(
+					loss === "left on a disconnected HQ account"
+						? MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING
+						: MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+				);
 				expect(requests(peer, sent)).not.toContain(`POST ${MEDIA}`);
 				expect(outcome.sent).toEqual([
 					expect.objectContaining({

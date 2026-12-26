@@ -22,6 +22,7 @@ import {
 	type CommCareSettingsPublic,
 	deleteCommCareSettings,
 	getCommCareSettings,
+	readCommCareConnectionEpoch,
 	refreshApprovedDomains,
 	saveCommCareSettings,
 } from "@/lib/db/settings";
@@ -74,6 +75,7 @@ export async function verifyAndSaveCredentials(
 
 		const creds = { username: username.trim(), apiKey: apiKey.trim(), server };
 
+		const expectedEpoch = await readCommCareConnectionEpoch(session.user.id);
 		const accessible = await discoverAccessibleDomains(creds);
 		if (!Array.isArray(accessible)) {
 			return {
@@ -92,12 +94,19 @@ export async function verifyAndSaveCredentials(
 			};
 		}
 
-		await saveCommCareSettings(session.user.id, {
+		const saved = await saveCommCareSettings(session.user.id, {
+			expectedEpoch,
 			username: creds.username,
 			apiKey: creds.apiKey,
 			server,
 			approvedDomains: accessible,
 		});
+		if (!saved)
+			return {
+				success: false,
+				error:
+					"Your CommCare HQ connection changed during verification, so Nova didn't save this key. You can reload Settings to see your current connection.",
+			};
 
 		return {
 			success: true,

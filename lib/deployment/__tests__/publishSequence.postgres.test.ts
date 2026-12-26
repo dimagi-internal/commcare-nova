@@ -92,7 +92,11 @@ import {
 } from "@/lib/db/__tests__/heldPlacementApp";
 import { claimHqAppInTransaction } from "@/lib/db/hqAppClaims";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
-import { saveCommCareSettings } from "@/lib/db/settings";
+import {
+	deleteCommCareSettings,
+	readCommCareConnectionEpoch,
+	saveCommCareSettings,
+} from "@/lib/db/settings";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import { readPlacementHolds } from "@/lib/doc/placementHolds";
 import type { Mutation } from "@/lib/doc/types";
@@ -561,6 +565,41 @@ function placesTaken(peer: MockAgent) {
 // ── The order of a first publish ────────────────────────────────────────
 
 describe("a first publish", () => {
+	it("records the shell but withholds the content if the same account changes keys during creation", async () => {
+		const doc = await seed();
+		await withPeer(async (peer) => {
+			vi.mocked(encrypt).mockResolvedValueOnce("new-ciphertext");
+			accepted(peer, 201, HQ_APP, undefined, async () => {
+				await saveCommCareSettings(ACTOR, {
+					expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
+					username: "account",
+					apiKey: "replacement",
+					server: TARGET.server,
+					approvedDomains: [{ name: TARGET.domain, displayName: "Clinic" }],
+				});
+			});
+			serve(peer, SOURCE, "source-shell");
+			await expect(publish(doc)).rejects.toMatchObject({
+				code: "not_permitted",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+			expect(requests(peer).filter((line) => line.startsWith("POST"))).toEqual([
+				`POST ${IMPORT}`,
+			]);
+			expect((await state())?.active).toMatchObject([
+				{ kind: "app", remoteId: HQ_APP, pushedRevision: null },
+			]);
+			expect(
+				await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where(openRemoteWrite)
+					.execute(),
+			).toEqual([]);
+		});
+	});
+
 	it("creates the empty app, reads it, fills it with derived ids, then sends the media", async () => {
 		const image = testMediaAssetId("sequence-image");
 		const png = readFileSync("public/nova-icons/household.png");
@@ -1366,7 +1405,61 @@ describe("a failure after the shell is mapped", () => {
 
 // ── HQ's rate limit between the two imports ─────────────────────────────
 
-describe("a 429 on the update", () => {
+describe("a 429 on the import", () => {
+	it.each([
+		["create", "disconnection"],
+		["update", "disconnection"],
+		["update", "loss of edit access"],
+	] as const)(
+		"settles the %s without retrying after %s",
+		async (stage, loss) => {
+			const doc = await seed();
+			await withPeer(async (peer) => {
+				if (stage === "update") {
+					accepted(peer, 201);
+					serve(peer, SOURCE, "source-shell");
+				}
+				const limited = retainedPublishRead("import-429-second");
+				let sent: string[] = [];
+				request(peer, IMPORT, "POST").reply(async () => {
+					sent = allRequests(peer);
+					if (loss === "disconnection") await deleteCommCareSettings(ACTOR);
+					else await h.seedProjectMember(ACTOR, PROJECT, "viewer");
+					return {
+						statusCode: limited.status,
+						data: retainedBodyText(limited),
+						responseOptions: { headers: { "retry-after": "0" } },
+					};
+				});
+				await expect(publish(doc)).rejects.toMatchObject(
+					loss === "disconnection"
+						? {
+								code: "not_permitted",
+								message: expect.stringContaining(
+									"CommCare HQ connection changed",
+								),
+							}
+						: { code: "not_found" },
+				);
+				expect(allRequests(peer)).toEqual(sent);
+				const active = (await state())?.active;
+				if (stage === "update")
+					expect(active).toMatchObject([
+						{ kind: "app", remoteId: HQ_APP, pushedRevision: null },
+					]);
+				else expect(active).toEqual([]);
+				expect(
+					await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where(openRemoteWrite)
+						.execute(),
+				).toEqual([]);
+			});
+		},
+	);
+
 	it("waits out HQ's short Retry-After once and lands", async () => {
 		const doc = await seed();
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -5527,6 +5620,7 @@ describe("a table only CommCare HQ's JSON resources can carry", () => {
 					rekeyed = true;
 					vi.mocked(encrypt).mockResolvedValueOnce("another-ciphertext");
 					await saveCommCareSettings(ACTOR, {
+						expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
 						username: "account",
 						apiKey: "different-key",
 						server: TARGET.server,

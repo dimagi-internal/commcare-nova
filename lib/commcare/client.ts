@@ -887,7 +887,10 @@ interface ImportStoppedBeforeView {
  * day windows are the project space's whole budget, and a wait cannot widen
  * it. The wait runs inside the import's own deadline: one that would
  * outlast it is not begun, and one the deadline cuts short sends nothing
- * more, so either way the answer is HQ's 429.
+ * more, so either way the answer is HQ's 429. The publisher's grant can
+ * also end during the wait or the final save-counter read. A failed check
+ * there propagates before the view is reached, so the publisher can release
+ * the unsent write without treating it as a lost reply.
  */
 export function importApp(
 	creds: CommCareCredentials,
@@ -895,6 +898,8 @@ export function importApp(
 	appName: string,
 	appJson: object,
 	updateAppId?: string,
+	expectedVersion?: undefined,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse>;
 export function importApp(
 	creds: CommCareCredentials,
@@ -903,6 +908,7 @@ export function importApp(
 	appJson: object,
 	updateAppId: string,
 	expectedVersion: number,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse | ImportStoppedBeforeView>;
 export async function importApp(
 	creds: CommCareCredentials,
@@ -911,6 +917,7 @@ export async function importApp(
 	appJson: object,
 	updateAppId?: string,
 	expectedVersion?: number,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse | ImportStoppedBeforeView> {
 	if (
 		!isValidDomainSlug(domain) ||
@@ -951,6 +958,8 @@ export async function importApp(
 				});
 				if ("success" in version)
 					return { kind: "save-not-confirmed", counter: version };
+				if (!signal.aborted && version.currentVersion === expectedVersion)
+					await requireSend?.();
 				if (signal.aborted)
 					return {
 						kind: "save-not-confirmed",
@@ -991,6 +1000,9 @@ export async function importApp(
 				waitMs: wait,
 			});
 			await delay(wait, signal);
+			if (signal.aborted) break;
+			// A 429 precedes the view. Check again before even the next read.
+			await requireSend?.();
 			if (signal.aborted) break;
 		}
 

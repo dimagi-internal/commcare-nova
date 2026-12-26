@@ -2294,11 +2294,25 @@ credential and is aimed at named people, which is not something a publish
 should do on the way past. So it folds no phase, leaves the deployment's
 states where it found them, and writes only the ledger.
 
-Each worker admission and level confirmation verifies the Browser session or
-MCP bearer that started the request. When the credential ends mid-call, Nova
-stops admitting accounts and settles already-admitted writes. The original
-response still carries their one-time passwords. An ended credential cannot
-reconcile other mappings or read a refreshed deployment.
+Before the username search (even with no levels to confirm), and at each
+worker write admission, Nova verifies the browser session or MCP bearer and
+the HQ connection that started the request. Creating an account and assigning
+its places are separate admissions. When either credential ends mid-call,
+Nova stops admitting writes and settles those already admitted. The original
+response still carries their one-time passwords, including an account created
+just before its assignment was stopped. An ended credential cannot reconcile
+other mappings or read a refreshed deployment.
+
+`connectionGrant.ts::withHqConnection` also binds publishing's app, place and
+media admissions to the HQ connection preflight resolved. Under the same
+transaction as admission, `lockedHqTarget` checks the saved connection
+version, username, server and project space under a shared lock. An ordinary
+project-space refresh can keep that grant while a new save always replaces
+it. Discovery and key verification write only to the connection version they
+read before the HQ request. With no connection, a save may only insert.
+Import rechecks
+the grant after a throttle wait and after the last successful counter read,
+releasing an unsent hold if the grant ended. No lock spans the request to HQ.
 
 **A password exists in exactly one place: the answer.**
 `workerCredentials.ts` generates it, the create sends it, and the outcome

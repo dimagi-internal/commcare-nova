@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { type Kysely, sql } from "kysely";
+import { type Kysely, sql, type Transaction } from "kysely";
 import {
 	type CommCareApiError,
 	type CommCareCredentials,
@@ -54,20 +54,13 @@ export type CommCareSettingsPublic =
 			availableDomains: CommCareDomain[];
 	  };
 
-/**
- * Result of resolving credentials + target space for an upload. Mirrors the
- * pure resolver's failure shapes, plus `not_configured` for the no-settings
- * case. The decrypted key is only attached on success, so a doomed request
- * never triggers a KMS call.
- */
+/** Bind the target to this version of the connection without retaining key material. */
 export function hqConnectionDigest(
 	username: string,
 	connectionEpoch: string,
 	server: string,
 	domain: string,
 ) {
-	/* The connection's version, never its key: no key material, encrypted
-	 * or not, reaches a digest Nova stores or compares. */
 	return canonicalJsonDigest([username, connectionEpoch, server, domain]);
 }
 
@@ -94,6 +87,32 @@ export async function lockedConnection(
 		.forShare()
 		.executeTakeFirst();
 	return row?.configured ? row : undefined;
+}
+
+/** Check the current destination while admitting an operation. A refresh
+ * keeps a connection's version but can remove a project space. Saving even
+ * the same key again gives it a new version. Hold the row until commit. */
+export async function lockedHqTarget(
+	tx: Transaction<AppDatabase>,
+	userId: string,
+	target: { readonly server: string; readonly domain: string },
+	expectedDigest: string | null,
+) {
+	const current = await lockedConnection(tx, userId);
+	if (
+		!current?.commcare_username ||
+		current.commcare_server !== target.server ||
+		!current.approved_domains.some(({ name }) => name === target.domain) ||
+		(expectedDigest !== null &&
+			hqConnectionDigest(
+				current.commcare_username,
+				current.connection_epoch,
+				target.server,
+				target.domain,
+			) !== expectedDigest)
+	)
+		return undefined;
+	return current;
 }
 
 export type HqCredentialsResult =
@@ -144,10 +163,15 @@ export async function getCommCareSettings(
 	const db = await getAppDb();
 	const data = await db
 		.selectFrom("user_settings")
-		.select(["commcare_username", "commcare_server", "approved_domains"])
+		.select([
+			"commcare_username",
+			"commcare_server",
+			"approved_domains",
+			sql<boolean>`commcare_api_key <> ''`.as("configured"),
+		])
 		.where("user_id", "=", userId)
 		.executeTakeFirst();
-	if (!data) return { configured: false };
+	if (!data?.configured) return { configured: false };
 
 	const availableDomains = data.approved_domains ?? [];
 	if (
@@ -202,6 +226,7 @@ export async function resolveHqTarget(
 	const availableDomains = data?.approved_domains ?? [];
 	if (
 		!data?.commcare_username ||
+		!data.commcare_api_key ||
 		/* Same catalog check `getCommCareSettings` makes: a stored server
 		 * outside the closed set collapses to the reconnect UX here, so no
 		 * caller can carry an unrecognized installation into a deployment
@@ -262,8 +287,23 @@ export async function getHqCredentials(
 
 // ── Write operations ───────────────────────────────────────────────
 
+/** Snapshot before contacting HQ. A missing row permits an insert only. */
+export async function readCommCareConnectionEpoch(
+	userId: string,
+): Promise<string | null> {
+	const db = await getAppDb();
+	const row = await db
+		.selectFrom("user_settings")
+		.select("connection_epoch")
+		.where("user_id", "=", userId)
+		.executeTakeFirst();
+	return row?.connection_epoch ?? null;
+}
+
 /** Input shape for saving CommCare credentials. */
 export interface SaveCommCareSettingsInput {
+	/** The connection seen when the user started verification. */
+	expectedEpoch: string | null;
 	username: string;
 	apiKey: string;
 	/** The HQ deployment the key was verified against — stored with it. */
@@ -276,13 +316,13 @@ export interface SaveCommCareSettingsInput {
  * Save (or update) a user's CommCare HQ credentials.
  *
  * Encrypts the API key via Cloud KMS and stores the full reachable space set.
- * No upload default is persisted — the target is chosen per-upload — so an
- * INSERT-or-UPDATE of exactly these fields is safe.
+ * A save or disconnect during verification or encryption supersedes this
+ * request. Never upsert over another connection or recreate a deleted one.
  */
 export async function saveCommCareSettings(
 	userId: string,
 	input: SaveCommCareSettingsInput,
-): Promise<void> {
+): Promise<boolean> {
 	const encryptedKey = await encrypt(input.apiKey);
 	const db = await getAppDb();
 	const values = {
@@ -295,11 +335,22 @@ export async function saveCommCareSettings(
 		connection_epoch: randomUUID(),
 		updated_at: new Date(),
 	};
-	await db
-		.insertInto("user_settings")
-		.values({ user_id: userId, ...values })
-		.onConflict((oc) => oc.column("user_id").doUpdateSet(values))
-		.execute();
+	const saved =
+		input.expectedEpoch === null
+			? await db
+					.insertInto("user_settings")
+					.values({ user_id: userId, ...values })
+					.onConflict((oc) => oc.column("user_id").doNothing())
+					.returning("connection_epoch")
+					.executeTakeFirst()
+			: await db
+					.updateTable("user_settings")
+					.set(values)
+					.where("user_id", "=", userId)
+					.where("connection_epoch", "=", input.expectedEpoch)
+					.returning("connection_epoch")
+					.executeTakeFirst();
+	return saved !== undefined;
 }
 
 /** Outcome of a refresh — distinct failure kinds so the caller can compose
@@ -330,7 +381,12 @@ export async function refreshApprovedDomains(
 	const db = await getAppDb();
 	const data = await db
 		.selectFrom("user_settings")
-		.select(["commcare_username", "commcare_api_key", "commcare_server"])
+		.select([
+			"commcare_username",
+			"commcare_api_key",
+			"commcare_server",
+			"connection_epoch",
+		])
 		.where("user_id", "=", userId)
 		.executeTakeFirst();
 	if (
@@ -349,9 +405,16 @@ export async function refreshApprovedDomains(
 			apiKey,
 			server: data.commcare_server,
 		});
-	if (!Array.isArray(accessible))
-		return { ok: false, kind: "hq_error", error: accessible };
-	if (accessible.length === 0) return { ok: false, kind: "no_spaces" };
+	// Discovery can outlive a disconnect or another save, even on the same
+	// server and under the same username. Only the key we probed owns its
+	// results. A superseded request returns the current public settings.
+	if (!Array.isArray(accessible) || accessible.length === 0) {
+		if ((await readCommCareConnectionEpoch(userId)) !== data.connection_epoch)
+			return { ok: true, settings: await getCommCareSettings(userId) };
+		return Array.isArray(accessible)
+			? { ok: false, kind: "no_spaces" }
+			: { ok: false, kind: "hq_error", error: accessible };
+	}
 
 	await db
 		.updateTable("user_settings")
@@ -360,6 +423,7 @@ export async function refreshApprovedDomains(
 			updated_at: new Date(),
 		})
 		.where("user_id", "=", userId)
+		.where("connection_epoch", "=", data.connection_epoch)
 		.execute();
 
 	return { ok: true, settings: await getCommCareSettings(userId) };

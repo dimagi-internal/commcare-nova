@@ -8,7 +8,7 @@ import {
 import { NOVA_MCP_FLOOR_SCOPES } from "@/lib/auth-public";
 import { resolveAppScopeInTransaction } from "@/lib/db/appAccess";
 import { type AppDatabase, withAppTx } from "@/lib/db/pg";
-import { hqConnectionDigest, lockedConnection } from "@/lib/db/settings";
+import { lockedHqTarget } from "@/lib/db/settings";
 import {
 	assignmentOperationScope,
 	type DestinationOwnerAccess,
@@ -51,20 +51,13 @@ export async function authorizeAssignmentExport(
 		...NOVA_MCP_FLOOR_SCOPES,
 		assignmentOperationScope(purpose),
 	]);
-	const settings = await lockedConnection(tx, scope.actorUserId);
-	if (
-		!settings?.commcare_username ||
-		(connectionDigest !== undefined &&
-			hqConnectionDigest(
-				settings.commcare_username,
-				settings.connection_epoch,
-				target.server,
-				target.domain,
-			) !== connectionDigest) ||
-		settings.commcare_server !== target.server ||
-		!settings.approved_domains.some((d) => d.name === target.domain)
-	)
-		return dataAccessLost();
+	const settings = await lockedHqTarget(
+		tx,
+		scope.actorUserId,
+		target,
+		connectionDigest ?? null,
+	);
+	if (!settings) return dataAccessLost();
 	// The app resolver holds the membership gate and its row. A removed
 	// and subsequently re-granted membership cannot redeem the old plan.
 	const member =

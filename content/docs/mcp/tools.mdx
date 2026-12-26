@@ -1910,6 +1910,8 @@ An app's change can begin with menu layouts CommCare HQ holds that an earlier ve
 
 <Callout type="warn">
 **A password comes back once and exists nowhere else.** `provision_workers` generates a password for every account it creates and hands it back in `workers[].password`. Commcare Nova stores none of them and cannot show one again — a lost one is reset on HQ. **Show every password to the user immediately, before doing anything else with the result**, including when the result also carries an `error_type`: a call that stopped partway still made real accounts, and their passwords are in that same answer. That holds for `not_found` too, which a call answers when the app was deleted, or the user can no longer edit it, after it made some accounts: it makes no more, and its message says the app was deleted where the user may still edit it. An account that was updated rather than created has `password: null`, because its person's password is untouched.
+
+If the HQ connection changes or loses access to the project space, the call can return `permission_denied` with accounts already made. An account can still need its places assigned. Show the user the passwords and the message before trying again.
 </Callout>
 
 <Callout type="warn">

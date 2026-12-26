@@ -123,6 +123,7 @@ import {
 	confirmationChecks,
 	type ProjectSpaceConfirmationChecks,
 } from "./confirmations";
+import { HqConnectionChangedError, withHqConnection } from "./connectionGrant";
 import { publishedEntryPoints } from "./entryPointManifest";
 import type { PublishedEntryPointManifest } from "./entryPointTypes";
 import {
@@ -235,6 +236,7 @@ import {
 	LATER_MEDIA_NOT_SENT_WARNING,
 	lookupTableMadeAgainWarning,
 	MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+	MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
 	MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING,
 	MEDIA_NOT_SENT_AFTER_STOP_WARNING,
 	RESOURCES_READ_BACK_FAILED_WARNING,
@@ -295,6 +297,7 @@ import {
 	readFirstPublishStates,
 	readResourceBaselines,
 	readTargetIdentity,
+	recheckImportAuthority,
 	recordCreatedRemoteApp,
 	recordDeploymentMediaFiles,
 	recordImportAcknowledgement,
@@ -1247,6 +1250,23 @@ export async function publishAppToHq(
 			...preflight.ready,
 			prepared: { ...preflight.ready.prepared, doc, compiledAtSeq: seq },
 		};
+		// Bind each send to the same connection as the prepared content.
+		// Workbooks and JSON batches already check it in workbookAuthorityMatches.
+		const sendingScope = withHqConnection(
+			input.scope,
+			target,
+			ready.connectionDigest,
+		);
+		// Only called before the import view could run. A final counter read
+		// or a throttle wait can outlive the grant that admitted the import.
+		const recheckImport = (cancel: () => Promise<void>) => async () => {
+			try {
+				await recheckImportAuthority(sendingScope, target, fence);
+			} catch (error) {
+				await cancel();
+				throw error;
+			}
+		};
 
 		if (ready.lookupJsonPush !== null) {
 			const authorization = await checkHqLookupJsonWrite(
@@ -1503,7 +1523,7 @@ export async function publishAppToHq(
 		// passed preflight and what the person confirmed for it land in one
 		// transaction.
 		let deployment = await foldDeploymentAttempt(
-			input.scope,
+			sendingScope,
 			target,
 			"preflight",
 			preflight.outcome,
@@ -1664,7 +1684,7 @@ export async function publishAppToHq(
 				/* The create crosses no claim, but its record keeps a Project
 				 * move waiting while it may still land. */
 				const createWrite = await admitAppCreate(
-					input.scope,
+					sendingScope,
 					target,
 					{
 						...fence,
@@ -1678,6 +1698,11 @@ export async function publishAppToHq(
 					domain,
 					input.appName,
 					shellBody.application,
+					undefined,
+					undefined,
+					recheckImport(() =>
+						settleQuietly([createWrite], { kind: "settled" }),
+					),
 				);
 				if (!created.success) {
 					await settleQuietly(
@@ -2042,7 +2067,7 @@ export async function publishAppToHq(
 			 * always resumes at the same one. */
 			if (!resumed && locationPush !== null) {
 				const pushed = await pushLocations(
-					input.scope,
+					sendingScope,
 					target,
 					creds,
 					domain,
@@ -2373,7 +2398,7 @@ export async function publishAppToHq(
 			};
 			const importAdmission = resumed
 				? null
-				: await admitAppWrite(input.scope, target, {
+				: await admitAppWrite(sendingScope, target, {
 						...(confirmedChanges.some((change) => change.kind === "app") && {
 							reviewedRole: input.scope.role,
 						}),
@@ -2406,21 +2431,23 @@ export async function publishAppToHq(
 				return await refused("upload", APP_CHANGED_WHILE_PUBLISHING);
 			}
 			const importWrites = importAdmission ? [importAdmission.writeId] : [];
-			const result = resumed
-				? {
-						success: true as const,
-						appId,
-						version: counterBeforeRead,
-						warnings: [] as string[],
-					}
-				: await importApp(
-						creds,
-						domain,
-						input.appName,
-						hqJson,
-						appId,
-						counterBeforeRead,
-					);
+			const result =
+				importAdmission === null
+					? {
+							success: true as const,
+							appId,
+							version: counterBeforeRead,
+							warnings: [] as string[],
+						}
+					: await importApp(
+							creds,
+							domain,
+							input.appName,
+							hqJson,
+							appId,
+							counterBeforeRead,
+							recheckImport(() => cancelUnsentImport(importAdmission)),
+						);
 			if ("kind" in result) {
 				if (importAdmission) await cancelUnsentImport(importAdmission);
 				return await refused(
@@ -2973,7 +3000,7 @@ export async function publishAppToHq(
 				);
 				const batches = [...mediaUploadBatches(bulkAssets)];
 				for (const [index, batch] of batches.entries()) {
-					const mediaAdmission = await admitAppWrite(input.scope, target, {
+					const mediaAdmission = await admitAppWrite(sendingScope, target, {
 						compiledIdentity: targetIdentity,
 						...fence,
 						remoteAppId: result.appId,
@@ -2988,6 +3015,8 @@ export async function publishAppToHq(
 					}).catch((error: unknown) => {
 						if (error instanceof DeploymentEndedError)
 							return { kind: "stopped" as const };
+						if (error instanceof HqConnectionChangedError)
+							return { kind: "connection-changed" as const };
 						if (error instanceof DeploymentError && error.code === "not_found")
 							return { kind: "no-access" as const };
 						throw error;
@@ -3003,7 +3032,9 @@ export async function publishAppToHq(
 								...upload.warnings,
 								mediaAdmission.kind === "no-access"
 									? MEDIA_NOT_SENT_AFTER_ACCESS_WARNING
-									: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
+									: mediaAdmission.kind === "connection-changed"
+										? MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING
+										: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
 							],
 						};
 						break;

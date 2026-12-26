@@ -369,6 +369,7 @@ export type PreflightResult =
 			 */
 			readonly ready: {
 				readonly creds: CommCareCredentials;
+				readonly connectionDigest: string;
 				readonly domain: string;
 				readonly prepared: PreparedExportBoundary;
 				/**
@@ -3180,6 +3181,7 @@ export async function runDeploymentPreflight(
 		outcome: { status: "succeeded", at: input.now },
 		ready: {
 			creds,
+			connectionDigest: credResult.connectionDigest,
 			domain,
 			prepared: boundary.prepared,
 			lookupPush,

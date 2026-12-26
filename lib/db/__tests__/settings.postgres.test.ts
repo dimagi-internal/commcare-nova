@@ -87,6 +87,28 @@ beforeEach(() => {
 });
 
 describe("getHqCredentials — decrypt happens ONLY after the target resolves", () => {
+	it("treats a missing encrypted key as disconnected on every read", async () => {
+		await seedSettings({ domains: [PROD] });
+		await h
+			.db()
+			.updateTable("user_settings")
+			.set({ commcare_api_key: "" })
+			.where("user_id", "=", "u1")
+			.execute();
+		const { getHqCredentials, getCommCareSettings, refreshApprovedDomains } =
+			await import("../settings");
+		expect(await getCommCareSettings("u1")).toEqual({ configured: false });
+		expect(await getHqCredentials("u1")).toEqual({
+			ok: false,
+			error: "not_configured",
+		});
+		expect(await refreshApprovedDomains("u1")).toEqual({
+			ok: true,
+			settings: { configured: false },
+		});
+		expect(mocks.decrypt).not.toHaveBeenCalled();
+	});
+
 	it("single-space key, no request → ok, decrypts exactly once", async () => {
 		await seedSettings({ server: "eu", domains: [PROD] });
 		const { getHqCredentials } = await import("../settings");
@@ -171,6 +193,54 @@ describe("getHqCredentials — decrypt happens ONLY after the target resolves", 
 });
 
 describe("refreshApprovedDomains — never clobbers stored spaces on a non-success", () => {
+	it.each(["success", "no spaces", "error"] as const)(
+		"discards a late %s response when the same account replaces its key during discovery",
+		async (outcome) => {
+			await seedSettings({ domains: [PROD] });
+			const { saveCommCareSettings, refreshApprovedDomains } = await import(
+				"../settings"
+			);
+			mocks.encrypt.mockResolvedValue("replacement-ciphertext");
+			mocks.discover.mockImplementationOnce(async () => {
+				await saveCommCareSettings("u1", {
+					expectedEpoch: await readEpoch(),
+					username: "alice@example.com",
+					server: "production",
+					apiKey: "new-key",
+					approvedDomains: [CRISPR],
+				});
+				if (outcome === "error") return { success: false, status: 403 };
+				return outcome === "success" ? [PROD] : [];
+			});
+			expect(await refreshApprovedDomains("u1")).toEqual({
+				ok: true,
+				settings: {
+					configured: true,
+					username: "alice@example.com",
+					server: "production",
+					availableDomains: [CRISPR],
+				},
+			});
+			expect(await readDomains()).toEqual([CRISPR]);
+		},
+	);
+
+	it("keeps a disconnected account disconnected when discovery succeeds late", async () => {
+		await seedSettings({ domains: [PROD] });
+		const { deleteCommCareSettings, refreshApprovedDomains } = await import(
+			"../settings"
+		);
+		mocks.discover.mockImplementationOnce(async () => {
+			await deleteCommCareSettings("u1");
+			return [PROD];
+		});
+		expect(await refreshApprovedDomains("u1")).toEqual({
+			ok: true,
+			settings: { configured: false },
+		});
+		expect(await readDomains()).toBeUndefined();
+	});
+
 	it("an empty-but-successful probe returns no_spaces and writes NOTHING", async () => {
 		await seedSettings({ domains: [PROD] });
 		// A transient all-401 probe yields an empty set with no error — the case
@@ -235,15 +305,63 @@ describe("the connection version a binding names in place of the key", () => {
 		approvedDomains: [PROD],
 	};
 
+	it.each(["first connection", "replacement", "disconnect"] as const)(
+		"doesn't overwrite a %s that completed while saving an earlier key",
+		async (change) => {
+			const {
+				saveCommCareSettings,
+				deleteCommCareSettings,
+				readCommCareConnectionEpoch,
+			} = await import("../settings");
+			if (change !== "first connection")
+				await seedSettings({ domains: [PROD] });
+			const expectedEpoch = await readCommCareConnectionEpoch("u1");
+			mocks.encrypt
+				.mockResolvedValue("replacement-ciphertext")
+				.mockImplementationOnce(async () => {
+					if (change === "disconnect") await deleteCommCareSettings("u1");
+					else
+						await saveCommCareSettings("u1", {
+							...input,
+							expectedEpoch,
+							apiKey: "new-key",
+							approvedDomains: [CRISPR],
+						});
+					return "obsolete-ciphertext";
+				});
+			expect(
+				await saveCommCareSettings("u1", { ...input, expectedEpoch }),
+			).toBe(false);
+			const row = await h
+				.db()
+				.selectFrom("user_settings")
+				.select(["commcare_api_key", "approved_domains"])
+				.where("user_id", "=", "u1")
+				.executeTakeFirst();
+			expect(row).toEqual(
+				change === "disconnect"
+					? undefined
+					: {
+							commcare_api_key: "replacement-ciphertext",
+							approved_domains: [CRISPR],
+						},
+			);
+		},
+	);
+
 	it("is new on every save of the key, insert and update alike, and breaks a binding to the old one", async () => {
 		mocks.encrypt.mockResolvedValue("ciphertext-1");
 		const { saveCommCareSettings, getHqCredentials } = await import(
 			"../settings"
 		);
-		await saveCommCareSettings("u1", input);
+		expect(
+			await saveCommCareSettings("u1", { ...input, expectedEpoch: null }),
+		).toBe(true);
 		const first = await readEpoch();
 		const bound = await getHqCredentials("u1");
-		await saveCommCareSettings("u1", input);
+		expect(
+			await saveCommCareSettings("u1", { ...input, expectedEpoch: first }),
+		).toBe(true);
 		const second = await readEpoch();
 		const rebound = await getHqCredentials("u1");
 		expect(second).not.toBe(first);
