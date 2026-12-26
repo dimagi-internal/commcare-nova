@@ -234,6 +234,11 @@ test("docs search highlights real records, follows keyboard selection and recove
 				const results = search.getByRole("option");
 				await expect(results.first()).toBeVisible();
 				await expect(results.first()).toContainText("Attachment questions");
+				await expect(results.first()).toHaveAttribute("aria-selected", "true");
+				await input.press("ArrowDown");
+				await expect(results.nth(1)).toHaveAttribute("aria-selected", "true");
+				await input.press("ArrowUp");
+				await expect(results.first()).toHaveAttribute("aria-selected", "true");
 				await expect
 					.poll(() =>
 						page.evaluate(() => CSS.highlights.get("fd-search")?.size ?? 0),
@@ -283,8 +288,6 @@ test("docs search highlights real records, follows keyboard selection and recove
 						return label && cell && Math.abs(label.x - cell.x);
 					})
 					.toBeLessThan(1);
-				await input.press("ArrowDown");
-				await input.press("ArrowUp");
 				await input.press("Enter");
 				await expect(search).toHaveCount(0);
 				await expect(page).toHaveURL(/\/attachments(?:#.*)?$/);
