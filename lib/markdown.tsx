@@ -23,98 +23,18 @@
  *   a picture is drawn only from inside the label itself, never fetched, so
  *   label text causes no network request; raw HTML stays inert text.
  *
- * Both variants support `breaks: true` semantics (single newlines → `<br>`)
- * via a custom `renderRule`, since markdown-to-jsx has no native breaks option.
- *
- * Reference chip injection (for `#form/x`, `#patient/x`, `#user/x` patterns)
- * is composed on top of either variant via `withChipInjection()` — used by
- * `LabelContent` to render chips inline within markdown formatting.
+ * Chat and Web Apps labels use the parser's line breaks. Each break is
+ * its own node even when LabelContent replaces neighboring text with
+ * reference chips. Android joins soft breaks with a space.
  *
  * tiptap-markdown handles editor I/O (markdown ↔ ProseMirror) separately —
  * that's a serialization layer, not a renderer.
  */
 
 import Markdown, { type MarkdownToJSX, RuleType } from "markdown-to-jsx";
-import {
-	Children,
-	createElement,
-	Fragment,
-	type ReactNode,
-	useMemo,
-} from "react";
+import { Fragment, type ReactNode, useMemo } from "react";
 import { isInlinePicture } from "@/lib/links/inlinePicture";
 import { isOpenableAddress } from "@/lib/links/openableAddress";
-
-/* ---------------------------------------------------------------------------
- * Table key workaround
- *
- * markdown-to-jsx renders thead/tbody as a keyless array inside <table>,
- * triggering React's "unique key prop" console warning. Spreading the keyed
- * array as positional args to createElement bypasses the array wrapper.
- *
- * Upstream fix: https://github.com/quantizor/markdown-to-jsx/pull/859
- * TODO: Remove TABLE_KEY_OVERRIDES and keyedEl once PR #859 is merged and
- * markdown-to-jsx is bumped past 9.7.13.
- * ------------------------------------------------------------------------ */
-
-interface KeyedElProps extends React.PropsWithChildren {
-	[key: string]: unknown;
-}
-
-function keyedEl(tag: string, { children, ...rest }: KeyedElProps) {
-	return createElement(tag, rest, ...Children.toArray(children));
-}
-
-const TABLE_KEY_OVERRIDES: MarkdownToJSX.Overrides = {
-	table: { component: (p: KeyedElProps) => keyedEl("table", p) },
-	thead: { component: (p: KeyedElProps) => keyedEl("thead", p) },
-	tbody: { component: (p: KeyedElProps) => keyedEl("tbody", p) },
-};
-
-/* ---------------------------------------------------------------------------
- * Breaks renderRule
- *
- * markdown-to-jsx has no `breaks: true` option. This renderRule intercepts
- * text nodes containing literal newlines and splits them into text segments
- * interleaved with <br /> elements — replicating GFM softbreak behavior.
- * Runs after parsing, so code blocks and other non-text nodes are unaffected.
- * ------------------------------------------------------------------------ */
-
-function breaksRenderRule(
-	next: () => ReactNode,
-	node: MarkdownToJSX.ASTNode,
-	_renderChildren: MarkdownToJSX.ASTRender,
-	state: MarkdownToJSX.State,
-): ReactNode {
-	if (
-		node.type === RuleType.text &&
-		typeof node.text === "string" &&
-		node.text.includes("\n")
-	) {
-		const parts = node.text.split("\n");
-		return (
-			<Fragment key={state.key}>
-				{parts.map((part, i) => (
-					// biome-ignore lint/suspicious/noArrayIndexKey: static text splits from \n — never reorder
-					<Fragment key={i}>
-						{part}
-						{i < parts.length - 1 && <br />}
-					</Fragment>
-				))}
-			</Fragment>
-		);
-	}
-	return next();
-}
-
-/* ---------------------------------------------------------------------------
- * Render rule composition
- *
- * Chains multiple renderRule functions in middleware style: each rule receives
- * a `next` that delegates to the following rule, and the final rule calls
- * markdown-to-jsx's default renderer. Allows chip injection to layer on top
- * of breaks handling without either knowing about the other.
- * ------------------------------------------------------------------------ */
 
 export type RenderRule = NonNullable<MarkdownToJSX.Options["renderRule"]>;
 
@@ -179,8 +99,8 @@ const noSlug = () => "";
  *  text (`disableParsingRawHTML`) so model output like `<mother>` renders as the
  *  literal text rather than parsing to an unknown DOM element that crashes. */
 export const CHAT_OPTIONS: MarkdownToJSX.Options = {
-	overrides: { ...TABLE_KEY_OVERRIDES, ...CHAT_SECURITY_OVERRIDES },
-	renderRule: breaksRenderRule,
+	overrides: CHAT_SECURITY_OVERRIDES,
+	breaks: true,
 	slugify: noSlug,
 	disableParsingRawHTML: true,
 };
@@ -194,9 +114,8 @@ export const CHAT_OPTIONS: MarkdownToJSX.Options = {
  * plays (`lib/preview/platform.ts`, `labelMarkdown`), so these three choices
  * reshape the label options:
  *
- * - `singleNewline: "space"` drops the breaks rule, so a single newline
- *   inside a paragraph reads as a space;
- * - `html: "dropped"` removes raw HTML tags and keeps their text;
+ * - `singleNewline: "space"` joins lines inside a paragraph with a space.
+ * - `html: "dropped"` removes raw HTML tags and keeps their text.
  * - `images: "alt-text"` draws an image as its alt text, with no image.
  *
  * `PREVIEW_LABEL_RENDERING` is the Web Apps one, which the builder's edit
@@ -215,36 +134,27 @@ export const PREVIEW_LABEL_RENDERING: LabelMarkdownRendering = Object.freeze({
 	images: "shown",
 });
 
-/** A raw HTML tag as it stands in a text node once raw HTML parsing is off:
- *  `<b>`, `</b>`, `<br/>`, `<span class="x">`. */
-const RAW_HTML_TAG = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/;
-const RAW_HTML_TAGS = new RegExp(RAW_HTML_TAG.source, "g");
+/** With raw HTML parsing off, tags such as `<b>` and `</b>` are text. */
+const RAW_HTML_TAGS = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g;
 
-/** One text-node rule for a label rendering: raw HTML tags dropped (their
- *  text kept) where the runtime drops them, then single newlines broken
- *  where it breaks them. */
-function labelTextRule(rendering: LabelMarkdownRendering): RenderRule {
+/** The preview keeps whitespace with CSS break-spaces. A soft newline left
+ * in text would still break the line on Android. Explicit Markdown breaks
+ * are separate nodes on both platforms. */
+function labelTextRule(
+	rendering: LabelMarkdownRendering,
+): RenderRule | undefined {
+	if (rendering.html === "literal" && rendering.singleNewline === "break")
+		return undefined;
 	return (next, node, _renderChildren, state) => {
-		if (node.type !== RuleType.text || typeof node.text !== "string")
-			return next();
-		const dropTags =
-			rendering.html === "dropped" && RAW_HTML_TAG.test(node.text);
-		const text = dropTags ? node.text.replace(RAW_HTML_TAGS, "") : node.text;
-		if (rendering.singleNewline === "break" && text.includes("\n")) {
-			const parts = text.split("\n");
-			return (
-				<Fragment key={state.key}>
-					{parts.map((part, i) => (
-						// biome-ignore lint/suspicious/noArrayIndexKey: static text splits from \n — never reorder
-						<Fragment key={i}>
-							{part}
-							{i < parts.length - 1 && <br />}
-						</Fragment>
-					))}
-				</Fragment>
-			);
-		}
-		return dropTags ? <Fragment key={state.key}>{text}</Fragment> : next();
+		if (node.type !== RuleType.text) return next();
+		let text = node.text;
+		if (rendering.html === "dropped") text = text.replace(RAW_HTML_TAGS, "");
+		if (rendering.singleNewline === "space") text = text.replace(/\r?\n/g, " ");
+		return text === node.text ? (
+			next()
+		) : (
+			<Fragment key={state.key}>{text}</Fragment>
+		);
 	};
 }
 
@@ -309,13 +219,13 @@ export function labelMarkdownOptions(
 	if (cached !== undefined) return cached;
 	const options: MarkdownToJSX.Options = {
 		overrides: {
-			...TABLE_KEY_OVERRIDES,
 			a: { component: LabelLink },
 			img: {
 				component:
 					rendering.images === "shown" ? InlinePicture : DescribedPicture,
 			},
 		},
+		breaks: rendering.singleNewline === "break",
 		renderRule: labelTextRule(rendering),
 		slugify: noSlug,
 		disableParsingRawHTML: true,
@@ -325,16 +235,6 @@ export function labelMarkdownOptions(
 	labelOptionsCache.set(key, options);
 	return options;
 }
-
-/* ---------------------------------------------------------------------------
- * Chip injection composition
- *
- * Layers a reference chip renderRule on top of a base options object. The
- * caller provides the chip renderRule (which detects ref patterns in text
- * nodes and replaces them with ReferenceChip components); this function
- * composes it with the base's existing renderRule (breaksRenderRule) so
- * both operate on the same text nodes without conflict.
- * ------------------------------------------------------------------------ */
 
 /** Compose a chip-detecting renderRule on top of existing options. */
 export function withChipInjection(

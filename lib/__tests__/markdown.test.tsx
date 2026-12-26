@@ -1,6 +1,6 @@
 import Markdown, { type MarkdownToJSX, RuleType } from "markdown-to-jsx";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	ChatMarkdown,
 	composeRenderRules,
@@ -10,6 +10,7 @@ import {
 	PreviewMarkdown,
 	withChipInjection,
 } from "../markdown";
+import { LabelContent } from "../references/LabelContent";
 
 const WEB_APPS = PREVIEW_LABEL_RENDERING;
 const ANDROID: LabelMarkdownRendering = {
@@ -106,13 +107,22 @@ describe("ChatMarkdown", () => {
 		expect(output).toContain("<li>item 2</li>");
 	});
 
-	it("renders tables", () => {
-		const output = html(
-			<ChatMarkdown>{"| A | B |\n|---|---|\n| 1 | 2 |"}</ChatMarkdown>,
-		);
-		expect(output).toContain("<table>");
-		expect(output).toContain("<th");
-		expect(output).toContain("<td");
+	it("renders a table header and body without React key warnings", () => {
+		const errors = vi.spyOn(console, "error");
+		try {
+			const table = "| A | B |\n|---|---|\n| 1 | 2 |";
+			for (const output of [
+				html(<ChatMarkdown>{table}</ChatMarkdown>),
+				label(table),
+			]) {
+				expect(output).toContain("<thead>");
+				expect(output).toContain("<tbody>");
+				expect(output).toContain(">1</td>");
+			}
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+		}
 	});
 });
 
@@ -249,9 +259,20 @@ describe("breaks behavior", () => {
 		expect(label("line 1\nline 2")).toContain("<br/>");
 	});
 
-	it("does not add <br> when there are no newlines", () => {
-		const output = html(<ChatMarkdown>{"no newlines here"}</ChatMarkdown>);
-		expect(output).not.toContain("<br");
+	it("joins soft breaks on Android and keeps explicit breaks in inline labels", () => {
+		const text = "First\nSecond  \nThird";
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<PreviewMarkdown inline rendering={rendering}>
+					{text}
+				</PreviewMarkdown>,
+			);
+			expect(output).toContain(
+				rendering === WEB_APPS
+					? "First<br/>Second<br/>Third"
+					: "First Second<br/>Third",
+			);
+		}
 	});
 });
 
@@ -338,33 +359,26 @@ describe("composeRenderRules", () => {
  * ------------------------------------------------------------------------ */
 
 describe("withChipInjection", () => {
-	it("composes a chip rule on top of base options", () => {
-		const chipRule: NonNullable<MarkdownToJSX.Options["renderRule"]> = (
-			next,
-			node,
-			_rc,
-			state,
-		) => {
-			if (
-				node.type === RuleType.text &&
-				typeof node.text === "string" &&
-				node.text.includes("#chip")
-			) {
-				return (
-					<span key={state.key} data-testid="chip">
-						CHIP
-					</span>
-				);
-			}
-			return next();
-		};
-
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), chipRule);
+	it("keeps the line breaks on both sides of a reference chip", () => {
+		// Without a provider the typed reference draws its repair chip. The
+		// chip consumes its text node, so a text-only break rule missed both.
 		const output = html(
-			<Markdown options={options}>{"text with #chip ref"}</Markdown>,
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={WEB_APPS}
+				label={{
+					parts: [
+						{ kind: "text", text: "First\n" },
+						{ kind: "case-ref", caseType: "case", property: "region" },
+						{ kind: "text", text: "\nLast" },
+					],
+				}}
+			/>,
 		);
-		expect(output).toContain('data-testid="chip"');
-		expect(output).toContain("CHIP");
+		expect(output).toContain("First<br/>");
+		expect(output).toContain('data-reference-repair="case-ref"');
+		expect(output).toContain("<br/>Last");
 	});
 
 	it("preserves breaks behavior when chip rule does not match", () => {
