@@ -1203,9 +1203,10 @@ async function reconcileDeadMarkers<
 ): Promise<(T & { resume_interrupted?: boolean })[]> {
 	const marked = rows.filter((row) => row.active_stream_id !== null);
 	if (marked.length === 0) return rows;
-	if (preReadHolder !== undefined) {
-		if (preReadHolder?.live) return rows;
-	} else {
+	// A full thread read can cause an immediate reconnect. Even under
+	// a live lease, check its seal before offering that stream again.
+	// List reads neither attach nor need a tail query per old marker.
+	if (preReadHolder === undefined) {
 		try {
 			const projection = await readTargetHolderProjection(target);
 			if (projection?.live) return rows;
@@ -1233,6 +1234,14 @@ async function reconcileDeadMarkers<
 				 * projection; the reconnect endpoint's liveness fallback closes
 				 * any tail attempt, and the next load re-reads. */
 				return row;
+			}
+			if (preReadHolder?.live) {
+				// A failed terminal write can leave the exact marker and the
+				// reservation intact. Let expiry decide recovery and charges,
+				// but never reattach a closing client to its sealed failure.
+				return tail?.terminal && tail.terminalOutcome === "failed"
+					? { ...row, active_stream_id: null }
+					: row;
 			}
 			const sealedFinished =
 				tail?.terminal === true &&

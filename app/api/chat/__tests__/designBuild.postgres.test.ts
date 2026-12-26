@@ -602,6 +602,62 @@ describe("design-session build turns", () => {
 		expect(wire).toContain('"type":"internal"');
 	}, 30_000);
 
+	it("does not reconnect or promise a refund when neither pause nor cleanup commits", async () => {
+		runBuildOrchestrationMock.mockImplementationOnce(async (args) => {
+			// The turn owns a durable marker. Fail every terminal transition
+			// on that row while leaving the chunk log and lease accessible.
+			await h
+				.pool()
+				.query(`ALTER TABLE threads ADD CONSTRAINT keep_active_stream
+				CHECK (active_stream_id IS NOT NULL) NOT VALID`);
+			args.meter?.track({ inputTokens: 100, outputTokens: 50 });
+			args.writer.write({ type: "start", messageId: args.responseMessageId });
+			args.writer.write({ type: "start-step" });
+			args.writer.write({ type: "text-start", id: "draft" });
+			args.writer.write({
+				type: "text-delta",
+				id: "draft",
+				delta: "Which workflow should come first?",
+			});
+			args.writer.write({ type: "text-end", id: "draft" });
+			args.writer.write({ type: "finish-step" });
+			args.writer.write({ type: "finish" });
+			return {
+				kind: "awaiting-input",
+				pause: {
+					kind: "message",
+					origin: args.responseMessageId,
+					toolCallIds: [],
+					orchestration: {
+						expectedHead: await readOrchestrationHead(args.designSessionId),
+						state: { kind: "awaiting-input" },
+					},
+				},
+			};
+		});
+		const response = await POST(buildRequest());
+		const wire = await responseText(response);
+		expect(wire).toContain("This conversation could not pause safely");
+		expect(wire).not.toContain('"type":"data-input-round-reconciliation"');
+		expect(wire).not.toContain('"type":"data-credit-refund"');
+		expect(wire).not.toContain('"type":"data-input-round"');
+		const session = await sessionRow();
+		expect(session.run_id).not.toBeNull();
+		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+			CREDITS_PER_BUILD,
+		);
+		expect((await threadRow()).active_stream_id).toBe(
+			response.headers.get("x-workflow-run-id"),
+		);
+		const loaded = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(loaded?.active_stream_id).toBeNull();
+		expect(loaded?.resume_interrupted).toBeUndefined();
+	});
+
 	for (const materialize of [false, true]) {
 		it(`does not settle an accepted free answer on a lost pause acknowledgement ${materialize ? "after" : "before"} first save`, async () => {
 			// Spend the entire balance on this build. The answering tab has

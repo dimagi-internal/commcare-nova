@@ -1801,7 +1801,7 @@ export async function POST(req: Request) {
 						// even one already answered on a new stream under this very
 						// run and nonce. Retiring the original marker under the target
 						// and thread locks proves no answer can still consume it.
-						let retired = false;
+						let retired: boolean | undefined;
 						try {
 							retired = await clawBackThreadResponse({
 								target,
@@ -1818,8 +1818,12 @@ export async function POST(req: Request) {
 								{ threadId, streamId },
 							);
 						}
-						if (!retired) {
-							heldApp = false;
+						if (!retired) heldApp = false;
+						if (retired === undefined) {
+							// No proof of a successor. A reconciliation would reconnect
+							// to this very stream and replay its own reconciliation.
+							ctx.emitError(failure, "route:pause-cleanup-uncertain");
+						} else if (!retired) {
 							// Fetch fresh authorized state, never republish the old invitation.
 							writer.write({
 								type: "data-input-round-reconciliation",
