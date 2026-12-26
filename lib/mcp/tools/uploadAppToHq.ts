@@ -1249,13 +1249,12 @@ export function registerUploadAppToHq(
 					}
 
 					const landedRecord = outcome.deployment;
-					/* The HQ app this upload imported: the record's live mapping, or,
-					 * for a caller who may no longer read the record, what the upload
-					 * sent. */
+					/* The receipt also identifies a prepared practice app where
+					 * this call confirmed the earlier import and sent nothing. */
 					const hqAppId =
 						landedRecord === null
 							? (outcome.sent.find((resource) => resource.kind === "app")
-									?.remoteId ?? null)
+									?.remoteId ?? outcome.artifact.hqAppId)
 							: (activeRemoteApp(landedRecord)?.remoteId ?? null);
 					call.current?.progress.notify(
 						"upload_complete",
@@ -1295,11 +1294,8 @@ export function registerUploadAppToHq(
 					};
 					let payload: Record<string, unknown>;
 					if (landedRecord === null) {
-						/* The caller was removed from the app's Project, or the app
-						 * was deleted, after the import was admitted: the app landed
-						 * and Nova recorded it, and the answer says what this upload
-						 * sent and nothing of a deployment the caller may no longer
-						 * read. */
+						/* The import landed. Return its receipt without reading
+						 * details of a deployment the caller may no longer see. */
 						payload = {
 							...shared,
 							deployment: null,

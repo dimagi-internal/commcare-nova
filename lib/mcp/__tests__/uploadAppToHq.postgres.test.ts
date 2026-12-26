@@ -1788,6 +1788,62 @@ it("records lookup data that survived a partial upload, refuses the app, and ret
 	});
 });
 
+it("keeps the confirmed practice app ID in the MCP receipt, progress and event when a resume sent nothing", async () => {
+	await seed();
+	const hqAppId = "prepared-app";
+	vi.mocked(publishThroughService).mockImplementationOnce(
+		async ({ onUploadStarted }) => {
+			onUploadStarted?.();
+			return {
+				landed: true,
+				refusal: null,
+				hqAppAction: "updated",
+				appPreviewNote: null,
+				logoStep: null,
+				deployment: null,
+				sent: [],
+				checks: [],
+				artifact: { ...TARGET, hqAppId, sections: [] },
+				warnings: [],
+				projectSpaceCompatibility: null,
+				hqAppUrl: `${HOST}/a/clinic/apps/view/${hqAppId}/`,
+				placements: { recorded: 0, moved: 0 },
+			};
+		},
+	);
+	const updates: { message?: string }[] = [];
+	const result = await asUser(async (client) =>
+		client.callTool(
+			{ name: "upload_app_to_hq", arguments: { app_id: APP, ...CONFIRM_ALL } },
+			{ onprogress: (update) => updates.push(update) },
+		),
+	);
+	expect(body(result)).toMatchObject({
+		stage: "upload_complete",
+		hq_app_id: hqAppId,
+		deployment: null,
+		sent: [],
+		setup_artifact: { hqAppId },
+	});
+	expect(updates.at(-1)?.message).toBe(
+		`[upload_complete] Uploaded. HQ app id ${hqAppId} | app_id=${APP} hq_app_id=${hqAppId}`,
+	);
+	const { event } = await h
+		.db()
+		.selectFrom("events")
+		.select("event")
+		.where("app_id", "=", APP)
+		.executeTakeFirstOrThrow();
+	expect(event).toMatchObject({
+		payload: {
+			type: "tool-result",
+			toolName: "upload_app_to_hq",
+			output: { hq_app_id: hqAppId },
+		},
+	});
+	expect(readDeploymentNovaRevisions).not.toHaveBeenCalled();
+});
+
 it("keeps the MCP response pending until the actual upload conversation event is stored", async () => {
 	await seed();
 	await withManagedPeer(async (peer) => {
