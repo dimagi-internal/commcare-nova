@@ -5484,13 +5484,37 @@ test.describe("authenticated builder", () => {
 				.getByRole("button", { name: seed.scrollQuestionFinalOption })
 				.click();
 			await expect(page.getByText(stub.reply(1))).toBeVisible();
-			const refreshed = page.waitForResponse(threadUrl);
-			release.resolve();
-			await (await refreshed).finished();
+			// Chromium can finish a buffered response or cancel the remaining
+			// body. Playwright's response.finished() only settles on the former.
+			const completed = new Set<Request>();
+			const record = (request: Request) => {
+				completed.add(request);
+			};
+			page.on("requestfinished", record);
+			page.on("requestfailed", record);
+			try {
+				const refreshed = page.waitForResponse(threadUrl);
+				release.resolve();
+				const response = await refreshed;
+				expect(response.status()).toBe(200);
+				await expect.poll(() => completed.has(response.request())).toBe(true);
+				expect(response.request().failure()?.errorText ?? "").toMatch(
+					/^(?:net::ERR_ABORTED)?$/,
+				);
+			} finally {
+				page.off("requestfinished", record);
+				page.off("requestfailed", record);
+			}
 			const composer = page.getByPlaceholder("What would you like to change?");
 			await composer.fill("A follow-up for this conversation");
 			await expect(page.getByText(stub.reply(1))).toBeVisible();
-			await expect(page.getByText(seed.scrollQuestionOneText)).toHaveCount(0);
+			for (const answer of [
+				"Community health workers",
+				seed.scrollQuestionFinalOption,
+			]) {
+				await expect(page.getByText(answer, { exact: true })).toBeVisible();
+				await expect(page.getByRole("button", { name: answer })).toHaveCount(0);
+			}
 		} finally {
 			release.resolve();
 			await routes.removeAll();

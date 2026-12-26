@@ -171,6 +171,21 @@ const chatInputRounds = new WeakMap<
 >();
 const chatsNeedingReconciliation = new WeakSet<Chat<NovaUIMessage>>();
 
+/** A stale GET can return after its conversation has moved on. Retire the
+ * body as well as the ownership check. A long transcript may still be
+ * streaming when we reject its headers without reading the JSON. */
+function startThreadRead(reads: Set<AbortController>) {
+	const controller = new AbortController();
+	reads.add(controller);
+	return {
+		controller,
+		finishRead() {
+			controller.abort();
+			reads.delete(controller);
+		},
+	};
+}
+
 /** Digest-verify an admitted receipt in the background: SHA-256 over the
  * shared canonical JSON text, compared to the server's `snapshotDigest`. The
  * install itself is synchronous (later frames in the same stream must land
@@ -1229,8 +1244,9 @@ export function ChatContainer({
 				messages: pending.retainedMessages,
 			}),
 		);
-		const controller = new AbortController();
-		activeThreadReadsRef.current.add(controller);
+		const { controller, finishRead } = startThreadRead(
+			activeThreadReadsRef.current,
+		);
 		const ownsRead = () => {
 			const current = sessionStoreRef.current?.getState();
 			return (
@@ -1312,11 +1328,8 @@ export function ChatContainer({
 					},
 				);
 			})
-			.finally(() => activeThreadReadsRef.current.delete(controller));
-		return () => {
-			controller.abort();
-			activeThreadReadsRef.current.delete(controller);
-		};
+			.finally(finishRead);
+		return finishRead;
 	}, [
 		accessPhase,
 		scopeEpoch,
@@ -1388,8 +1401,9 @@ export function ChatContainer({
 			);
 			if (target === null) return;
 			const readEpoch = start.scopeEpoch;
-			const controller = new AbortController();
-			activeThreadReadsRef.current.add(controller);
+			const { controller, finishRead } = startThreadRead(
+				activeThreadReadsRef.current,
+			);
 			const ownsRead = () => {
 				const current = sessionStoreRef.current?.getState();
 				return (
@@ -1542,7 +1556,7 @@ export function ChatContainer({
 				/* Best-effort: the conversation still works; the response shows on
 				 * the next open. */
 			} finally {
-				activeThreadReadsRef.current.delete(controller);
+				finishRead();
 			}
 		},
 		[chat, activateThread, liveBuildUnfinished],
@@ -1567,8 +1581,9 @@ export function ChatContainer({
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;
 			const readEpoch = start.scopeEpoch;
-			const controller = new AbortController();
-			activeThreadReadsRef.current.add(controller);
+			const { controller, finishRead } = startThreadRead(
+				activeThreadReadsRef.current,
+			);
 			const ownsRead = () => {
 				const current = sessionStoreRef.current?.getState();
 				return (
@@ -1604,7 +1619,7 @@ export function ChatContainer({
 				);
 				return false;
 			} finally {
-				activeThreadReadsRef.current.delete(controller);
+				finishRead();
 			}
 			/* Abort the current thread's client-side stream read (the run, if
 			 * any: continues server-side and stays resumable from its row). */
@@ -1811,8 +1826,9 @@ export function ChatContainer({
 		const start = sessionStoreRef.current?.getState();
 		if (start?.accessPhase !== "authorized") return;
 		const readEpoch = start.scopeEpoch;
-		const controller = new AbortController();
-		activeThreadReadsRef.current.add(controller);
+		const { controller, finishRead } = startThreadRead(
+			activeThreadReadsRef.current,
+		);
 		const ownsRead = () => {
 			const current = sessionStoreRef.current?.getState();
 			return (
@@ -1834,11 +1850,8 @@ export function ChatContainer({
 				if (ownsRead()) setThreadMetas(fresh);
 			})
 			.catch(() => {})
-			.finally(() => activeThreadReadsRef.current.delete(controller));
-		return () => {
-			controller.abort();
-			activeThreadReadsRef.current.delete(controller);
-		};
+			.finally(finishRead);
+		return finishRead;
 	}, [status]);
 
 	const handleAnswerAttachments = useCallback(
