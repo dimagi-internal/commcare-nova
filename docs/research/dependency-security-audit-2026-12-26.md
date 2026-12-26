@@ -10,7 +10,7 @@ has its own lock and checked-in bundle.
 - **#1063, postcss-selector-parser 7.1.6 to 7.2.1.** shadcn 4.24.1 allows
   `^7.1.6`. [7.1.8 fixed the selector parsing cost](https://github.com/advisories/GHSA-67xj-gfww-g738)
   and the package now carries its own escaping code, removing the sole
-  `cssesc` 3.0.0 entry. The [7.2 line](https://github.com/postcss/postcss-selector-parser/releases/tag/v7.2.1)
+  `cssesc` 3.0.0 entry. The [7.2 line](https://github.com/postcss/postcss-selector-parser/blob/7.2.1/CHANGELOG.md)
   adds an optional input limit and adjusts selector flags and declarations.
   The parser entry point still works with shadcn. Nova imports shadcn's
   static Tailwind CSS in [app/globals.css](../../app/globals.css) and has
