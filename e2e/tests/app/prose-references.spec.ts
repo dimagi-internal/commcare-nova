@@ -44,6 +44,27 @@ async function expectEmptyFormula(formula: Locator) {
 	await expect(formula).toHaveText("A formula's result shows here");
 }
 
+/** Playwright's keyboard cannot set the IME flag. The browser must still
+ * be able to use the key for the candidate, even if the editor hasn't
+ * received compositionstart yet. */
+async function expectCompositionKey(editor: Locator, key: "Escape" | "Enter") {
+	const allowed = await editor.evaluate(
+		(element, key) =>
+			element.dispatchEvent(
+				new KeyboardEvent("keydown", {
+					key,
+					code: key,
+					bubbles: true,
+					cancelable: true,
+					isComposing: true,
+				}),
+			),
+		key,
+	);
+	expect(allowed).toBe(true);
+	await expect(editor).toBeFocused();
+}
+
 test("inspector explicitly converts literal references, preserves drafts and saves identities", {
 	tag: "@seed:sections",
 }, async ({ page, scenario, request }) => {
@@ -59,9 +80,22 @@ test("inspector explicitly converts literal references, preserves drafts and sav
 	});
 	await properties.getByRole("button", { name: "Hint", exact: true }).click();
 	const hint = properties.getByRole("textbox", { name: "Hint", exact: true });
-	await hint.fill("#form/about_you/your_name");
-	await expect(page.getByRole("listbox", { name: "References" })).toBeVisible();
+	await expect(hint).toBeFocused();
+	await replaceRichText(hint, "#form/about_you/your_name");
+	const suggestions = page.getByRole("listbox", { name: "References" });
+	await expect(suggestions).toBeVisible();
+	await expectCompositionKey(hint, "Escape");
+	await expect(suggestions).toBeVisible();
+	// A key can also lack the flag while the editor still has a composition.
+	await hint.dispatchEvent("compositionstart");
+	try {
+		await hint.press("Escape");
+		await expect(suggestions).toBeVisible();
+	} finally {
+		await hint.dispatchEvent("compositionend");
+	}
 	await hint.press("Escape");
+	await expect(suggestions).toHaveCount(0);
 	await expect(hint).toHaveText("#form/about_you/your_name");
 	await expect(hint).toBeFocused();
 	await expect(hint.locator("[data-ref-raw]")).toHaveCount(0);
@@ -326,9 +360,15 @@ test("hashtag suggestions select namespaces and references without ending the dr
 	await expect(label).toBeFocused();
 	await label.press("ControlOrMeta+a");
 	await label.pressSequentially("#");
-	await expect(
-		page.getByRole("option", { name: "#form/ Form field", exact: true }),
-	).toBeVisible();
+	const namespace = page.getByRole("option", {
+		name: "#form/ Form field",
+		exact: true,
+	});
+	await expect(namespace).toBeVisible();
+	await expectCompositionKey(label, "Escape");
+	await expectCompositionKey(label, "Enter");
+	await expect(label).toHaveText("#");
+	await expect(namespace).toBeVisible();
 	await label.press("Enter");
 	await expect(label).toHaveText("#form/");
 	await expect(

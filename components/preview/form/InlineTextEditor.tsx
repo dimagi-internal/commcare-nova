@@ -104,6 +104,7 @@ import {
 	proseTemplateToMarkdown,
 } from "@/lib/tiptap/markdownExtensions";
 import {
+	captureProseComposition,
 	dismissProseSuggestion,
 	proseEditorId,
 	prosePickerIsOpen,
@@ -741,7 +742,11 @@ function InlineTextEditorSurface({
 					{/* Text styling + preview-markdown on a single wrapper: matches the
 					 * static LabelContent structure for flipbook parity. */}
 					<div className={`preview-markdown ${FIELD_STYLES[fieldType]}`}>
-						<Tiptap.Content />
+						<Tiptap.Content
+							onKeyDownCapture={(event) => {
+								captureProseComposition(editor, event);
+							}}
+						/>
 					</div>
 					{formatText && plain && (
 						<p

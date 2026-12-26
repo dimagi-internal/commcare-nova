@@ -17,7 +17,6 @@
 "use client";
 import type { JSONContent } from "@tiptap/core";
 import { Extension } from "@tiptap/core";
-import Mention from "@tiptap/extension-mention";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
@@ -48,6 +47,7 @@ import {
 } from "@/lib/references/ReferenceContext";
 import { CommcareRef } from "@/lib/tiptap/commcareRefNode";
 import {
+	captureProseComposition,
 	dismissProseSuggestion,
 	proseEditorOwnsFocus,
 	prosePickerIsOpen,
@@ -56,7 +56,7 @@ import {
 	proseTemplateToTiptapContent,
 	tiptapContentToProseTemplate,
 } from "@/lib/tiptap/proseTemplateCodec";
-import { createRefSuggestion } from "@/lib/tiptap/refSuggestion";
+import { referenceSuggestionExtensions } from "@/lib/tiptap/refSuggestion";
 
 interface RefLabelInputProps {
 	label: string;
@@ -160,15 +160,8 @@ export function RefLabelInput({
 	const currentFormUuid = useCurrentFormUuid();
 	const getFormUuid = useLiveFormUuidGetter();
 
-	const suggestion = useMemo(() => {
-		if (!provider) return undefined;
-		return createRefSuggestion(provider, getFormUuid);
-	}, [provider, getFormUuid]);
-
 	/**
-	 * TipTap extension for commit/cancel keyboard shortcuts. Runs at ProseMirror
-	 * keymap priority, intercepting Enter/Escape before StarterKit's handlers
-	 * (which would otherwise insert a newline before our DOM listener could fire).
+	 * Intercept Enter before StarterKit can insert a newline.
 	 */
 	const keyboardExtension = useMemo(
 		() =>
@@ -210,17 +203,9 @@ export function RefLabelInput({
 			}),
 			CommcareRef,
 			keyboardExtension,
-			...(suggestion
-				? [
-						Mention.configure({
-							HTMLAttributes: { class: "commcare-ref-mention" },
-							suggestion,
-							renderLabel: () => "",
-						}),
-					]
-				: []),
+			...referenceSuggestionExtensions(provider, getFormUuid),
 		],
-		[suggestion, keyboardExtension],
+		[provider, getFormUuid, keyboardExtension],
 	);
 
 	const initialContent = useMemo(
@@ -341,17 +326,10 @@ export function RefLabelInput({
 		}
 	}, [editor, provider, onEmpty, currentFormUuid]);
 
-	/* Stable refs so the event listener effect doesn't re-register on every
-     parent render (commit/cancel get new identities when onSave/onEmpty change). */
+	/* Keep the blur listener stable when the parent supplies a new onSave. */
 	const commitRef = useRef(commit);
 	commitRef.current = commit;
-	const cancelRef = useRef(cancel);
-	cancelRef.current = cancel;
 
-	/* Register focus/blur handlers on the editor. Escape is handled here as a
-     capture-phase DOM keydown listener (before StarterKit selects a parent) so we
-     can call stopPropagation: preventing the parent popover dismiss
-     handler from closing the field inspector during an edit cancel. */
 	useEffect(() => {
 		if (!editor) return;
 
@@ -383,24 +361,12 @@ export function RefLabelInput({
 			commitRef.current();
 		};
 
-		const handleKeyDown = (e: KeyboardEvent) => {
-			if (e.key === "Escape" && !e.defaultPrevented) {
-				e.preventDefault();
-				e.stopPropagation();
-				if (!dismissProseSuggestion(editor)) cancelRef.current();
-			}
-		};
-
 		editor.on("focus", handleFocus);
 		editor.on("blur", handleBlur);
-
-		const dom = editor.view.dom;
-		dom.addEventListener("keydown", handleKeyDown, true);
 
 		return () => {
 			editor.off("focus", handleFocus);
 			editor.off("blur", handleBlur);
-			dom.removeEventListener("keydown", handleKeyDown, true);
 		};
 	}, [editor, selectAll]);
 
@@ -458,7 +424,18 @@ export function RefLabelInput({
 							{placeholder}
 						</span>
 					)}
-					<EditorContent editor={editor} />
+					<EditorContent
+						editor={editor}
+						onKeyDownCapture={(event) => {
+							if (!editor || captureProseComposition(editor, event)) return;
+							// Consume Escape before StarterKit selects a parent or
+							// the inspector's popover dismisses the whole editor.
+							if (event.key !== "Escape" || event.defaultPrevented) return;
+							event.preventDefault();
+							event.stopPropagation();
+							if (!dismissProseSuggestion(editor)) cancel();
+						}}
+					/>
 				</div>
 			</ProseSlotScope>
 			{editor && (

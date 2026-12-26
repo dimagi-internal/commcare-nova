@@ -29,7 +29,6 @@
 import type { Extensions } from "@tiptap/core";
 import { Image } from "@tiptap/extension-image";
 import { Link } from "@tiptap/extension-link";
-import Mention from "@tiptap/extension-mention";
 import { TableCell, TableHeader, TableRow } from "@tiptap/extension-table";
 import StarterKit from "@tiptap/starter-kit";
 import { Markdown } from "tiptap-markdown";
@@ -49,7 +48,7 @@ import {
 } from "./commcareRefNode";
 import { LabelHtml } from "./labelHtml";
 import { MarkdownTable } from "./markdownTable";
-import { createRefSuggestion } from "./refSuggestion";
+import { referenceSuggestionExtensions } from "./refSuggestion";
 
 /** A worker's link still has its address after its label is edited, even
  * where the builder cannot open it. Copied content keeps that address too. */
@@ -153,22 +152,10 @@ export function createInlineEditorExtensions(
 	provider: ReferenceProvider | null,
 	getFormUuid: () => string | undefined,
 ): Extensions {
-	const suggestion = provider
-		? createRefSuggestion(provider, getFormUuid)
-		: undefined;
-
 	return [
 		...createMarkdownEditorExtensions(),
 		CommcareRef,
-		...(suggestion
-			? [
-					Mention.configure({
-						HTMLAttributes: { class: "commcare-ref-mention" },
-						suggestion,
-						renderLabel: () => "",
-					}),
-				]
-			: []),
+		...referenceSuggestionExtensions(provider, getFormUuid),
 	];
 }
 

@@ -2,6 +2,7 @@ import type { Editor, Range } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import { NodeSelection, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { exitSuggestion } from "@tiptap/suggestion";
+import type { KeyboardEvent } from "react";
 import {
 	buildHashtagRefRegex,
 	type ProseAtomPart,
@@ -11,6 +12,16 @@ import type { ReferenceProvider } from "@/lib/references/provider";
 import type { Reference } from "@/lib/references/types";
 
 export const proseSuggestionKey = new PluginKey("proseReferences");
+
+/** An input method can use Escape or Enter to edit a candidate. Stop the
+ * key before editor shortcuts or an enclosing popover see it, leaving the
+ * browser's default action intact. The view and event can disagree at the
+ * edge of a composition. */
+export function captureProseComposition(editor: Editor, event: KeyboardEvent) {
+	if (!event.nativeEvent.isComposing && !editor.view.composing) return false;
+	event.stopPropagation();
+	return true;
+}
 
 export function dismissProseSuggestion(editor: Editor): boolean {
 	if (!proseSuggestionKey.getState(editor.state)?.active) return false;
