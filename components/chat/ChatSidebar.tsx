@@ -323,13 +323,12 @@ export function ChatSidebar({
 
 	const handleSelectThread = useCallback(
 		async (threadId: string) => {
-			if (interactionBlocked) return;
+			if (interactionBlocked || openingThreadId) return;
 			if (threadId === activeThreadId) {
 				// Reselecting a shared pause refreshes its current answering holder.
 				if (await onSelectThread?.(threadId)) setThreadListOpen(false);
 				return;
 			}
-			if (openingThreadId) return;
 			setOpeningThreadId(threadId);
 			const opened = await onSelectThread?.(threadId);
 			if (!opened) setOpeningThreadId(null);

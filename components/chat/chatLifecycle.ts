@@ -236,6 +236,31 @@ export function threadActivationProgress(args: {
 	return { scope, stage: null };
 }
 
+/** A thread GET contains no app plan. Refreshing the same conversation can
+ * retain its reviewed plan, but a Project, thread or design switch cannot. */
+export function applyThreadActivationProgress(
+	state: DesignProgressState,
+	progress: ReturnType<typeof threadActivationProgress>,
+	sameThreadAndProject: boolean,
+) {
+	const sameDesign =
+		sameThreadAndProject &&
+		progress !== null &&
+		state.designSessionId === progress.scope.designSessionId &&
+		state.materializedAppId === progress.scope.materializedAppId;
+	if (!sameDesign) state.reset();
+	if (progress?.stage) {
+		state.seedSession({
+			...progress.scope,
+			stage: progress.stage,
+			revision: sameDesign ? state.revision : 0,
+			plan: sameDesign ? state.plan : null,
+		});
+	} else if (progress) {
+		state.beginSession(progress.scope);
+	}
+}
+
 /** The request-level duplicate/clawback semantics for an interrupted turn.
  * Ordinary chat re-drives use the SDK's regenerate trigger; a design build
  * must preserve its accumulated answered-question message, so its explicit

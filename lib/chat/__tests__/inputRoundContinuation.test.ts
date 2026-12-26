@@ -27,6 +27,40 @@ const transcript: UIMessage[] = [
 ];
 
 describe("server-owned input invitation", () => {
+	it.each(["redrive", "reconnect"] as const)(
+		"heals a clean %s once unless it delivered an actionable pause or failed",
+		(source) => {
+			const continuation = createInputRoundContinuation({});
+			const begin = () =>
+				source === "redrive"
+					? continuation.markSubmitted(true)
+					: continuation.markResuming();
+			begin();
+			expect(continuation.takeResumeHeal("ready")).toBe(true);
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			const readIsCurrent = continuation.guardTranscriptRead();
+			expect(readIsCurrent()).toBe(true);
+			continuation.markSubmitted();
+			expect(readIsCurrent()).toBe(false);
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			begin();
+			expect(continuation.takeResumeHeal("error")).toBe(false);
+			begin();
+			continuation.cancelResumeHeal();
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			begin();
+			continuation.beginRun(actor.runId);
+			continuation.receiveHolder(actor.holderNonce);
+			continuation.adopt(round);
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			expect(continuation.acceptsAnswer("ask-a")).toBe(true);
+			begin();
+			continuation.suspend();
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			expect(continuation.requiresReconciliation).toBe(true);
+		},
+	);
+
 	it.each(["questions", "message", "review"] as const)(
 		"shares a %s pause without granting a teammate control on load, switch or replay",
 		(kind) => {

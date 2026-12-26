@@ -5111,8 +5111,33 @@ test.describe("authenticated builder", () => {
 		expect(await bottomGap(page)).toBeLessThanOrEqual(1);
 		await expect(page.getByText(seed.threadAssistantText)).toHaveCount(0);
 
-		// New chat starts fresh: transcript gone, edit-mode empty state shown.
-		await page.getByRole("button", { name: "New chat" }).click();
+		// Reselecting the shared pause refreshes its holder. Starting a new
+		// conversation while that read is in flight must win over its result.
+		const olderThreadUrl = `**/api/apps/${seed.threadsAppId}/threads/${seed.olderThreadId}`;
+		let refreshing = false;
+		let releaseRefresh: (() => void) | undefined;
+		const refreshGate = new Promise<void>((resolve) => {
+			releaseRefresh = resolve;
+		});
+		await threadRoutes.route(olderThreadUrl, async (route) => {
+			refreshing = true;
+			await refreshGate;
+			await route.continue();
+		});
+		try {
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.olderThreadUserText) })
+				.click();
+			await expect.poll(() => refreshing).toBe(true);
+			await page.getByRole("button", { name: "New chat" }).click();
+			const refreshed = page.waitForResponse(olderThreadUrl);
+			releaseRefresh?.();
+			await (await refreshed).finished();
+		} finally {
+			releaseRefresh?.();
+			await threadRoutes.removeAll();
+		}
 		await expect(page.getByText(seed.olderThreadAssistantText)).toHaveCount(0);
 		await expect(
 			page.getByText("Your conversation with Nova appears here"),

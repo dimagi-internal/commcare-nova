@@ -182,6 +182,12 @@ re-driving or retaining a richer local copy. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may
 accept a deliberate fresh text turn, never automatic question replay.
 
+A clean reconnect or re-drive without an actionable receipt refetches the
+thread once. A committed invitation keeps its card and staged files in place.
+Terminal failures keep their error state. A later send or conversation change
+invalidates outstanding transcript reads. Refreshing the same conversation
+retains its plan only within the same Project epoch, design session and app.
+
 A client leaf that branches its render on `useAuth().isPending` will hydration-mismatch: the auth client resolves the session synchronously client-side (`isPending` false on first paint) while SSR has none (`isPending` true), so server and client first-render differ. Gate the first render on a `mounted` flag (see `AccountMenu`).
 
 Chat keeps staged files and text until they can be sent. A reading or failed

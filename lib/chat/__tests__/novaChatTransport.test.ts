@@ -314,6 +314,7 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 	});
 	const requests: Record<string, unknown>[] = [];
 	const receivedBodies: unknown[] = [];
+	const heals: boolean[] = [];
 	const release = Promise.withResolvers<void>();
 	const transport = new NovaChatTransport<UIMessage>(
 		{
@@ -352,14 +353,13 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 			},
 			prepareSendMessagesRequest: ({ messages, trigger, body }) => {
 				receivedBodies.push(body);
-				continuation.markSubmitted();
+				const redrive = chatRequestIsRedrive(trigger, body, continuation);
+				continuation.markSubmitted(redrive);
 				return {
 					body: {
 						messages,
 						...continuation.requestIdentity,
-						...(chatRequestIsRedrive(trigger, body, continuation)
-							? { redrive: true }
-							: {}),
+						...(redrive ? { redrive: true } : {}),
 					},
 				};
 			},
@@ -386,6 +386,9 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 			},
 		],
 		transport,
+		onFinish: () => {
+			heals.push(continuation.takeResumeHeal(chat.status));
+		},
 		onData: ({ type, data }) => {
 			const value = data as Record<string, unknown>;
 			if (type === "data-run-id") continuation.beginRun(value.runId as string);
@@ -398,14 +401,17 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 			continuation.claimAutomatic(messages),
 	});
 	const send = chat.sendMessage(undefined, { body: { redrive: true } });
+	let readHeldDuringAnswer: () => boolean;
 	try {
 		await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
+		readHeldDuringAnswer = continuation.guardTranscriptRead();
 		await chat.addToolOutput({
 			tool: "askQuestions",
 			toolCallId: "ask",
 			output: { "0": "Nurses" },
 		});
 		expect(requests).toHaveLength(1);
+		expect(readHeldDuringAnswer()).toBe(true);
 	} finally {
 		release.resolve();
 		try {
@@ -415,6 +421,8 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 		}
 	}
 	expect(chat.error).toBeUndefined();
+	expect(heals).toEqual([false, false]);
+	expect(readHeldDuringAnswer()).toBe(false);
 	expect(requests).toHaveLength(2);
 	expect(receivedBodies[1]).toEqual({ redrive: true });
 	expect(requests[0]).toMatchObject({

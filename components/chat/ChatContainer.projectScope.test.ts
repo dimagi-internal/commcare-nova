@@ -10,8 +10,10 @@ import {
 import { LOOKUP_CONTEXT_UNAVAILABLE } from "@/lib/doc/lookupReferences";
 import { canonicalAppGenesis } from "@/lib/doc/scaffolds";
 import { asMediaAssetId } from "@/lib/domain/multimedia";
+import { createDesignProgressStore } from "@/lib/session/designProgressStore";
 import {
 	adoptTranscriptKeepingRicherLocal,
+	applyThreadActivationProgress,
 	authoritativeThreadActivationOptions,
 	buildContinuationAction,
 	chatCallbackCanPublish,
@@ -671,6 +673,50 @@ describe("new-app Project handoff", () => {
 });
 
 describe("post-resume transcript healing", () => {
+	it("keeps the reviewed plan on pause refresh only within this Project, thread and design", () => {
+		const store = createDesignProgressStore();
+		const scope = { designSessionId: "design", materializedAppId: "app" };
+		const plan = { revision: 2, reviewedRevision: 2, markdown: "Clinic plan" };
+		const progress = { scope, stage: "review-paused" as const };
+		const seed = () =>
+			store
+				.getState()
+				.seedSession({ ...scope, stage: "building", revision: 7, plan });
+		seed();
+		applyThreadActivationProgress(store.getState(), progress, true);
+		expect(store.getState()).toMatchObject({
+			stage: "review-paused",
+			plan,
+			revision: 7,
+		});
+		applyThreadActivationProgress(
+			store.getState(),
+			{ scope, stage: null },
+			true,
+		);
+		expect(store.getState().plan).toEqual(plan);
+		for (const [sameThreadAndProject, nextScope] of [
+			[false, scope],
+			[true, { ...scope, designSessionId: "another" }],
+			[true, { ...scope, materializedAppId: "another" }],
+		] as const) {
+			seed();
+			applyThreadActivationProgress(
+				store.getState(),
+				{ ...progress, scope: nextScope },
+				sameThreadAndProject,
+			);
+			expect(store.getState()).toMatchObject({
+				...nextScope,
+				plan: null,
+				revision: 0,
+			});
+		}
+		seed();
+		applyThreadActivationProgress(store.getState(), null, true);
+		expect(store.getState().plan).toBeNull();
+	});
+
 	it("restores an app-owned build without changing its send target or confusing a reaped pause for a pending review", () => {
 		const known = { designSessionId: "bound", materializedAppId: "app" };
 		const thread = {

@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import type { ChatStatus, UIMessage } from "ai";
 import { v4 as uuidv4 } from "uuid";
 import type { ExpiredBuildPause, InputRound } from "./inputRound";
 
@@ -22,6 +22,8 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	let holderNonce = runId ? initial.holderNonce : undefined;
 	const recoveryPending = initial.recoveryPending === true;
 	let suspended = recoveryPending;
+	let submitted = 0;
+	let resumeHealPending = false;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
 		!suspended && holderNonce && round?.state === "pending" ? round : null;
@@ -97,9 +99,31 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 			round = next;
 		},
 		acceptsAnswer,
-		markSubmitted() {
+		markSubmitted(redrive = false) {
+			submitted++;
+			resumeHealPending = redrive;
 			const invitation = actionableRound();
 			if (invitation) attempted.add(invitation.id);
+		},
+		markResuming() {
+			resumeHealPending = true;
+		},
+		cancelResumeHeal() {
+			resumeHealPending = false;
+		},
+		/** An empty close can mean a competing claim won. A committed
+		 * invitation already proves this Chat can answer. Replacing it would
+		 * discard the user's selections and the files staged with them. */
+		takeResumeHeal(status: ChatStatus) {
+			const pending = resumeHealPending;
+			resumeHealPending = false;
+			return pending && status === "ready" && !suspended && !actionableRound();
+		},
+		/** A GET that predates a newer POST cannot replace its transcript,
+		 * even when that POST has already finished on the same Chat. */
+		guardTranscriptRead() {
+			const atStart = submitted;
+			return () => atStart === submitted;
 		},
 		suspend() {
 			suspended = true;

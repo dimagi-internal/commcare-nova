@@ -128,6 +128,7 @@ type ProjectToastEmitter = (
 import {
 	type AppMaterializationActivation,
 	adoptTranscriptKeepingRicherLocal,
+	applyThreadActivationProgress,
 	authoritativeThreadActivationOptions,
 	buildContinuationAction,
 	chatCallbackCanPublish,
@@ -340,7 +341,8 @@ function createChatInstance(
 				) {
 					throw new Error("This conversation is no longer open.");
 				}
-				continuation.markSubmitted();
+				const redrive = chatRequestIsRedrive(trigger, body, continuation);
+				continuation.markSubmitted(redrive);
 				return {
 					api,
 					headers: { "content-type": "application/json" },
@@ -353,9 +355,7 @@ function createChatInstance(
 						 * treats a re-drive's claim conflict as "someone else already
 						 * re-drove this" and closes clean instead of queueing a
 						 * duplicate run. */
-						...(chatRequestIsRedrive(trigger, body, continuation)
-							? { redrive: true }
-							: {}),
+						...(redrive ? { redrive: true } : {}),
 					},
 				};
 			},
@@ -401,6 +401,15 @@ function createChatInstance(
 		 * broken-POST recovery is deliberately untouched: that client built
 		 * its message from the wire and needs exact-index replay. */
 		transport,
+		onFinish: ({ isAbort, isError, finishReason }) => {
+			if (
+				isAbort ||
+				isError ||
+				finishReason === "interrupted" ||
+				finishReason === "error"
+			)
+				continuation.cancelResumeHeal();
+		},
 		sendAutomaticallyWhen: (args) => {
 			if (!ownerMountedRef.current || activeChatRef.current !== instance)
 				return false;
@@ -462,6 +471,8 @@ function createChatInstance(
 			}
 			if (type === "data-conversation-event") {
 				const error = conversationEventError(data);
+				if (error && (error.fatal || !error.runContinues))
+					continuation.cancelResumeHeal();
 				if (error?.fatal === true) {
 					/* A design build's progress region has to say the run stopped:
 					 * the transcript's error toast is the only other signal, and a
@@ -853,10 +864,6 @@ export function ChatContainer({
 			initialThread?.resume_interrupted === true) &&
 			!!appGenerating,
 	);
-	/** Set to the resuming Chat's id when `resumeStream()` fires; consumed on
-	 *  stream close to heal the refresh-races-finalize gap (see the status
-	 *  effect below). */
-	const resumeHealRef = useRef<string | null>(null);
 	/** The open thread's chat id awaiting an instance-death RE-DRIVE, set
 	 *  when a loader detected the thread's dead stream marker
 	 *  (`resume_interrupted`) and the transcript's ask posture allows an
@@ -953,16 +960,13 @@ export function ChatContainer({
 				expiredBuildPause: opts?.expiredBuildPause,
 				resumableDesignSessionIds: resumableDesignSessionIdsRef.current,
 			});
-			designProgressStore.getState().reset();
-			if (progress?.stage) {
-				designProgressStore.getState().seedSession({
-					...progress.scope,
-					stage: progress.stage,
-					revision: 0,
-				});
-			} else if (progress) {
-				designProgressStore.getState().beginSession(progress.scope);
-			}
+			const previous = activeChatRef.current;
+			applyThreadActivationProgress(
+				priorProgress,
+				progress,
+				previous?.id === init.threadId &&
+					chatOwnerEpochs.get(previous) === scopeEpoch,
+			);
 			return createChatInstance(
 				init,
 				opts ?? {},
@@ -1105,6 +1109,7 @@ export function ChatContainer({
 	const chatRef = useRef(chat);
 	chatRef.current = chat;
 	const activeThreadReadsRef = useRef(new Set<AbortController>());
+	const threadSelectionRef = useRef(0);
 	const sourceRetryRef = useRef<AbortController | null>(null);
 	const [preparingRejectedSources, setPreparingRejectedSources] =
 		useState(false);
@@ -1154,7 +1159,7 @@ export function ChatContainer({
 			prevStreamOpenRef.current = false;
 			pendingResumeRef.current = null;
 			pendingRedriveRef.current = null;
-			resumeHealRef.current = null;
+			chatInputRounds.get(chatRef.current)?.cancelResumeHeal();
 			pendingProjectThreadReloadRef.current = {
 				epoch: nextEpoch,
 				threadId: chatRef.current.id,
@@ -1321,7 +1326,7 @@ export function ChatContainer({
 	useEffect(() => {
 		if (pendingResumeRef.current !== chat.id) return;
 		pendingResumeRef.current = null;
-		resumeHealRef.current = chat.id;
+		chatInputRounds.get(chat)?.markResuming();
 		resumeStream();
 	}, [chat, resumeStream]);
 
@@ -1341,18 +1346,17 @@ export function ChatContainer({
 	 * build uses the same regenerate path: the auto-redrive gate above
 	 * has already excluded any message carrying answered design questions, so
 	 * trimming the dead assistant suffix preserves all valid evidence while
-	 * preventing failed output from becoming the next run's fold seed. The heal
-	 * ref covers the lost-race close (another session's re-drive won the
+	 * preventing failed output from becoming the next run's fold seed. The
+	 * continuation covers a lost-race close (another session's re-drive won the
 	 * claim): this send bails clean, the refetch attaches to the winner. */
 	useEffect(() => {
 		if (pendingRedriveRef.current !== chat.id) return;
 		pendingRedriveRef.current = null;
-		resumeHealRef.current = chat.id;
 		void regenerate();
 	}, [chat, regenerate]);
 
-	/* The post-resume heal: ONE authoritative refetch per activation, fired
-	 * whenever a resume or re-drive closes. Under barrier persistence the
+	/* The post-resume heal: ONE authoritative refetch after a clean close
+	 * with no actionable input receipt. Under barrier persistence the
 	 * transcript's shape can't decide whether healing is needed (every
 	 * persisted part is in a closed state, so a dead run's partial answer is
 	 * indistinguishable from a finished one by looking), so the close itself
@@ -1364,6 +1368,8 @@ export function ChatContainer({
 	const healAfterResume = useCallback(
 		async (authoritativeOnly = false) => {
 			if (!mountedRef.current || activeChatRef.current !== chat) return;
+			const currentRead = chatInputRounds.get(chat)?.guardTranscriptRead();
+			if (!currentRead) return;
 			const start = sessionStoreRef.current?.getState();
 			if (start?.accessPhase !== "authorized") return;
 			const target = threadResumeHealTarget(
@@ -1380,6 +1386,9 @@ export function ChatContainer({
 					!controller.signal.aborted &&
 					mountedRef.current &&
 					activeChatRef.current === chat &&
+					currentRead() &&
+					chat.status !== "submitted" &&
+					chat.status !== "streaming" &&
 					current?.accessPhase === "authorized" &&
 					current.scopeEpoch === readEpoch &&
 					(target.kind === "app"
@@ -1519,8 +1528,11 @@ export function ChatContainer({
 	const openThread = useCallback(
 		async (threadId: string): Promise<boolean> => {
 			if (threadHydrationStateRef.current !== "ready") return false;
-			if (threadId === chat.id && !chatInputRounds.get(chat)?.observingPause)
-				return true;
+			const source = chatInputRounds.get(chat);
+			if (!source) return false;
+			if (threadId === chat.id && !source.observingPause) return true;
+			const selection = ++threadSelectionRef.current;
+			const currentRead = source.guardTranscriptRead();
 			const start = sessionStoreRef.current?.getState();
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;
@@ -1531,6 +1543,9 @@ export function ChatContainer({
 				const current = sessionStoreRef.current?.getState();
 				return (
 					!controller.signal.aborted &&
+					activeChatRef.current === chat &&
+					selection === threadSelectionRef.current &&
+					currentRead() &&
 					current?.accessPhase === "authorized" &&
 					current.scopeEpoch === readEpoch &&
 					current.appId === appId
@@ -1644,18 +1659,10 @@ export function ChatContainer({
 			// page reload. Idempotent: a no-op once tracking is already live, so
 			// calling it on every run-end is safe.
 			docStoreRef.current?.getState().startTracking();
-			/* A closed resume/re-drive always refetches the thread once: the
-			 * transcript's shape can't say whether this close delivered
-			 * everything (see `healAfterResume`), so the server's stamps
-			 * decide. */
-			if (resumeHealRef.current === chat.id) {
-				resumeHealRef.current = null;
-				if (
-					!(chat.error instanceof InputRoundReconciliationError) &&
-					!chatsNeedingReconciliation.has(chat)
-				)
-					void healAfterResume();
-			}
+			/* Keep an actionable invitation and any files already staged on it.
+			 * A rejected answer always takes the authoritative path below. */
+			if (chatInputRounds.get(chat)?.takeResumeHeal(chat.status))
+				void healAfterResume();
 		}
 	}, [status, sessionApi, chat, healAfterResume, scopeEpoch]);
 
@@ -2008,7 +2015,6 @@ export function ChatContainer({
 			return;
 		}
 		clearError();
-		if (action.options?.body.redrive) resumeHealRef.current = chat.id;
 		void sendMessage(action.message, action.options);
 	};
 
