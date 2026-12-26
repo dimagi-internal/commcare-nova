@@ -8059,7 +8059,7 @@ describe("a bring-in of changes made in CommCare HQ to a case app", () => {
 					ownerId: identity.ownerId,
 					db,
 					sampleGenerator: new HeuristicCaseGenerator(),
-					authorizeMutation: async () => ({
+					authorizeAccess: async () => ({
 						appMutationSeq: snapshot.mutation_seq,
 					}),
 				});

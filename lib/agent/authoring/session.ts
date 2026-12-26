@@ -20,6 +20,7 @@ import {
 	ChangeSetMutationWorkspace,
 	type ChangeSetWorkspaceHost,
 } from "@/lib/agent/change-set/workspace";
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import {
 	readToolLookupCatalog,
 	readToolLookupDefinitions,
@@ -38,7 +39,6 @@ import type {
 	ToolInvocationContext,
 	WorkspaceSnapshot,
 } from "@/lib/agent/workspace/types";
-import { withSchemaContext } from "@/lib/case-store";
 import { type ChatRunHolderCapability, loadApp } from "@/lib/db/apps";
 import {
 	AuthoringAuthorityError,
@@ -287,13 +287,15 @@ async function workspaceHost(
 		lookupCatalog: async () => readToolLookupCatalog(await scope()),
 		sourceDocuments:
 			args.host.kind === "chat" ? args.host.sourceDocuments : undefined,
-		conversionImpact: async (input) =>
-			session.appId
-				? (await withSchemaContext()).conversionImpact({
-						...input,
-						appId: session.appId,
-					})
-				: { totalWithValue: 0, uncastable: 0, alreadyHeld: 0, samples: [] },
+		conversionImpact: (input) =>
+			readToolConversionImpact(
+				{
+					appId: session.appId,
+					projectId: session.projectId,
+					actorUserId: args.actorUserId,
+				},
+				input,
+			),
 	};
 }
 

@@ -1,10 +1,5 @@
 import "server-only";
-import type { Transaction } from "kysely";
-import {
-	AppAccessError,
-	resolveAppScopeInTransaction,
-} from "@/lib/db/appAccess";
-import type { AppDatabase } from "@/lib/db/pg";
+import { authorizeCaseAccessInTransaction } from "@/lib/db/caseMutationAuthorization";
 import { readPreviewSearchFacts } from "@/lib/deployment/previewSearchSettings";
 import {
 	type PreviewSearchFacts,
@@ -34,14 +29,11 @@ export function authorizedSearchConfiguration(
 	actorUserId: string,
 ): NonNullable<PostgresCaseStoreArgs["readSearchConfiguration"]> {
 	return async (tx, scope, selector, types) => {
-		const access = await resolveAppScopeInTransaction(
-			tx as unknown as Transaction<AppDatabase>,
-			scope.appId,
-			actorUserId,
+		await authorizeCaseAccessInTransaction(
+			tx,
+			{ ...scope, actorUserId },
 			"view",
 		);
-		if (access.projectId !== scope.projectId)
-			throw new AppAccessError("not_found");
 		const facts = await readPreviewSearchFacts(tx, scope, selector.target);
 		return searchConfigurationFromFacts(facts, types);
 	};

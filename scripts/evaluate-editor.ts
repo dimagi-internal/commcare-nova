@@ -22,6 +22,7 @@ import {
 	saveWork,
 } from "@/lib/agent/authoring/session";
 import { buildWorkStateMessage } from "@/lib/agent/authoring/workMessages";
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import { GenerationContext } from "@/lib/agent/generationContext";
 import { createModelCallTransport } from "@/lib/agent/openaiProvider";
 import { SHARED_TOOL_REGISTRY } from "@/lib/agent/sharedToolRegistry";
@@ -31,7 +32,6 @@ import {
 } from "@/lib/agent/solutionsArchitect";
 import type { Session } from "@/lib/auth";
 import { getAuthDb } from "@/lib/auth/db";
-import { withSchemaContext } from "@/lib/case-store";
 import { closeCaseStoreDatabase } from "@/lib/case-store/postgres/connection";
 import { createExplicitBlankApp } from "@/lib/db/appGenesis";
 import { claimAndReserveRun, loadApp } from "@/lib/db/apps";
@@ -394,11 +394,15 @@ async function main() {
 			projectRole: "owner",
 			holderNonce: claim.holderNonce,
 			editLease: true,
-			conversionImpact: async (args) =>
-				(await withSchemaContext()).conversionImpact({
-					appId: genesis.appId,
-					...args,
-				}),
+			conversionImpact: (args) =>
+				readToolConversionImpact(
+					{
+						appId: genesis.appId,
+						projectId: project.id,
+						actorUserId: actor.id,
+					},
+					args,
+				),
 		});
 		let complete = false;
 		let responseMessage: UIMessage | null = null;

@@ -1367,21 +1367,6 @@ export interface SchemaCaseStore {
 	applySchemaChange(args: ApplySchemaChangeArgs): Promise<MigrationReport>;
 
 	/**
-	 * Preview what retyping `(caseType, property)` to `toType` would
-	 * do to the stored rows — see {@link ConversionImpact}. Read-only,
-	 * app-scoped like `applySchemaChange` (the migration it previews
-	 * covers every member's rows), and computed with the migration's
-	 * own cast so an edge this reports clean cannot park at migration
-	 * time for the same data.
-	 */
-	conversionImpact(args: {
-		appId: string;
-		caseType: string;
-		property: string;
-		toType: CasePropertyDataType;
-	}): Promise<ConversionImpact>;
-
-	/**
 	 * Write parked values back under their keys and delete the restored
 	 * entries. Call only after the schema state the values were valid
 	 * under is restored. An entry whose key meanwhile holds a real
@@ -1445,6 +1430,21 @@ export interface TransactionalSchemaCaseStore extends SchemaCaseStore {
  * authorizes, and the worker stamped as each new row's `owner_id`.
  */
 export interface CaseStore extends SchemaCaseStore {
+	/**
+	 * Preview the migration's cast for all owners, including held cases.
+	 * The result can contain saved values. Recheck the bound Project and
+	 * member in the read transaction, with edit access for authoring tools.
+	 */
+	conversionImpact(
+		args: {
+			appId: string;
+			caseType: string;
+			property: string;
+			toType: CasePropertyDataType;
+		},
+		required?: "view" | "edit",
+	): Promise<ConversionImpact>;
+
 	/** Reauthorize a previously opened device projection without exposing values.
 	 * Every supplied case must still belong to this worker's unparked restore. */
 	holdsDeviceCases(args: {

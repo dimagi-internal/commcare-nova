@@ -5026,7 +5026,7 @@ export function schemaHealingCaseStore(
 		// value shape against the DESTINATION type, never the stored
 		// schema row, so the heal's missing/stale-schema signal can't
 		// arise here.
-		conversionImpact: (a) => store.conversionImpact(a),
+		conversionImpact: (a, required) => store.conversionImpact(a, required),
 		// Un-healed like the schema writers above: it validates nothing
 		// (migrations are the trusted writer layer), so the heal's
 		// missing/stale-schema remedy has nothing to catch here.

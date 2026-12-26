@@ -12,7 +12,7 @@ import { HeuristicCaseGenerator } from "@/lib/case-store/sample/heuristic";
 import type { Database as CaseDatabase } from "@/lib/case-store/sql/database";
 import { caseTypeToJsonSchema } from "@/lib/domain/expression/jsonSchema";
 import { proseText } from "@/lib/domain/prose";
-import { authorizeCaseMutationInTransaction } from "../caseMutationAuthorization";
+import { authorizeCaseAccessInTransaction } from "../caseMutationAuthorization";
 import { setupAppStateTestDb } from "./appStateTestDb";
 
 const h = setupAppStateTestDb("case_mutation_auth_");
@@ -77,7 +77,7 @@ function store(
 		ownerId,
 		db: caseDb(),
 		sampleGenerator: new HeuristicCaseGenerator(),
-		authorizeMutation: authorizeCaseMutationInTransaction,
+		authorizeAccess: authorizeCaseAccessInTransaction,
 	});
 }
 

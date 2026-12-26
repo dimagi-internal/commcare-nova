@@ -13,15 +13,13 @@
 //     JOIN-side `project_id` filter on every joined `cases` row.
 //     The two halves make cross-Project reads structurally impossible.
 //     The caller resolves Project + membership before binding for reads. Every
-//     actor write additionally re-proves fresh edit access and exact Project
-//     placement inside its own case transaction; the up-front result is never
-//     write authority.
+//     actor write and conversion preview rechecks its required capability
+//     and exact Project placement in the case transaction.
 //   - `withSchemaContext()` — the actor-free store for schema-only
 //     callers (the guarded rename transaction, chat-completion materialize,
 //     point-of-use heal, guarded case-type retirement, and deployment
-//     convergence drain). It can run app-scoped schema operations (covering
-//     every member's rows of the
-//     app's case type). Each schema write locks the app `FOR SHARE` and
+//     convergence drain). Its schema operations cover every member's rows
+//     of the app's case type. Each schema write locks the app `FOR SHARE` and
 //     observes its current Project in the write transaction, but the store
 //     exposes no tenant-bound case-data method.
 //
@@ -31,12 +29,11 @@
 // `getCaseStoreDatabase()` resolves the connector + pool lazily on
 // first call.
 //
-// Tests do NOT call these factories — they construct `PostgresCaseStore`
-// directly with an isolated per-test `Kysely<Database>` instance from
-// `lib/case-store/sql/__tests__/perTestDatabase.ts`.
+// Store contract tests construct `PostgresCaseStore` directly. Cross-store
+// tests bind the factories to an isolated app and case database.
 
 import {
-	authorizeCaseMutationInTransaction,
+	authorizeCaseAccessInTransaction,
 	authorizeSystemSchemaMutationInTransaction,
 } from "@/lib/db/caseMutationAuthorization";
 import { getCaseStoreDatabase } from "./postgres/connection";
@@ -70,7 +67,7 @@ export async function withProjectContext(
 		deviceRestoreKey,
 		db,
 		sampleGenerator: new HeuristicCaseGenerator(),
-		authorizeMutation: authorizeCaseMutationInTransaction,
+		authorizeAccess: authorizeCaseAccessInTransaction,
 		readSearchConfiguration: authorizedSearchConfiguration(actorUserId),
 		authorizeSchemaMutation: async (tx, args) => {
 			await authorizeSystemSchemaMutationInTransaction(tx, args);

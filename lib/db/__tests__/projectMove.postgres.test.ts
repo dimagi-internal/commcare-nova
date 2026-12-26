@@ -29,7 +29,7 @@ import {
 	repairAppCaseTenancy,
 } from "../apps";
 import {
-	authorizeCaseMutationInTransaction,
+	authorizeCaseAccessInTransaction,
 	authorizeSystemSchemaMutationInTransaction,
 } from "../caseMutationAuthorization";
 import {
@@ -309,7 +309,7 @@ function makeActorCaseStore(db: Kysely<Database>): PostgresCaseStore {
 		ownerId: ACTOR,
 		db,
 		sampleGenerator: new HeuristicCaseGenerator(),
-		authorizeMutation: authorizeCaseMutationInTransaction,
+		authorizeAccess: authorizeCaseAccessInTransaction,
 	});
 }
 

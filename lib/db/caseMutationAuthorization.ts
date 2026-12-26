@@ -1,10 +1,10 @@
 /**
- * Cross-store authorization fence for actor-authored case mutations.
+ * Cross-store authorization for case writes, search and conversion previews.
  *
  * App state, Better Auth membership rows, and case data share one physical
- * Postgres database. The case-store injects this callback into every actor
- * write so the fresh app Project, membership role, and case rows are decided
- * by one transaction and one lock set.
+ * Postgres database. The case store runs this check inside those operations
+ * so the Project, membership role, and case rows are decided by one
+ * transaction and one lock set.
  */
 
 import type { Transaction } from "kysely";
@@ -12,13 +12,14 @@ import type { Database as CaseDatabase } from "@/lib/case-store/sql/database";
 import { AppAccessError, resolveAppScopeInTransaction } from "./appAccess";
 import type { AppDatabase } from "./pg";
 
-export async function authorizeCaseMutationInTransaction(
+export async function authorizeCaseAccessInTransaction(
 	caseTx: Transaction<CaseDatabase>,
 	args: {
 		readonly appId: string;
 		readonly projectId: string;
 		readonly actorUserId: string;
 	},
+	required: "view" | "edit",
 ): Promise<{ readonly appMutationSeq: number }> {
 	// This is a type-only table-map join: both views are the exact same Kysely
 	// transaction and physical connection. No second checkout or nested
@@ -28,7 +29,7 @@ export async function authorizeCaseMutationInTransaction(
 		appTx,
 		args.appId,
 		args.actorUserId,
-		"edit",
+		required,
 	);
 	if (scope.projectId !== args.projectId) {
 		// A store bound before a Project move is stale. Collapse the mismatch to

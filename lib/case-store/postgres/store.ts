@@ -330,18 +330,19 @@ export interface PostgresCaseStoreArgs {
 	db: Kysely<Database>;
 	sampleGenerator: SampleCaseGenerator;
 	/**
-	 * Production-only fresh authorization fence for actor case mutations. It
-	 * runs as the first operation in the SAME transaction as the case write;
+	 * Production authorization for actor case writes and conversion previews.
+	 * Runs first in the transaction that touches case rows. Only
 	 * direct package tests may omit it because they exercise storage mechanics
 	 * without app-state/auth tables.
 	 */
-	authorizeMutation?: (
+	authorizeAccess?: (
 		tx: Transaction<Database>,
 		args: {
 			readonly appId: string;
 			readonly projectId: string;
 			readonly actorUserId: string;
 		},
+		required: "view" | "edit",
 	) => Promise<{ readonly appMutationSeq: number }>;
 	/**
 	 * Production-only app-placement fence for actor-free schema mutations. It
@@ -810,9 +811,7 @@ export class PostgresCaseStore implements CaseStore {
 	private readonly ajv: Ajv2020;
 	private readonly validatorCache: Map<string, ValidatorCacheEntry>;
 	private readonly sampleGenerator: SampleCaseGenerator;
-	private readonly authorizeMutationCallback:
-		| NonNullable<PostgresCaseStoreArgs["authorizeMutation"]>
-		| undefined;
+	private readonly authorizeAccessCallback: PostgresCaseStoreArgs["authorizeAccess"];
 	private readonly authorizeSchemaMutationCallback:
 		| NonNullable<PostgresCaseStoreArgs["authorizeSchemaMutation"]>
 		| undefined;
@@ -831,7 +830,7 @@ export class PostgresCaseStore implements CaseStore {
 		this.ajv = createCasePropertyValidator();
 		this.validatorCache = new Map();
 		this.sampleGenerator = args.sampleGenerator;
-		this.authorizeMutationCallback = args.authorizeMutation;
+		this.authorizeAccessCallback = args.authorizeAccess;
 		this.authorizeSchemaMutationCallback = args.authorizeSchemaMutation;
 	}
 
@@ -887,21 +886,29 @@ export class PostgresCaseStore implements CaseStore {
 	}
 
 	/**
-	 * Re-prove the actor's edit capability and the app's Project placement on
-	 * the caller's write transaction. The callback owns the cross-store app +
+	 * Re-prove the actor's capability and the app's Project placement on
+	 * the caller's transaction. The callback owns the cross-store app +
 	 * membership locks; keeping this seam injected leaves the case-store's
 	 * direct test constructor independent of app-state fixtures.
 	 */
-	private async authorizeMutation(
+	private async authorizeAccess(
 		trx: Transaction<Database>,
 		appId: string,
+		required: "view" | "edit",
 	): Promise<{ readonly appMutationSeq: number } | undefined> {
-		if (this.authorizeMutationCallback === undefined) return undefined;
-		return await this.authorizeMutationCallback(trx, {
-			appId,
-			projectId: this.requireProjectId(),
-			actorUserId: this.requireActorUserId(),
-		});
+		return this.authorizeAccessCallback?.(
+			trx,
+			{
+				appId,
+				projectId: this.requireProjectId(),
+				actorUserId: this.requireActorUserId(),
+			},
+			required,
+		);
+	}
+
+	private authorizeMutation(trx: Transaction<Database>, appId: string) {
+		return this.authorizeAccess(trx, appId, "edit");
 	}
 
 	/** Acquire every schema lock an operation needs in deterministic order. */
@@ -6136,46 +6143,51 @@ export class PostgresCaseStore implements CaseStore {
 		);
 	}
 
-	/**
-	 * The consent preview for a prospective retype — see
-	 * `ConversionImpact`. Runs the same stored-value cast over the
-	 * migration's OWN population (every row of the app's case type
-	 * carrying the property — no tenant filter, no hold filter), so
-	 * the numbers a consent surface shows are the numbers the
-	 * migration would produce for the same data. Read-only; plain
-	 * reads outside a transaction (a concurrent write can shift the
-	 * outcome regardless — the post-migration report is the truth).
-	 */
-	async conversionImpact(args: {
-		appId: string;
-		caseType: string;
-		property: string;
-		toType: CasePropertyDataType;
-	}): Promise<ConversionImpact> {
-		// Only rows holding the key leave Postgres. Select the value,
-		// legacy clock tags and stored property type for the same cast. The
-		// property rides as a BOUND parameter (not the migration code's
-		// `sql.lit`): this method is reachable from a Server Action, so
-		// its property name is client input, not a blueprint-validated
-		// identifier.
-		const rows = await this.db
-			.selectFrom("cases as c")
-			.leftJoin("case_type_schemas as s", (join) =>
-				join
-					.onRef("s.app_id", "=", "c.app_id")
-					.onRef("s.case_type", "=", "c.case_type"),
-			)
-			.select(["c.case_id", "c.legacy_time_tags"])
-			.select(sql<JsonValue>`c.properties -> ${args.property}`.as("value"))
-			.select(
-				sql<unknown>`s.schema -> 'properties' -> ${args.property}`.as(
-					"propertySchema",
-				),
-			)
-			.where("c.app_id", "=", args.appId)
-			.where("c.case_type", "=", args.caseType)
-			.where(sql<boolean>`c.properties ? ${args.property}`)
-			.execute();
+	/** Read the value, its stored type and its hold status in one statement
+	 * under the app and membership locks. The cast then needs no further
+	 * reads, even if a case changes or the app moves while we count. */
+	async conversionImpact(
+		args: {
+			appId: string;
+			caseType: string;
+			property: string;
+			toType: CasePropertyDataType;
+		},
+		required: "view" | "edit" = "view",
+	): Promise<ConversionImpact> {
+		const projectId = this.requireProjectId();
+		const rows = await this.dataTransaction(async (tx) => {
+			await this.authorizeAccess(tx, args.appId, required);
+			// A Server Action supplies the property name. Keep it bound.
+			return tx
+				.selectFrom("cases as c")
+				.leftJoin("case_type_schemas as s", (join) =>
+					join
+						.onRef("s.app_id", "=", "c.app_id")
+						.onRef("s.case_type", "=", "c.case_type"),
+				)
+				.select("c.legacy_time_tags")
+				.select(({ exists, selectFrom }) =>
+					exists(
+						selectFrom("parked_case_values as held")
+							.select("held.id")
+							.whereRef("held.app_id", "=", "c.app_id")
+							.whereRef("held.case_id", "=", "c.case_id")
+							.where("held.dismissed_at", "is", null),
+					).as("held"),
+				)
+				.select(sql<JsonValue>`c.properties -> ${args.property}`.as("value"))
+				.select(
+					sql<unknown>`s.schema -> 'properties' -> ${args.property}`.as(
+						"propertySchema",
+					),
+				)
+				.where("c.app_id", "=", args.appId)
+				.where("c.project_id", "=", projectId)
+				.where("c.case_type", "=", args.caseType)
+				.where(sql<boolean>`c.properties ? ${args.property}`)
+				.execute();
+		});
 		const propertySchema = rows[0]?.propertySchema;
 		const fromType =
 			propertySchema == null
@@ -6188,7 +6200,8 @@ export class PostgresCaseStore implements CaseStore {
 					);
 
 		let totalWithValue = 0;
-		const failingCaseIds: string[] = [];
+		let uncastable = 0;
+		let alreadyHeld = 0;
 		const samples: JsonValue[] = [];
 		for (const row of rows) {
 			if (row.value == null) continue;
@@ -6201,30 +6214,14 @@ export class PostgresCaseStore implements CaseStore {
 				fromType,
 			);
 			if (cast.ok) continue;
-			failingCaseIds.push(row.case_id);
+			uncastable++;
+			if (row.held) alreadyHeld++;
 			if (samples.length < CONVERSION_IMPACT_SAMPLE_CAP) {
 				samples.push(row.value);
 			}
 		}
 
-		let alreadyHeld = 0;
-		if (failingCaseIds.length > 0) {
-			const heldRow = await this.db
-				.selectFrom("parked_case_values as held")
-				.select(sql<string>`count(DISTINCT held.case_id)`.as("held"))
-				.where("held.app_id", "=", args.appId)
-				.where("held.dismissed_at", "is", null)
-				.where(sql<boolean>`held.case_id = ANY(${failingCaseIds}::text[])`)
-				.executeTakeFirstOrThrow();
-			alreadyHeld = Number(heldRow.held);
-		}
-
-		return {
-			totalWithValue,
-			uncastable: failingCaseIds.length,
-			alreadyHeld,
-			samples,
-		};
+		return { totalWithValue, uncastable, alreadyHeld, samples };
 	}
 
 	async applySchemaChange(

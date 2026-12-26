@@ -32,6 +32,7 @@ import {
 	readOrchestrationHead,
 } from "@/lib/agent/build/orchestratorState";
 import { authoringStage } from "@/lib/agent/build/progress";
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import {
 	type AdmittedSources,
 	admitIncomingSources,
@@ -41,7 +42,6 @@ import { EDIT_TURN_LIMIT_MESSAGE } from "@/lib/agent/solutionsArchitect";
 import { productionSourceMaterialDeps } from "@/lib/agent/sources.server";
 import { CHAT_REQUEST_MAX_BYTES, declaredBodyTooLarge } from "@/lib/apiError";
 import { resolveOpenAIKey } from "@/lib/auth-utils";
-import { withSchemaContext } from "@/lib/case-store";
 import { ThreadAttachmentUnavailableError } from "@/lib/chat/attachmentErrors";
 import { isOpenAICompactionChunk } from "@/lib/chat/compaction";
 import { DurableStreamWriter } from "@/lib/chat/durableStreamWriter";
@@ -1646,8 +1646,11 @@ export async function POST(req: Request) {
 					 * via `status` (no lock) → no heartbeat. `appReady` is the build-vs-edit
 					 * signal. */
 					editLease: appReady,
-					conversionImpact: async (args) =>
-						(await withSchemaContext()).conversionImpact({ appId, ...args }),
+					conversionImpact: (args) =>
+						readToolConversionImpact(
+							{ appId, projectId, actorUserId: userId },
+							args,
+						),
 				});
 
 				/* Latch so the refund toast fires at most once per run. */

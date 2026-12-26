@@ -251,7 +251,7 @@ function makeStore(checkAuthorizedSequence = false): CaseStore {
 		db: dbHandle.db as unknown as Kysely<Database>,
 		sampleGenerator: new HeuristicCaseGenerator(),
 		...(checkAuthorizedSequence && {
-			authorizeMutation: async () => ({ appMutationSeq: 0 }),
+			authorizeAccess: async () => ({ appMutationSeq: 0 }),
 		}),
 	});
 }

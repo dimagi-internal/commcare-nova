@@ -176,7 +176,7 @@ interface GenerationContextOptions {
 	 */
 	editLease: boolean;
 	/** The retype-impact lookup behind `ToolInvocationContext.conversionImpact`
-	 * — the route binds the schema store's `conversionImpact` to this app;
+	 * — the route binds `conversionImpact` to this app, Project and actor;
 	 * tests stub it so no tool test touches Postgres. */
 	conversionImpact: ConversionImpactFn;
 }
