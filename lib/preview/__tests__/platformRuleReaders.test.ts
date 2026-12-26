@@ -14,21 +14,23 @@
  *
  * Each file is read as code, never matched as text: esbuild erases its
  * types and turns its JSX into calls (so JSX text and a type's literal
- * union are no false findings), and TypeScript's own scanner tokenizes the
- * result, rescanning template continuations and regular expressions the way
- * the parser does. TypeScript 7 serves no parser to JavaScript; its scanner
- * is the part of the compiler it does serve.
+ * union are no false findings), and TypeScript parses the generated JavaScript so comments,
+ * regular expressions and template boundaries follow the language grammar.
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import {
-	createScanner,
-	LanguageVariant,
-	SyntaxKind,
-} from "@typescript/native-preview/unstable/ast";
 import { transformSync } from "esbuild";
+import {
+	isNoSubstitutionTemplateLiteral,
+	isStringLiteral,
+	type SourceFile,
+} from "typescript/ast";
 import { describe, expect, it } from "vitest";
+import {
+	visitTypeScript,
+	withTypeScriptSources,
+} from "@/__tests__/helpers/typescriptSources";
 import { PLATFORMS } from "@/lib/domain/platforms";
 
 const ROOT = process.cwd();
@@ -53,85 +55,47 @@ function sourceFiles(path: string): string[] {
 	});
 }
 
-/** A slash after one of these divides; after anything else it opens a
- *  regular expression (the parser's own distinction, made from context). */
-const DIVISION_FOLLOWS = new Set<SyntaxKind>([
-	SyntaxKind.Identifier,
-	SyntaxKind.NumericLiteral,
-	SyntaxKind.BigIntLiteral,
-	SyntaxKind.StringLiteral,
-	SyntaxKind.NoSubstitutionTemplateLiteral,
-	SyntaxKind.TemplateTail,
-	SyntaxKind.RegularExpressionLiteral,
-	SyntaxKind.CloseParenToken,
-	SyntaxKind.CloseBracketToken,
-	SyntaxKind.CloseBraceToken,
-	SyntaxKind.ThisKeyword,
-	SyntaxKind.TrueKeyword,
-	SyntaxKind.FalseKeyword,
-	SyntaxKind.NullKeyword,
-	SyntaxKind.PlusPlusToken,
-	SyntaxKind.MinusMinusToken,
-]);
-
-/** Every string literal's value in JavaScript `code`, in order. */
-function stringLiterals(code: string): string[] {
-	const scanner = createScanner(true, LanguageVariant.Standard, code);
+function stringLiterals(source: SourceFile): string[] {
 	const values: string[] = [];
-	/* The brace depth at which each open template substitution closes. */
-	const substitutions: number[] = [];
-	let depth = 0;
-	let previous = SyntaxKind.Unknown;
-	for (
-		let token = scanner.scan();
-		token !== SyntaxKind.EndOfFile;
-		token = scanner.scan()
-	) {
-		if (
-			(token === SyntaxKind.SlashToken ||
-				token === SyntaxKind.SlashEqualsToken) &&
-			!DIVISION_FOLLOWS.has(previous)
-		)
-			token = scanner.reScanSlashToken();
-		if (token === SyntaxKind.OpenBraceToken) depth += 1;
-		else if (token === SyntaxKind.CloseBraceToken) {
-			if (substitutions.at(-1) === depth) {
-				token = scanner.reScanTemplateToken(false);
-				if (token === SyntaxKind.TemplateTail) substitutions.pop();
-			} else depth -= 1;
-		}
-		if (token === SyntaxKind.TemplateHead) substitutions.push(depth);
-		if (
-			token === SyntaxKind.StringLiteral ||
-			token === SyntaxKind.NoSubstitutionTemplateLiteral
-		)
-			values.push(scanner.getTokenValue());
-		previous = token;
-	}
+	visitTypeScript(source, (node) => {
+		if (isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node))
+			values.push(node.text);
+	});
 	return values;
 }
 
-function platformLiterals(path: string): string[] {
-	const text = readFileSync(join(ROOT, path), "utf8");
-	const { code } = transformSync(text, {
-		loader: path.endsWith(".tsx") ? "tsx" : "ts",
-		jsx: "transform",
-		jsxFactory: "h",
-		jsxFragment: "Fragment",
-		legalComments: "none",
-	});
+function platformLiterals(paths: string[]): string[] {
+	const sources = new Map(
+		paths.map((path) => [path, readFileSync(join(ROOT, path), "utf8")]),
+	);
+	const programs = Object.fromEntries(
+		Array.from(sources, ([path, text]) => {
+			const { code } = transformSync(text, {
+				loader: path.endsWith(".tsx") ? "tsx" : "ts",
+				jsx: "transform",
+				jsxFactory: "h",
+				jsxFragment: "Fragment",
+				legalComments: "none",
+			});
+			return [path, code];
+		}),
+	);
 	const platforms: readonly string[] = PLATFORMS;
-	const lines = text.split("\n");
-	return stringLiterals(code)
-		.filter((value) => platforms.includes(value))
-		.map((value) => {
-			const line = lines.findIndex((candidate) =>
-				[`"${value}"`, `'${value}'`, `\`${value}\``].some((quoted) =>
-					candidate.includes(quoted),
-				),
-			);
-			return `${path}:${line + 1} names the platform "${value}". Read a field of previewPlatformRules(platform) from lib/preview/platform.ts instead, or add the behavior there as a rule field.`;
-		});
+	return withTypeScriptSources(programs, (parsed) =>
+		Array.from(parsed).flatMap(([path, source]) => {
+			const lines = sources.get(path)?.split("\n") ?? [];
+			return stringLiterals(source)
+				.filter((value) => platforms.includes(value))
+				.map((value) => {
+					const line = lines.findIndex((candidate) =>
+						[`"${value}"`, `'${value}'`, `\`${value}\``].some((quoted) =>
+							candidate.includes(quoted),
+						),
+					);
+					return `${path}:${line + 1} names the platform "${value}". Read a field of previewPlatformRules(platform) from lib/preview/platform.ts instead, or add the behavior there as a rule field.`;
+				});
+		}),
+	);
 }
 
 describe("Preview's platform rule readers", () => {
@@ -140,26 +104,28 @@ describe("Preview's platform rule readers", () => {
 			(path) => !ALLOWED.has(path),
 		);
 		expect(files.length).toBeGreaterThan(50);
-		expect(files.flatMap(platformLiterals)).toEqual([]);
+		expect(platformLiterals(files)).toEqual([]);
 	});
 
 	it("finds the literals the rule table itself writes", () => {
-		/* The scanner sees what it is meant to refuse elsewhere. */
-		expect(platformLiterals("lib/preview/platform.ts").length).toBeGreaterThan(
-			0,
-		);
+		/* The parser sees what it is meant to refuse elsewhere. */
+		expect(
+			platformLiterals(["lib/preview/platform.ts"]).length,
+		).toBeGreaterThan(0);
 	});
 
 	it("reads strings inside template substitutions and past a regular expression", () => {
-		expect(
-			stringLiterals(
-				[
-					"const a = `$",
-					"{b}'s $",
-					"{`in$",
-					'{"android"}`} end`; const c = /"/.test(d); const e = 4 / 2; const f = "web-apps";',
-				].join(""),
-			),
-		).toEqual(["android", "web-apps"]);
+		const code = [
+			"const a = `$",
+			"{b}'s $",
+			"{`in$",
+			'{"android"}`} end`; if (c) /"/.test(d); const e = 4 / 2; const f = "web-apps";',
+		].join("");
+		withTypeScriptSources({ "example.js": code }, (parsed) => {
+			expect(Array.from(parsed.values()).flatMap(stringLiterals)).toEqual([
+				"android",
+				"web-apps",
+			]);
+		});
 	});
 });
