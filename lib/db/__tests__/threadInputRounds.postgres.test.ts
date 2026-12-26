@@ -185,6 +185,94 @@ async function snapshot(target: GenerationTarget) {
 	};
 }
 
+it("keeps only the latest timed-out thread recoverable on a pre-app design", async () => {
+	const { target } = await seed("design-session");
+	if (target.kind !== "design-session") throw new Error("Expected a design");
+	const expire = async (nonce: string) => {
+		await h
+			.db()
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("id", "=", target.designSessionId)
+			.execute();
+		expect(
+			await refundStaleDesignSessionRun(target.designSessionId, {
+				mode: "build",
+				runId: RUN,
+				nonce,
+			}),
+		).toBe("reaped");
+	};
+	await expire(NONCE);
+	const old = await loadThread(target, THREAD, ACTOR);
+	if (!old?.expired_build_pause) throw new Error("Expected a checkpoint");
+	const checkpoint = old.expired_build_pause.id;
+	const nonce = crypto.randomUUID();
+	// Even a reused run id belongs to a new generation on the other thread.
+	await claimAndReserveDesignSessionRun(
+		target.designSessionId,
+		RUN,
+		ACTOR,
+		100,
+		PROJECT,
+		nonce,
+	);
+	const second = {
+		target,
+		actorUserId: ACTOR,
+		expectedProjectId: PROJECT,
+		threadId: "other-thread",
+		runId: RUN,
+		holderNonce: nonce,
+		streamId: "second-stream",
+	};
+	await upsertThreadTurn({ ...second, threadType: "build", messages: [user] });
+	await commitThreadInputPause({
+		...second,
+		mode: "build",
+		responseMessage: question,
+		pause: {
+			kind: "questions",
+			origin: "second-origin",
+			toolCallIds: ["question-call"],
+		},
+	});
+	await expire(nonce);
+	const retired = await loadThread(target, THREAD, ACTOR);
+	expect(retired?.messages).toEqual(old.messages);
+	expect(retired?.expired_build_pause).toBeUndefined();
+	expect(
+		(await loadThread(target, second.threadId, ACTOR))?.expired_build_pause
+			?.kind,
+	).toBe("questions");
+	const before = await snapshot(target);
+	await expect(
+		claimAndReserveDesignSessionRun(
+			target.designSessionId,
+			"stale",
+			ACTOR,
+			100,
+			PROJECT,
+			crypto.randomUUID(),
+			{
+				check: (tx) =>
+					checkExpiredBuildPauseInTransaction(tx, {
+						target,
+						threadId: THREAD,
+						actorUserId: ACTOR,
+						redrive: true,
+						expiredBuildPauseId: checkpoint,
+						messages: old.messages as UIMessage[],
+					}),
+				commit: async () => {
+					throw new Error("Unexpected stale claim");
+				},
+			},
+		),
+	).rejects.toBeInstanceOf(InputRoundRejectedError);
+	expect(await snapshot(target)).toEqual(before);
+});
+
 for (const kind of ["app", "design-session"] as const)
 	describe(`${kind} input round`, () => {
 		it("publishes only the committed invitation and replays only the exact receipt", async () => {
@@ -781,7 +869,7 @@ for (const kind of ["app", "design-session"] as const)
 		});
 
 		it.each(["review", "questions", "message"] as const)(
-			"shares %s status without private control and retains only its recovery kind after a timeout",
+			"shares %s status without private control and binds recovery to the expired transcript",
 			async (pause) => {
 				const { target, round } = await seed(kind, pause);
 				const owner = await loadThread(target, THREAD, ACTOR);
@@ -836,9 +924,11 @@ for (const kind of ["app", "design-session"] as const)
 					throw new Error("Expected checkpoint");
 				const checkpoint = expired.expired_build_pause.id;
 				const frozen = expired.messages as UIMessage[];
-				const restart = (id: string, tab: string) => {
+				const restart = (id: string, tab: string, history = frozen) => {
 					const messages =
-						pause === "questions" ? frozen : [...frozen, { ...user, id: tab }];
+						pause === "questions"
+							? history
+							: [...history, { ...user, id: tab }];
 					const continuation = {
 						check: (tx: Transaction<AppDatabase>) =>
 							checkExpiredBuildPauseInTransaction(tx, {
@@ -894,6 +984,12 @@ for (const kind of ["app", "design-session"] as const)
 				await expect(restart("different", "ignored")).rejects.toBeInstanceOf(
 					InputRoundRejectedError,
 				);
+				await expect(
+					restart(checkpoint, "extra", [
+						{ ...answered, id: "earlier-answer" },
+						...frozen,
+					]),
+				).rejects.toBeInstanceOf(InputRoundRejectedError);
 				const attempts = await Promise.allSettled([
 					restart(checkpoint, "tab-a"),
 					restart(checkpoint, "tab-b"),

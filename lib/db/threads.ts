@@ -1791,14 +1791,17 @@ export async function checkExpiredBuildPauseInTransaction(
 		row &&
 		expiredBuildPause(await readTargetHolderProjection(args.target, tx), row);
 	const stored = (row?.messages ?? []) as UIMessage[];
-	const seed = args.messages.at(args.redrive ? -1 : -2);
+	// Recovery dispatches tools against the entire history. A second copy
+	// of a call earlier in that history could already contain an answer.
+	const history = args.redrive ? args.messages : args.messages.slice(0, -1);
+	const seed = history.at(-1);
 	const request = args.messages.at(-1);
 	if (
 		pause?.id !== args.expiredBuildPauseId ||
 		(pause.kind === "questions") !== args.redrive ||
 		seed?.role !== "assistant" ||
 		seed.id !== row?.input_round?.assistantMessageId ||
-		!isDeepStrictEqual(seed, stored.at(-1)) ||
+		!isDeepStrictEqual(history, stored) ||
 		(!args.redrive &&
 			(request?.role !== "user" ||
 				stored.some((message) => message.id === request.id)))

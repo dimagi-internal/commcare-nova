@@ -950,7 +950,10 @@ A reaped build pause projects its kind and a checkpoint fingerprint in
 `expired_build_pause`. An explicit restart presents that fingerprint as
 `expiredBuildPauseId`. Under the same actor, target and thread locks used by
 continuation, the claim verifies that the saved pause is still expired and
-the assistant message still matches. A successful restart retires the old
+the full transcript still matches. Only a new instruction can follow it on
+a text or review restart. Before the first save, reaping a pause retires
+any older pending invitations on other threads of that design in the same
+transaction. A successful restart retires the old
 invitation and binds the new stream with its reservation. A competing tab
 reconciles before any queueing, supersession or debit. The fingerprint grants
 no access and never substitutes for current editor authorization.
