@@ -23,7 +23,9 @@ type ProjectResourceElement =
  * will subsequently unmount it while access is unresolved, but waiting for a
  * render would leave decoded source pixels or active playback alive between the
  * boundary and the commit. */
-function retireResource(element: ProjectResourceElement | null): void {
+export function retireProjectMedia(
+	element: ProjectResourceElement | null,
+): void {
 	if (!element) return;
 	if (element instanceof HTMLMediaElement) {
 		element.pause();
@@ -47,20 +49,28 @@ function useProjectResource<T extends ProjectResourceElement>(
 	const reconciler = useReconcilerContext();
 	const ref = useRef<T>(null);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: each keyed native node and authorized mount needs its own captured resource
 	useLayoutEffect(() => {
 		// Keep the mounted node itself: an earlier reset subscriber may make React
 		// clear the ref before this callback runs. Cleanup also retires a resource
 		// when a dialog closes or its keyed element is replaced.
 		const element = ref.current;
+		// Activity reconnects the same native node when the worker returns to
+		// a menu. Its cleanup removed src, but React still sees unchanged props.
+		if (
+			element &&
+			resourceUrl.src &&
+			!element.hasAttribute("src") &&
+			reconciler?.isProjectScopeCurrent(resourceUrl.scopeEpoch) !== false
+		)
+			element.setAttribute("src", resourceUrl.src);
 		const unsubscribe = reconciler?.subscribeProjectScopeReset(() => {
-			retireResource(element);
+			retireProjectMedia(element);
 		});
 		return () => {
 			unsubscribe?.();
-			retireResource(element);
+			retireProjectMedia(element);
 		};
-	}, [reconciler, resourceUrl.scopeKey, resourceUrl.src]);
+	}, [reconciler, resourceUrl.scopeEpoch, resourceUrl.src]);
 
 	return { ref, scopeKey: resourceUrl.scopeKey, src: resourceUrl.src };
 }
@@ -68,6 +78,7 @@ function useProjectResource<T extends ProjectResourceElement>(
 /** Authorized URL for non-embedded uses such as a download link. Resource
  * elements should use the wrappers below so they also get synchronous teardown. */
 export function useProjectMediaUrl(assetId: IconRef): {
+	scopeEpoch: number;
 	scopeKey: string;
 	src: string | undefined;
 } {
@@ -84,7 +95,7 @@ export function useProjectMediaUrl(assetId: IconRef): {
 			: isBuiltinIconRef(assetId)
 				? baseSrc
 				: `${baseSrc}?scope=${scopeEpoch}`;
-	return { scopeKey: `${scopeEpoch}:${assetId}`, src };
+	return { scopeEpoch, scopeKey: `${scopeEpoch}:${assetId}`, src };
 }
 
 type ProjectMediaImageProps = Omit<

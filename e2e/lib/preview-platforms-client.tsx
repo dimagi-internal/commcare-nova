@@ -1,14 +1,17 @@
-import { useEffect, useLayoutEffect } from "react";
+import { type ReactNode, useEffect, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import { EditGuardProvider } from "@/components/builder/contexts/EditGuardContext";
 import { ScrollRegistryProvider } from "@/components/builder/contexts/ScrollRegistryContext";
 import { BuilderLocalizationProvider } from "@/components/builder/localization/BuilderLocalizationProvider";
 import { __resetAttachmentCoordinatorForTests } from "@/components/preview/form/fields/attachment/attachmentClient";
+import { PreviewShell } from "@/components/preview/PreviewShell";
 import { FormScreen } from "@/components/preview/screens/FormScreen";
-import { HomeScreen } from "@/components/preview/screens/HomeScreen";
+import { TooltipProvider } from "@/components/shadcn/tooltip";
 import { ToastContainer } from "@/components/ui/ToastContainer";
 import { buildDoc, editDoc, type FieldSpec } from "@/lib/__tests__/docHelpers";
+import { useReconcilerContext } from "@/lib/collab/context";
+import { ReconcilerProvider } from "@/lib/collab/ReconcilerProvider";
 import { planDatetimeSplit } from "@/lib/doc/datetimeSplit";
 import { BlueprintDocContext } from "@/lib/doc/provider";
 import { createBlueprintDocStore } from "@/lib/doc/store";
@@ -38,8 +41,8 @@ import { MARKDOWN_LABEL_TEXT, PLATFORM_IDS } from "./previewPlatformsFixture";
 /**
  * The component peer of `e2e/tests/browser/preview-platforms.spec.ts`:
  * `?scenario=<id>` mounts the scenario's fixture document running as the
- * scenario's platform, through the production form screen (or the module
- * list, for `home`), with the device that platform plays installed as the
+ * scenario's platform, through the production form screen (or the whole
+ * Preview shell for `home`), with the device that platform plays installed as the
  * running shell installs it. Search scenarios run in the search peer
  * (`preview-search-client.tsx`) instead.
  *
@@ -666,20 +669,37 @@ session.getState().setPreviewPlatform(platform);
 session.getState().setPreviewing(true, { atHome: false });
 
 let controller: EngineController | undefined;
+let revokeAccess: (() => void) | undefined;
+
+/** A dormant reconciler opens no stream. The recording and speech journeys
+ * deliver a revocation directly to its production Project reset path. */
+function PlaybackAccess({ children }: { children: ReactNode }) {
+	if (scenario.fixture !== "home" && scenario.fixture !== "label-texts")
+		return children;
+	return (
+		<ReconcilerProvider baseSeq={0} userId="native-user">
+			{children}
+		</ReconcilerProvider>
+	);
+}
+
 function Capture() {
 	const current = useBuilderFormEngine();
+	const collab = useReconcilerContext();
 	/* The running shell installs the device it plays; this peer mounts the
 	 * form screen alone, so it installs it the same way. */
 	const device = usePreviewDevice();
 	useLayoutEffect(() => {
-		current.setPreviewDevice(device);
+		if (scenario.fixture !== "home") current.setPreviewDevice(device);
 	}, [current, device]);
 	useEffect(() => {
 		controller = current;
+		revokeAccess = collab?.reconciler.onRevoked;
 		return () => {
 			controller = undefined;
+			revokeAccess = undefined;
 		};
-	}, [current]);
+	}, [current, collab]);
 	return null;
 }
 
@@ -696,24 +716,28 @@ root.render(
 	<BuilderSessionContext value={session}>
 		<BlueprintDocContext value={docStore}>
 			<BuilderLocalizationProvider>
-				<BuilderFormEngineProvider>
-					<Capture />
-					<ScrollRegistryProvider>
-						<EditGuardProvider>
-							{scenario.fixture === "home" ? (
-								<HomeScreen />
-							) : (
-								<FormScreen
-									screen={{
-										type: "form",
-										moduleUuid: IDS.module,
-										formUuid: IDS.form,
-									}}
-								/>
-							)}
-						</EditGuardProvider>
-					</ScrollRegistryProvider>
-				</BuilderFormEngineProvider>
+				<PlaybackAccess>
+					<BuilderFormEngineProvider>
+						<Capture />
+						<ScrollRegistryProvider>
+							<EditGuardProvider>
+								{scenario.fixture === "home" ? (
+									<TooltipProvider>
+										<PreviewShell />
+									</TooltipProvider>
+								) : (
+									<FormScreen
+										screen={{
+											type: "form",
+											moduleUuid: IDS.module,
+											formUuid: IDS.form,
+										}}
+									/>
+								)}
+							</EditGuardProvider>
+						</ScrollRegistryProvider>
+					</BuilderFormEngineProvider>
+				</PlaybackAccess>
 			</BuilderLocalizationProvider>
 		</BlueprintDocContext>
 	</BuilderSessionContext>,
@@ -730,6 +754,14 @@ window.previewPlatforms = {
 	},
 	setPlatform(next) {
 		session.getState().setPreviewPlatform(next);
+	},
+	restartPreview() {
+		session.getState().setPreviewing(false);
+		session.getState().setPreviewing(true, { atHome: false });
+	},
+	revoke() {
+		if (!revokeAccess) throw new Error("Missing playback access boundary");
+		revokeAccess();
 	},
 	async settled() {
 		await controller?.awaitSettled();
@@ -749,6 +781,8 @@ declare global {
 			setAnswer(uuid: string, value: string): Promise<boolean>;
 			/** Plays `next` as the builder's platform switch does. */
 			setPlatform(next: Platform): void;
+			restartPreview(): void;
+			revoke(): void;
 			settled(): Promise<void>;
 			dispose(): Promise<void>;
 		};

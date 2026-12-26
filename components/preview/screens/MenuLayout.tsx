@@ -4,10 +4,15 @@ import {
 	createContext,
 	type ReactNode,
 	useContext,
-	useEffect,
+	useLayoutEffect,
+	useMemo,
 	useRef,
 } from "react";
-import { ProjectMediaAudio } from "@/components/builder/media/ProjectMediaResource";
+import {
+	ProjectMediaAudio,
+	retireProjectMedia,
+} from "@/components/builder/media/ProjectMediaResource";
+import { useReconcilerContext } from "@/lib/collab/context";
 import {
 	type BlueprintDoc,
 	type MediaAssetId,
@@ -17,7 +22,12 @@ import {
 import { isRelativeNavigationIconAddress } from "@/lib/domain/navigationMedia";
 import { playAndroidPreviewNavigationRecording } from "@/lib/preview/androidCompanion";
 import { previewPlatformRules } from "@/lib/preview/platform";
-import { usePreviewPlatform } from "@/lib/session/hooks";
+import {
+	usePreviewPlatform,
+	usePreviewSessionId,
+	useProjectScopeEpoch,
+} from "@/lib/session/hooks";
+import { useBuilderSessionApi } from "@/lib/session/provider";
 import {
 	AndroidUnavailableScreenMedia,
 	useAndroidScreenMediaFailure,
@@ -30,6 +40,66 @@ export function useMenuIconFit() {
 }
 
 const MenuAudio = createContext<"hidden" | "control" | "hold">("hidden");
+
+const MenuPlayback = createContext<
+	((source: string, network: boolean) => boolean) | null
+>(null);
+
+/** The running app owns held labels across the individual screen Activities.
+ * Each hold can start another recording while the previous one plays. */
+export function MenuPlaybackScope({ children }: { children: ReactNode }) {
+	const session = useBuilderSessionApi();
+	const run = usePreviewSessionId();
+	const epoch = useProjectScopeEpoch();
+	const reconciler = useReconcilerContext();
+	const playback = useMemo(() => {
+		const active = new Set<() => void>();
+		return {
+			play(source: string, network: boolean) {
+				// A hold timer may predate a refresh, even one already authorized
+				// again by the time the timer fires.
+				const current = session.getState();
+				if (
+					current.accessPhase !== "authorized" ||
+					current.scopeEpoch !== epoch ||
+					current.previewSessionId !== run ||
+					reconciler?.isProjectScopeCurrent(epoch) === false
+				)
+					return false;
+				if (network && playAndroidPreviewNavigationRecording(source))
+					return true;
+				const player = new Audio(source);
+				const retire = () => {
+					if (!active.delete(retire)) return;
+					player.removeEventListener("ended", retire);
+					player.removeEventListener("error", retire);
+					retireProjectMedia(player);
+				};
+				active.add(retire);
+				player.addEventListener("ended", retire);
+				player.addEventListener("error", retire);
+				// A browser can refuse playback. Releasing still opens the entry.
+				player.play().catch(retire);
+				return true;
+			},
+			stopAll() {
+				for (const retire of active) retire();
+			},
+		};
+	}, [epoch, reconciler, run, session]);
+	useLayoutEffect(() => {
+		const unsubscribe = reconciler?.subscribeProjectScopeReset(
+			playback.stopAll,
+		);
+		window.addEventListener("pagehide", playback.stopAll);
+		return () => {
+			window.removeEventListener("pagehide", playback.stopAll);
+			unsubscribe?.();
+			playback.stopAll();
+		};
+	}, [playback, reconciler]);
+	return <MenuPlayback value={playback.play}>{children}</MenuPlayback>;
+}
 
 /** Keep the same native buttons, names and tab order in either layout. */
 export function PreviewMenuChoices({
@@ -89,6 +159,7 @@ export function PreviewMenuChoice({
 	readonly children: ReactNode;
 }) {
 	const menuAudio = useContext(MenuAudio);
+	const playRecording = useContext(MenuPlayback);
 	const audio = listRecording ? "control" : menuAudio;
 	const platform = usePreviewPlatform();
 	const networkRecording =
@@ -116,7 +187,7 @@ export function PreviewMenuChoice({
 		clearTimeout(timer.current);
 		timer.current = undefined;
 	};
-	useEffect(() => () => clearTimeout(timer.current), []);
+	useLayoutEffect(() => () => clearTimeout(timer.current), []);
 	return (
 		<div
 			ref={choice}
@@ -143,15 +214,11 @@ export function PreviewMenuChoice({
 					}
 					const player = choice.current?.querySelector("audio");
 					const source = networkRecording || player?.currentSrc || player?.src;
-					if (!source) return;
-					held.current = true;
-					if (
-						networkRecording &&
-						playAndroidPreviewNavigationRecording(networkRecording)
-					)
-						return;
-					// A browser that wants a gesture on the player itself refuses this play; the release still opens the entry.
-					new Audio(source).play().catch(() => undefined);
+					if (source && playRecording)
+						held.current = playRecording(
+							source,
+							networkRecording !== undefined,
+						);
 				}, 500);
 			}}
 			onPointerUp={(event) => {

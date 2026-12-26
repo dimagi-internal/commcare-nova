@@ -1695,6 +1695,12 @@ Web Apps grids omit spoken labels. Android grids play a label on hold and
 Preview also offers a keyboard-accessible player. A list offers the player
 beside its choice on either platform.
 
+`MenuPlaybackScope` in `PreviewShell` owns each browser player started by a
+hold. The recording continues when release opens the choice and hides the
+menu. Playback ends with the recording, on error, on leaving the Preview run
+or page, or synchronously when Project access resets. The reset also stops
+the browser reading a question aloud, since its text may hold case values.
+
 An item off the menu (`hiddenFromMenu`) is `hidden` before its condition is
 read, and a module off the menu takes its forms off with it, and its child
 modules too unless it shows its forms in the menu above, where a child that

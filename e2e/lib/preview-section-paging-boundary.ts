@@ -61,6 +61,10 @@ export async function getAllLookupDefinitionsAction(): Promise<never> {
 	throw new Error("Unexpected lookup catalog request in paging evidence");
 }
 
+export async function getLookupManifestAction(): Promise<never> {
+	throw new Error("Unexpected lookup manifest request in paging evidence");
+}
+
 export async function listAppTestsAction(): Promise<never> {
 	throw new Error("Unexpected test history request in paging evidence");
 }

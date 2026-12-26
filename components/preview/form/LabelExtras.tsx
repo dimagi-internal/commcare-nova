@@ -3,8 +3,11 @@
 import { Icon } from "@iconify/react/offline";
 import tablerQrcode from "@iconify-icons/tabler/qrcode";
 import tablerVolume from "@iconify-icons/tabler/volume";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import { Button } from "@/components/shadcn/button";
+import { useReconcilerContext } from "@/lib/collab/context";
+import { useProjectScopeEpoch } from "@/lib/session/hooks";
+import { useBuilderSessionApi } from "@/lib/session/provider";
 
 /**
  * The QR code Android draws in a label's image place
@@ -42,7 +45,8 @@ let speaking: SpeechSynthesisUtterance | null = null;
  * through the browser's speech, where the browser has it. The browser keeps
  * reading after the page moves on, so the reading this button started stops
  * when the button goes: the worker moves to another screen, Preview plays
- * Web Apps, or the builder leaves Preview.
+ * Web Apps, or the builder leaves Preview. Spoken text can include a case
+ * value, so an access reset also stops it before the next render.
  */
 export function LabelSpeechButton({
 	text,
@@ -52,29 +56,45 @@ export function LabelSpeechButton({
 	questionLabel: string | undefined;
 }) {
 	const started = useRef<SpeechSynthesisUtterance | null>(null);
+	const session = useBuilderSessionApi();
+	const epoch = useProjectScopeEpoch();
+	const reconciler = useReconcilerContext();
 	const speak = useCallback(() => {
 		const speech = globalThis.speechSynthesis;
-		if (speech === undefined) return;
+		const current = session.getState();
+		if (
+			speech === undefined ||
+			current.accessPhase !== "authorized" ||
+			current.scopeEpoch !== epoch ||
+			reconciler?.isProjectScopeCurrent(epoch) === false
+		)
+			return;
 		speech.cancel();
 		const utterance = new SpeechSynthesisUtterance(text);
 		const done = () => {
 			if (speaking === utterance) speaking = null;
+			if (started.current === utterance) started.current = null;
 		};
 		utterance.addEventListener("end", done);
 		utterance.addEventListener("error", done);
 		started.current = utterance;
 		speaking = utterance;
 		speech.speak(utterance);
-	}, [text]);
-	useEffect(
-		() => () => {
+	}, [text, epoch, reconciler, session]);
+	useLayoutEffect(() => {
+		const stop = () => {
 			const mine = started.current;
+			started.current = null;
 			if (mine === null || speaking !== mine) return;
 			speaking = null;
 			globalThis.speechSynthesis?.cancel();
-		},
-		[],
-	);
+		};
+		const unsubscribe = reconciler?.subscribeProjectScopeReset(stop);
+		return () => {
+			unsubscribe?.();
+			stop();
+		};
+	}, [reconciler]);
 	return (
 		<Button
 			type="button"
