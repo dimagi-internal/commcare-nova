@@ -140,15 +140,33 @@ const scriptedDesignRun = {
 	holderNonce: "00000000-0000-4000-8000-000000000022",
 };
 
+function expectQuestionAnswer(
+	message: unknown,
+	toolCallId: string,
+	answer: string,
+) {
+	expect(message).toMatchObject({
+		role: "assistant",
+		parts: expect.arrayContaining([
+			expect.objectContaining({
+				type: "tool-askQuestions",
+				toolCallId,
+				state: "output-available",
+				output: { "0": `User Responded: ${answer}` },
+			}),
+		]),
+	});
+}
+
 /** Three deterministic responses exercise the real chat/UI state machine:
  * pre-app question → materialized but still locked question → completion.
  * The route never reaches Nova's server, provider, or usage meter. */
 async function stubDesignBuildJourney(
 	routes: RemovableRoutes,
 	activation: SmokeProfileData["design"]["designBuildActivation"],
-): Promise<{ requests: unknown[] }> {
+): Promise<{ requests: { messages: unknown[] }[] }> {
 	let sends = 0;
-	const requests: unknown[] = [];
+	const requests: { messages: unknown[] }[] = [];
 	const sessionId = activation.designSessionId;
 	let pending: InputRound | undefined;
 	const ask = (
@@ -195,20 +213,7 @@ async function stubDesignBuildJourney(
 		requests.push(route.request().postDataJSON());
 		sends += 1;
 		const streamId = `00000000-0000-4000-8000-00000000001${sends}`;
-		const receipts: ScriptedChunk[] = [];
-		if (pending) {
-			receipts.push({
-				type: "data-input-round",
-				data: {
-					round: { ...pending, state: "consumed", acceptedStreamId: streamId },
-				},
-				transient: true,
-			});
-			pending = undefined;
-		}
-		// Like an authenticated POST, each turn establishes the run and
-		// privately confirms the holder before publishing the next pause.
-		receipts.push(
+		const receipts: ScriptedChunk[] = [
 			{
 				type: "data-run-id",
 				data: { runId: scriptedDesignRun.runId },
@@ -222,12 +227,32 @@ async function stubDesignBuildJourney(
 				},
 				transient: true,
 			},
-			{
-				type: "data-holder-nonce",
-				data: { holderNonce: scriptedDesignRun.holderNonce },
+		];
+		// An answer alone resumes the original claim after announcing the
+		// run. The attachment adds a user message, so the next claim instead
+		// consumes the invitation up front and receives a new private nonce.
+		const withAttachment = sends === 3;
+		if (pending) {
+			const consumed = {
+				type: "data-input-round",
+				data: {
+					round: { ...pending, state: "consumed", acceptedStreamId: streamId },
+				},
 				transient: true,
+			};
+			if (withAttachment) receipts.unshift(consumed);
+			else receipts.push(consumed);
+			pending = undefined;
+		}
+		receipts.push({
+			type: "data-holder-nonce",
+			data: {
+				holderNonce: withAttachment
+					? "00000000-0000-4000-8000-000000000023"
+					: scriptedDesignRun.holderNonce,
 			},
-		);
+			transient: true,
+		});
 		let chunks: ScriptedChunk[];
 		if (sends === 1) {
 			chunks = [
@@ -4820,6 +4845,11 @@ test.describe("authenticated builder", () => {
 			designSessionId: activation.designSessionId,
 			inputRoundId: "round-scripted-design-question",
 		});
+		expectQuestionAnswer(
+			journey.requests[1].messages.at(-1),
+			"scripted-design-question",
+			"Within two days",
+		);
 		await expect(
 			page.getByText("Who should see the follow-up queue?"),
 		).toBeVisible();
@@ -4990,24 +5020,24 @@ test.describe("authenticated builder", () => {
 				appId: activation.appId,
 				designSessionId: activation.designSessionId,
 				inputRoundId: "round-scripted-build-question",
-				messages: expect.arrayContaining([
-					expect.objectContaining({
-						role: "user",
-						metadata: expect.objectContaining({
-							attachments: [
-								expect.objectContaining({
-									assetId: document.id,
-									filename: document.originalFilename,
-									kind: "pdf",
-								}),
-							],
-						}),
-					}),
-				]),
 			});
-			expect(JSON.stringify(journey.requests[2])).toContain(
-				"Here it is! Follow-up coordinators should use this protocol.",
+			expectQuestionAnswer(
+				journey.requests[2].messages.at(-2),
+				"scripted-build-question",
+				`Here it is! Follow-up coordinators should use this protocol. (attached: ${document.originalFilename})`,
 			);
+			expect(journey.requests[2].messages.at(-1)).toMatchObject({
+				role: "user",
+				metadata: {
+					attachments: [
+						{
+							assetId: document.id,
+							filename: document.originalFilename,
+							kind: "pdf",
+						},
+					],
+				},
+			});
 		} finally {
 			extraction.resolve();
 			await designRoutes.removeAll();
