@@ -65,8 +65,18 @@ export class DeploymentCredentialInactiveError extends DeploymentError {
  * Preserve the infrastructure cause for diagnostics without conflating
  * it with an uncertain admission write or a confirmed revocation. */
 export class MediaGrantReadError extends Error {
+	/** Preserve the original SQLSTATE for withAppTx's bounded retry. */
+	readonly code?: string;
+
 	constructor(cause: unknown) {
 		super("Could not confirm the grant for a media upload.", { cause });
+		if (
+			typeof cause === "object" &&
+			cause !== null &&
+			"code" in cause &&
+			typeof cause.code === "string"
+		)
+			this.code = cause.code;
 	}
 }
 

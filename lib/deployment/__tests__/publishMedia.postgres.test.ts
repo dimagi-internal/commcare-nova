@@ -579,6 +579,32 @@ it.each(["refresh", "take"] as const)(
 	},
 );
 
+it("retries a transient media grant read before opening a single hold", async () => {
+	const doc = await seed(withImage(clinicVisitsDocument()));
+	await withPeer(async (peer) => {
+		accepted(peer, 201);
+		serve(peer, "source-shell");
+		accepted(peer, 200);
+		serve(peer, "source-live");
+		mediaTaken(peer, "after-retry");
+		let failed = false;
+		const outcome = await publish(doc, undefined, async (tx) => {
+			if (!tx || failed || saves.at(HQ_APP) !== 2) return;
+			failed = true;
+			throw Object.assign(new Error("serialization failure"), {
+				code: "40001",
+			});
+		});
+		expect(failed).toBe(true);
+		expect(outcome.landed).toBe(true);
+		expect(await record()).toEqual({ [WIRE]: "after-retry" });
+		expect(await openMediaWrites()).toEqual([]);
+		expect(
+			requests(peer).filter((line) => line.startsWith("POST ")),
+		).toHaveLength(3);
+	});
+});
+
 it.each(["final receipt", "media admission", "media recheck"] as const)(
 	"keeps an accepted import and withholds the deployment when the %s grant read faults",
 	async (stage) => {
