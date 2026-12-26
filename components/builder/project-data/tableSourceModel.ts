@@ -4,6 +4,11 @@
  * took and never from the order the server's answers came back in.
  */
 
+import type {
+	SeparateTableOutcome,
+	SeparateTableReview,
+} from "@/lib/deployment/separateTable";
+
 /** A confirmation's reading of the change, as the server answers it. */
 export interface TableSourceReview {
 	readonly title: string;
@@ -130,4 +135,112 @@ export function draftAfterReview(
 	return shownSuggestion === undefined || current === shownSuggestion
 		? nextSuggestion
 		: current;
+}
+
+/** A new request retires the old review and its workbook together. Keep
+ * draft names and pending app choices only to reconcile against a fresh
+ * review. A failed read leaves no selection that a later read can revive. */
+export interface SeparateTableState {
+	readonly request: {
+		readonly preserveGlobalAssignments?: true;
+		readonly notice?: string;
+	};
+	readonly review: SeparateTableReview | null;
+	readonly refusal: string | null;
+	readonly apps: readonly string[];
+	readonly workbook: File | null;
+	readonly workbookConfirmed: boolean;
+	readonly name: string;
+	readonly tag: string;
+	readonly suggested?: SeparateTableReview["suggested"];
+}
+
+export const SEPARATE_TABLE_UNREAD: SeparateTableState = {
+	request: {},
+	review: null,
+	refusal: null,
+	apps: [],
+	workbook: null,
+	workbookConfirmed: false,
+	name: "",
+	tag: "",
+};
+
+export function canCreateSeparateTable(state: SeparateTableState): boolean {
+	return (
+		state.review !== null &&
+		state.apps.length > 0 &&
+		state.name.trim() !== "" &&
+		state.tag.trim() !== "" &&
+		(!state.review.sourceWorkbookRequired ||
+			(state.workbook !== null && state.workbookConfirmed))
+	);
+}
+
+export function requestSeparateReview(
+	state: SeparateTableState,
+	request: SeparateTableState["request"],
+): SeparateTableState {
+	return {
+		...state,
+		request,
+		review: null,
+		workbook: null,
+		workbookConfirmed: false,
+		refusal: null,
+	};
+}
+
+export function separateReviewRead(
+	state: SeparateTableState,
+	answer:
+		| { ok: true; review: SeparateTableReview }
+		| { ok: false; message: string },
+): SeparateTableState {
+	if (!answer.ok)
+		return {
+			...state,
+			refusal: answer.message,
+			review: null,
+			apps: [],
+			workbook: null,
+			workbookConfirmed: false,
+		};
+	const { review } = answer;
+	return {
+		...state,
+		refusal: state.request.notice ?? null,
+		review,
+		apps: appsStillListed(state.apps, review.apps),
+		name: draftAfterReview(
+			state.name,
+			state.suggested?.name,
+			review.suggested.name,
+		),
+		tag: draftAfterReview(
+			state.tag,
+			state.suggested?.tag,
+			review.suggested.tag,
+		),
+		suggested: review.suggested,
+	};
+}
+
+export function separateTableRefused(
+	state: SeparateTableState,
+	answer: Extract<SeparateTableOutcome, { ok: false }>,
+): SeparateTableState {
+	switch (answer.reason) {
+		case "review-moved":
+		case "app-changed":
+			return requestSeparateReview(state, {
+				...state.request,
+				notice: answer.message,
+			});
+		case "not-found":
+		case "not-permitted":
+			return separateReviewRead(state, answer);
+		default:
+			return { ...state, refusal: answer.message };
+	}
 }

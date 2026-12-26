@@ -13,7 +13,7 @@
  */
 "use client";
 
-import { type ReactNode, useEffect, useReducer, useRef, useState } from "react";
+import { type ReactNode, useEffect, useReducer, useState } from "react";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -53,8 +53,11 @@ import {
 import { useCanDelete, useProjectCanEdit } from "@/lib/session/hooks";
 import type { ProjectDataWorkspace } from "./ProjectDataWorkspaceProvider";
 import {
-	appsStillListed,
-	draftAfterReview,
+	canCreateSeparateTable,
+	requestSeparateReview,
+	SEPARATE_TABLE_UNREAD,
+	separateReviewRead,
+	separateTableRefused,
 	TAKE_HQ_TABLE_UNCHOSEN,
 	type TableSourceReview,
 	takeHqTablePending,
@@ -128,16 +131,18 @@ export function TableSourceActions({
 					{REFRESH_NEEDS_EDITOR}
 				</p>
 			)}
-			{dialog === "use" && loaded !== null && (
+			{dialog === "use" && canDelete && loaded !== null && (
 				<UseHqTableDialog
+					key={table.id}
 					table={table}
 					sources={loaded.sources}
 					onCancel={() => setDialog(null)}
 					onLanded={landed}
 				/>
 			)}
-			{dialog === "separate" && (
+			{dialog === "separate" && canEdit && (
 				<SeparateTableDialog
+					key={table.id}
 					table={table}
 					onCancel={() => setDialog(null)}
 					onLanded={landed}
@@ -257,7 +262,7 @@ function UseHqTableDialog({
 
 	/* Each answer is dispatched with the project space it read, and the
 	 * reducer drops one the person has since moved off. */
-	const read = async (key: string) => {
+	const read = async (key: string, notice: string | null = null) => {
 		const source = choiceOf(key);
 		if (source === undefined) return;
 		dispatch({ kind: "choose", key });
@@ -270,7 +275,7 @@ function UseHqTableDialog({
 			);
 			dispatch(
 				answer.ok
-					? { kind: "read", key, review: answer.review, refusal: null }
+					? { kind: "read", key, review: answer.review, refusal: notice }
 					: { kind: "read", key, review: null, refusal: answer.message },
 			);
 		} catch {
@@ -295,21 +300,20 @@ function UseHqTableDialog({
 				await onLanded();
 				return;
 			}
-			if (answer.reason !== "review-moved") {
-				dispatch({ kind: "confirmed", key, refusal: answer.message });
+			if (answer.reason === "review-moved") {
+				await read(key, answer.message);
 				return;
 			}
-			const again = await reviewUseHqTableAction(
-				table.projectId,
-				table.id,
-				source.server,
-				source.domain,
-			);
 			dispatch({
 				kind: "confirmed",
 				key,
 				refusal: answer.message,
-				review: again.ok ? again.review : null,
+				...([
+					"not-found",
+					"not-permitted",
+					"state-changed",
+					"table-gone",
+				].includes(answer.reason) && { review: null }),
 			});
 		} catch {
 			dispatch({ kind: "confirmed", key, refusal: TRANSPORT_FAILURE });
@@ -325,12 +329,13 @@ function UseHqTableDialog({
 			cancelLabel={KEEP_NOVA_TABLE}
 			working={working}
 			refusal={refusal}
-			canConfirm={chosen !== null}
+			canConfirm={chosen !== null && choiceOf(chosen)?.connected === true}
 			onCancel={onCancel}
 			onConfirm={() => void confirm()}
 		>
 			<RadioGroup<string>
 				aria-label="Project space"
+				disabled={state.confirming}
 				onValueChange={(value) => void read(value)}
 			>
 				{sources.map((source) => (
@@ -362,82 +367,48 @@ function SeparateTableDialog({
 	onCancel: () => void;
 	onLanded: () => Promise<void>;
 }) {
-	const [state, setState] = useState<
-		| { readonly kind: "unread" }
-		| {
-				readonly kind: "read";
-				readonly review: Review & {
-					readonly apps: readonly {
-						readonly appId: string;
-						readonly appName: string;
-						readonly deleted: boolean;
-					}[];
-					readonly suggested: { readonly name: string; readonly tag: string };
-					readonly sourceWorkbookRequired: boolean;
-					readonly sourceReviewToken?: string;
-					readonly sourceWorkbookHref?: string;
-				};
-		  }
-	>({ kind: "unread" });
-	const [name, setName] = useState("");
-	const [tag, setTag] = useState("");
-	const [apps, setApps] = useState<readonly string[]>([]);
+	const [state, setState] = useState(SEPARATE_TABLE_UNREAD);
+	const {
+		request,
+		review,
+		name,
+		tag,
+		apps,
+		workbook,
+		workbookConfirmed,
+		refusal,
+	} = state;
+	const { preserveGlobalAssignments } = request;
 	const [working, setWorking] = useState(false);
 	const uploadWorkbook = useSelectedWorkbookUpload(table.projectId, table.id);
-	const [workbook, setWorkbook] = useState<File | null>(null);
-	const [workbookConfirmed, setWorkbookConfirmed] = useState(false);
-	const [preserveGlobalAssignments, setPreserveGlobalAssignments] = useState<
-		true | undefined
-	>();
 	const canCopySavedAssignments =
 		table.hq?.managedBy === "commcare-hq" &&
 		table.hq.source?.distribution !== "assigned";
-	const [refusal, setRefusal] = useState<string | null>(null);
-	// The suggestion the name fields last took, to tell the person's own text
-	// from a suggestion when the review is read again.
-	const shownSuggestion = useRef<
-		{ readonly name: string; readonly tag: string } | undefined
-	>(undefined);
 
 	useEffect(() => {
 		let live = true;
+		const settle = (answer: Parameters<typeof separateReviewRead>[1]) => {
+			if (!live) return;
+			setState((current) =>
+				current.request === request
+					? separateReviewRead(current, answer)
+					: current,
+			);
+		};
 		reviewSeparateTableAction(
 			table.projectId,
 			table.id,
-			preserveGlobalAssignments,
-		).then(
-			(answer) => {
-				if (!live) return;
-				if (!answer.ok) {
-					setRefusal(answer.message);
-					return;
-				}
-				const shown = shownSuggestion.current;
-				const suggested = answer.review.suggested;
-				shownSuggestion.current = suggested;
-				setState({ kind: "read", review: answer.review });
-				setName((current) =>
-					draftAfterReview(current, shown?.name, suggested.name),
-				);
-				setTag((current) =>
-					draftAfterReview(current, shown?.tag, suggested.tag),
-				);
-				setApps((current) => appsStillListed(current, answer.review.apps));
-			},
-			() => {
-				if (live) setRefusal(TRANSPORT_FAILURE);
-			},
-		);
+			request.preserveGlobalAssignments,
+		).then(settle, () => settle({ ok: false, message: TRANSPORT_FAILURE }));
 		return () => {
 			live = false;
 		};
-	}, [table.projectId, table.id, preserveGlobalAssignments]);
+	}, [table.projectId, table.id, request]);
 
-	const review = state.kind === "read" ? state.review : null;
 	const confirm = async () => {
-		if (review === null) return;
+		if (review === null || working || !canCreateSeparateTable(state)) return;
 		setWorking(true);
-		setRefusal(null);
+		setState((current) => ({ ...current, refusal: null }));
 		try {
 			let workbookUploadId: string | undefined;
 			if (workbook && review.sourceReviewToken) {
@@ -450,7 +421,7 @@ function SeparateTableDialog({
 					workbook,
 				);
 				if (!uploaded.ok) {
-					setRefusal(uploaded.message);
+					setState((current) => ({ ...current, refusal: uploaded.message }));
 					return;
 				}
 				workbookUploadId = uploaded.uploadId;
@@ -469,22 +440,9 @@ function SeparateTableDialog({
 				await onLanded();
 				return;
 			}
-			setRefusal(answer.message);
-			if (answer.reason === "review-moved") {
-				const again = await reviewSeparateTableAction(
-					table.projectId,
-					table.id,
-					preserveGlobalAssignments,
-				);
-				if (again.ok) {
-					setWorkbook(null);
-					setWorkbookConfirmed(false);
-					setState({ kind: "read", review: again.review });
-					setApps((current) => appsStillListed(current, again.review.apps));
-				}
-			}
+			setState((current) => separateTableRefused(current, answer));
 		} catch {
-			setRefusal(TRANSPORT_FAILURE);
+			setState((current) => ({ ...current, refusal: TRANSPORT_FAILURE }));
 		} finally {
 			setWorking(false);
 		}
@@ -499,13 +457,7 @@ function SeparateTableDialog({
 			cancelLabel={KEEP_ONE_TABLE}
 			working={working}
 			refusal={refusal}
-			canConfirm={
-				apps.length > 0 &&
-				name.trim() !== "" &&
-				tag.trim() !== "" &&
-				(!review?.sourceWorkbookRequired ||
-					(workbook !== null && workbookConfirmed))
-			}
+			canConfirm={canCreateSeparateTable(state)}
 			onCancel={onCancel}
 			onConfirm={() => void confirm()}
 		>
@@ -515,11 +467,12 @@ function SeparateTableDialog({
 						checked={preserveGlobalAssignments === true}
 						disabled={working}
 						onCheckedChange={(checked) => {
-							setPreserveGlobalAssignments(checked === true ? true : undefined);
-							setState({ kind: "unread" });
-							setRefusal(null);
-							setWorkbook(null);
-							setWorkbookConfirmed(false);
+							setState((current) =>
+								requestSeparateReview(current, {
+									preserveGlobalAssignments:
+										checked === true ? true : undefined,
+								}),
+							);
 						}}
 					/>
 					Keep saved worker assignments
@@ -533,7 +486,9 @@ function SeparateTableDialog({
 							id="separate-table-name"
 							value={name}
 							disabled={working}
-							onChange={(event) => setName(event.target.value)}
+							onChange={(event) =>
+								setState({ ...state, name: event.target.value })
+							}
 						/>
 					</div>
 					<div className="space-y-1">
@@ -542,7 +497,9 @@ function SeparateTableDialog({
 							id="separate-table-tag"
 							value={tag}
 							disabled={working}
-							onChange={(event) => setTag(event.target.value)}
+							onChange={(event) =>
+								setState({ ...state, tag: event.target.value })
+							}
 						/>
 					</div>
 					{review.sourceWorkbookRequired && (
@@ -567,8 +524,11 @@ function SeparateTableDialog({
 								accept=".xlsx"
 								disabled={working}
 								onChange={(event) => {
-									setWorkbook(event.target.files?.item(0) ?? null);
-									setWorkbookConfirmed(false);
+									setState({
+										...state,
+										workbook: event.target.files?.item(0) ?? null,
+										workbookConfirmed: false,
+									});
 								}}
 							/>
 							<Label className="flex min-h-11 items-center gap-2 text-[13px] font-normal">
@@ -576,7 +536,7 @@ function SeparateTableDialog({
 									checked={workbookConfirmed}
 									disabled={!workbook || working}
 									onCheckedChange={(checked) =>
-										setWorkbookConfirmed(checked === true)
+										setState({ ...state, workbookConfirmed: checked === true })
 									}
 								/>
 								{CONFIRM_HQ_WORKBOOK_DOWNLOAD}
@@ -596,14 +556,15 @@ function SeparateTableDialog({
 									checked={apps.includes(app.appId)}
 									disabled={working}
 									onCheckedChange={(checked) =>
-										setApps((current) =>
-											checked
-												? [...current, app.appId]
-												: current.filter((id) => id !== app.appId),
-										)
+										setState((current) => ({
+											...current,
+											apps: checked
+												? [...current.apps, app.appId]
+												: current.apps.filter((id) => id !== app.appId),
+										}))
 									}
 								/>
-								{app.deleted ? `${app.appName} (in the trash)` : app.appName}
+								{app.appName}
 							</Label>
 						))}
 					</fieldset>
