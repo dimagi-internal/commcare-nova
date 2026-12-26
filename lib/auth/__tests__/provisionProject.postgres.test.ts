@@ -22,6 +22,7 @@ function fallback(activeOrganizationId?: string) {
 			email: "owner@dimagi.com",
 			name: "Owner",
 			emailVerified: true,
+			banned: false,
 			createdAt: now,
 			updatedAt: now,
 		},

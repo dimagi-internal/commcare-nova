@@ -68,6 +68,16 @@ export function isAssignableProjectRole(
 	return ASSIGNABLE_PROJECT_ROLES.some((candidate) => role === candidate);
 }
 
+/** Better Auth normalizes each comma-delimited organization role on
+ * permission reads and writes. Older rows can still contain padding.
+ * Keep owner protection and access decisions on the same recognized list. */
+function storedProjectRoles(role: string): ProjectRole[] {
+	return role
+		.split(",")
+		.map((r) => r.trim())
+		.filter((r): r is ProjectRole => Object.hasOwn(PROJECT_ROLES, r));
+}
+
 /** App-level capabilities gated by the `app` resource. */
 export type AppCapability = (typeof statement)["app"][number];
 
@@ -81,13 +91,9 @@ export function roleAllowsApp(
 	role: string,
 	capability: AppCapability,
 ): boolean {
-	return role
-		.split(",")
-		.some(
-			(r) =>
-				PROJECT_ROLES[r as ProjectRole]?.authorize({ app: [capability] })
-					.success ?? false,
-		);
+	return storedProjectRoles(role).some(
+		(r) => PROJECT_ROLES[r].authorize({ app: [capability] }).success,
+	);
 }
 
 /**
@@ -97,7 +103,7 @@ export function roleAllowsApp(
  * roles carry, so this is the UI's matching gate (the wire stays the authority).
  */
 export function roleCanManageProject(role: string): boolean {
-	const parts = role.split(",");
+	const parts = storedProjectRoles(role);
 	return parts.includes("admin") || parts.includes("owner");
 }
 
@@ -111,7 +117,7 @@ export function roleCanManageProject(role: string): boolean {
  * (Better Auth allows multiple roles).
  */
 export function roleIsOwner(role: string): boolean {
-	return role.split(",").includes("owner");
+	return storedProjectRoles(role).includes("owner");
 }
 
 /** Max members per Project (Better Auth's own default is 100). */
