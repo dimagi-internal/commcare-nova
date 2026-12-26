@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { withCaseTables } from "@/lib/case-store/sql/__tests__/perTestDatabase";
 import { compileTerm } from "@/lib/case-store/sql/compileTerm";
-import type { Database } from "@/lib/case-store/sql/database";
 import { subqueriesOf } from "@/lib/case-store/sql/statementDb";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { BlueprintCommitRejectedError } from "@/lib/db/commitGuard";
@@ -58,9 +58,7 @@ describe("owner SQL over service-admitted organization rows", () => {
 			}
 			const first = await branch("North"),
 				second = await branch("South");
-			const db = h
-				.db()
-				.$extendTables<{ [Table in keyof Database]: Database[Table] }>();
+			const db = withCaseTables(h.db());
 			await db
 				.insertInto("cases")
 				.values({

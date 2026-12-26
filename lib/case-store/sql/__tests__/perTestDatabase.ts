@@ -18,6 +18,13 @@ import { Kysely, PostgresDialect, type PostgresPool } from "kysely";
 import { Client, Pool, type PoolClient, type PoolConfig } from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, inject } from "vitest";
 import { compilerBugMessage } from "@/lib/domain/expression/errors";
+import type { Database } from "../database";
+
+/** Give a migrated fixture the case schema while retaining its pool and
+ * any other tables the calling suite already knows about. */
+export function withCaseTables<DB>(db: Kysely<DB>) {
+	return db.$extendTables<{ [Table in keyof Database]: Database[Table] }>();
+}
 
 /**
  * Stable handle returned by `setupPerTestDatabase`. Field values
