@@ -291,6 +291,28 @@ describe("breaks behavior", () => {
 });
 
 describe("reference chips in a label", () => {
+	it("keeps authored text on either side of an Android tag from consuming the next reference", () => {
+		// Removing the tag could otherwise join this text into the internal
+		// marker for the first chip and put the chip before the word "then".
+		const output = html(
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={ANDROID}
+				label={{
+					parts: [
+						{ kind: "text", text: "\uE000NOVA_<b>REF_0_0\uE001 then " },
+						{ kind: "case-ref", caseType: "case", property: "region" },
+					],
+				}}
+			/>,
+		);
+		expect(output).toContain("\uE000NOVA_REF_0_0\uE001 then ");
+		expect(output.indexOf('data-reference-repair="case-ref"')).toBeGreaterThan(
+			output.indexOf(" then "),
+		);
+	});
+
 	it("renders Android references and literal brackets independently across inline tags", () => {
 		const output = html(
 			<LabelContent
