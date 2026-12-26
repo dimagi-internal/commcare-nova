@@ -453,9 +453,10 @@ channels. Replacement waits for bounded closure of the old client before a new
 one is constructed, preserving the exact connection budget in
 `lib/case-store/postgres/connection.ts`.
 
-Both relays recheck the session that opened the connection through
-`lib/auth/streamSession.ts`. A signed-out result, a different session, user
-or acting administrator, or a missing or expired session row ends the stream
+Both relays verify the original session row before replay on every connection
+and recheck it on a timer through `lib/auth/streamSession.ts`. A signed-out
+result, a different session, user or acting administrator, loss of the acting
+administrator's role, or a missing or expired session row ends the stream
 even if Project membership remains valid. A lookup error leaves the decision
 to the next tick. The app relay sends a revocation frame and the chat relay
 closes without reporting a completed turn.

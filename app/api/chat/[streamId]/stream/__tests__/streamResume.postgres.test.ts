@@ -645,11 +645,15 @@ describe("auth posture", () => {
 		"session expiry",
 		"actor change",
 		"acting admin ban",
+		"acting admin demotion",
 	] as const)(
 		"closes an active tail on confirmed %s without claiming completion",
 		async (reason) => {
 			await seedRow("revoked", 0, [delta(0)]);
-			if (reason === "acting admin ban") {
+			if (reason === "acting admin ban" || reason === "acting admin demotion") {
+				await h
+					.pool()
+					.query("UPDATE auth_user SET role = 'admin' WHERE id = $1", [PEER]);
 				actingAdmin = PEER;
 				await h
 					.pool()
@@ -665,6 +669,12 @@ describe("auth posture", () => {
 							.pool()
 							.query("UPDATE auth_user SET banned = true WHERE id = $1", [
 								actingAdmin ?? USER,
+							]);
+					else if (reason === "acting admin demotion")
+						await h
+							.pool()
+							.query("UPDATE auth_user SET role = 'user' WHERE id = $1", [
+								PEER,
 							]);
 					else if (reason === "session refusal")
 						readSessionMock.mockResolvedValue(null);

@@ -226,3 +226,36 @@ describe("stream completion owns reads already in flight", () => {
 		);
 	}
 });
+
+it.each(["app", "chat"] as const)(
+	"refuses %s replay when the cached session outlives the original row",
+	async (route) => {
+		if (route === "chat")
+			await appendStreamChunks({
+				streamId: STREAM,
+				target: { kind: "app", appId: APP },
+				runId: "run",
+				firstIndex: 0,
+				chunks: [{ type: "start", messageId: "private" }],
+				terminal: true,
+			});
+		await h
+			.pool()
+			.query('DELETE FROM auth_session WHERE "userId" = $1', [ACTOR]);
+		const request = new Request("http://localhost/api/stream");
+		const response =
+			route === "app"
+				? await appGET(request, { params: Promise.resolve({ id: APP }) })
+				: await chatGET(request, {
+						params: Promise.resolve({ streamId: STREAM }),
+					});
+		try {
+			expect(response.status).toBe(401);
+			expect(response.headers.get("content-type")).toContain(
+				"application/json",
+			);
+		} finally {
+			await response.body?.cancel();
+		}
+	},
+);

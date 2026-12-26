@@ -11,14 +11,14 @@
  * the poke carries no data, so no notification content is ever lost; a missed
  * poke degrades to the next poke or the reconnect catch-up, never to lost data.
  *
- * Connect-time authorization checks app membership (the user must have access).
+ * Connect-time authorization checks the live session and app membership.
  * A ~10 s cadence re-checks the session plus the current Project/role/canEdit
  * tuple; a confirmed view loss revokes, while an authorized tuple change reloads.
  * Ban/deletion is a separate `isUserActive` signal. A transient backend blip
  * skips the tick.
  *
  * The 60-minute Cloud Run request cap surfaces as a transparent EventSource
- * reconnect via the `Last-Event-ID` header (where `requireSession` re-runs);
+ * reconnect via the `Last-Event-ID` header (where `requireStreamSession` re-runs);
  * `maxDuration` below is advisory.
  *
  * Frames:
@@ -79,8 +79,10 @@ import { sql } from "kysely";
 import { greatestFoldBaselineSeq } from "@/lib/agent/change-set/baseLoader";
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
-import { requireSession } from "@/lib/auth-utils";
+import {
+	requireStreamSession,
+	streamSessionIsCurrent,
+} from "@/lib/auth/streamSession";
 import type { AppStatusFrame } from "@/lib/collab/appStatusFrame";
 import { lookupManifestFrameSchema } from "@/lib/collab/lookupManifestFrame";
 import {
@@ -203,7 +205,7 @@ export async function GET(
 	{ params }: { params: Promise<{ id: string }> },
 ) {
 	try {
-		const session = await requireSession(req);
+		const session = await requireStreamSession(req);
 		const { id: appId } = await params;
 		const userId = session.user.id;
 		const cursor = parseCursor(req);
@@ -805,7 +807,11 @@ function openStream(args: {
 							/* Confirmed ban/deletion. `isUserActive` throws on a DB fault, so a
 							 * throw is transient → skip (do not revoke). */
 							try {
-								if (!(await isUserActive(userId))) {
+								if (
+									!(await isUserActive(
+										args.session.session.impersonatedBy ?? userId,
+									))
+								) {
 									revokeAndClose("account-inactive");
 									return;
 								}
