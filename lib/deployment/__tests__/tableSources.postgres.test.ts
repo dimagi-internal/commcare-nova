@@ -16,10 +16,15 @@ import { createHash } from "node:crypto";
 import { sql } from "kysely";
 import { v7 } from "uuid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { buildDoc, editDoc } from "@/lib/__tests__/docHelpers";
 import { decrypt } from "@/lib/commcare/encryption";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { loadApp, repairLookupReferenceEdges } from "@/lib/db/apps";
+import {
+	loadApp,
+	repairLookupReferenceEdges,
+	softDeleteApp,
+} from "@/lib/db/apps";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import { extractLookupReferenceTargets } from "@/lib/doc/lookupReferences";
 import type { BlueprintDoc } from "@/lib/domain";
@@ -42,6 +47,7 @@ import {
 	applyLookupValueEditInTransaction,
 	readLookupValueInTransaction,
 } from "@/lib/lookup/largeValues/service";
+import { readLookupTableReviewSnapshot } from "@/lib/lookup/managed";
 import {
 	getLookupManifest,
 	getLookupTable,
@@ -56,8 +62,10 @@ import {
 	MANAGEMENT_REVIEW_MOVED,
 	REFRESH_NEEDS_EDITOR,
 	SEPARATE_TABLE_INDEXES,
+	SEPARATE_TABLE_NO_READERS,
 	SEPARATE_TABLE_NO_ROOM,
 	SEPARATE_TABLE_ROWS_UNAVAILABLE,
+	separateTableAppChanged,
 	takeHqTableBody,
 	USE_HQ_TABLE_NO_SOURCE,
 	USE_HQ_TABLE_OFFERED,
@@ -545,6 +553,80 @@ describe("Create a separate table", () => {
 			);
 			expect(publishRequests(peer)).toContain(`GET ${tablesPath(DOMAIN)}`);
 		});
+	});
+
+	it("offers only live readers and leaves a deleted reader protecting the original table", async () => {
+		const { copy } = await shared();
+		const prior = await reviewSeparateTable(EDITOR_LOOKUP, copy.tableId);
+		if (!prior.ok) throw new Error(prior.message);
+		await softDeleteApp(OTHER_APP, ADMIN);
+		const current = await reviewSeparateTable(EDITOR_LOOKUP, copy.tableId);
+		if (!current.ok) throw new Error(current.message);
+		expect(current.review.apps.map((app) => app.appId)).toEqual([APP]);
+		expect(current.review.lines.join(" ")).not.toContain("Stock counts");
+		const separate = (reviewDigest: string) =>
+			separateLookupTable(EDITOR_LOOKUP, copy.tableId, {
+				...current.review.suggested,
+				appIds: [APP],
+				reviewDigest,
+			});
+		await expect(separate(prior.review.reviewDigest)).resolves.toEqual({
+			ok: false,
+			reason: "review-moved",
+			message: MANAGEMENT_REVIEW_MOVED,
+		});
+		await expect(separate(current.review.reviewDigest)).resolves.toMatchObject({
+			ok: true,
+			appIds: [APP],
+		});
+		expect(
+			(await readLookupTableReviewSnapshot(PROJECT, copy.tableId))?.readers,
+		).toEqual([{ appId: OTHER_APP, appName: "Stock counts", deleted: true }]);
+		await expect(
+			reviewSeparateTable(EDITOR_LOOKUP, copy.tableId),
+		).resolves.toEqual({
+			ok: false,
+			reason: "unsupported",
+			message: SEPARATE_TABLE_NO_READERS,
+		});
+	});
+
+	it("stops at the app lock when deletion wins, before trying to copy the table", async () => {
+		const { copy } = await shared();
+		const review = await reviewSeparateTable(EDITOR_LOOKUP, copy.tableId);
+		if (!review.ok) throw new Error(review.message);
+		// A copy attempted before the app check would hit the storage refusal.
+		await sql`UPDATE lookup_storage_budgets SET capacity_bytes = used_bytes WHERE project_id = ${PROJECT}`.execute(
+			h.db(),
+		);
+		const result = await whileBlocked(
+			h,
+			(pg) =>
+				pg.query(
+					`UPDATE apps SET deleted_at = now(), recoverable_until = now() + interval '30 days' WHERE id = $1`,
+					[APP],
+				),
+			() =>
+				separateLookupTable(EDITOR_LOOKUP, copy.tableId, {
+					...review.review.suggested,
+					appIds: [APP],
+					reviewDigest: review.review.reviewDigest,
+				}),
+			async (settled) => {
+				expect(settled).toBe(false);
+			},
+			undefined,
+			"COMMIT",
+		);
+		expect(result).toEqual({
+			ok: false,
+			reason: "app-changed",
+			message: separateTableAppChanged("Facility visits"),
+		});
+		expect(
+			(await getLookupManifest(EDITOR_LOOKUP)).tables.map((table) => table.id),
+		).toEqual([copy.tableId]);
+		expect(Number((await h.readAppRow(APP))?.mutation_seq)).toBe(0);
 	});
 
 	it("waits for an app-bound writer that holds a chosen app before taking Project state, so both finish", {

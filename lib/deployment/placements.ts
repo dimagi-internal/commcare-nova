@@ -3,12 +3,14 @@ import "server-only";
 import { commitGuardedBatch } from "@/lib/db/apps";
 import {
 	AppHeadMovedError,
+	AppUnavailableError,
 	BlueprintCommitRejectedError,
 } from "@/lib/db/commitGuard";
 import { admitMutationBatch } from "@/lib/doc/mutationAdmission";
 import type { PlacementHoldEntry } from "@/lib/doc/types";
 import type { BlueprintDoc } from "@/lib/domain";
 import { log } from "@/lib/logger";
+import { deploymentNotFound } from "./errors";
 import type { DeploymentScope, HqManagementGrant } from "./store";
 
 /**
@@ -76,6 +78,9 @@ export async function recordPublishPlacements(input: {
 			count: input.holds.length,
 		};
 	} catch (error) {
+		// Only the publish service's fresh deploymentAppDeletion check can
+		// tell a still-authorized editor about a deletion.
+		if (error instanceof AppUnavailableError) throw deploymentNotFound();
 		if (error instanceof AppHeadMovedError) return { kind: "head-moved" };
 		if (error instanceof BlueprintCommitRejectedError) {
 			/* The holds are the emitter's own derivation over a document the gate

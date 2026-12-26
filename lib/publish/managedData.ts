@@ -328,9 +328,9 @@ export const KEEP_ONE_TABLE = "Keep one table";
 export const SEPARATE_TABLE_NO_APPS =
 	"Choose at least one app to read the new table.";
 
-/** A separate table of a table no app reads. */
+/** A separate table with no active reader to rebind. */
 export const SEPARATE_TABLE_NO_READERS =
-	"No app reads this table, so there is no app to point at a separate one. You can create a new table instead.";
+	"No active app reads this table. You can create a new table instead.";
 
 /** An assigned source whose complete assignments CommCare HQ still manages. */
 export const SEPARATE_TABLE_SOURCE_WORKBOOK =

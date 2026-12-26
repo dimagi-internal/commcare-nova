@@ -137,7 +137,7 @@ import { inspectSourceInventory } from "./managedInventory";
 export interface SeparateTableReview {
 	readonly title: string;
 	readonly lines: readonly string[];
-	/** The apps that read the table now, each of which the person may choose. */
+	/** The active readers the person may choose to rebind. */
 	readonly apps: readonly LookupReferencingAppSummary[];
 	/** A name and an export name the Project holds no table under. */
 	readonly suggested: { readonly name: string; readonly tag: string };
@@ -172,23 +172,29 @@ function refused(reason: Refused["reason"], message: string): Refused {
 	return { ok: false, reason, message };
 }
 
-/** The digest of what the confirmation showed: the table's revisions and its readers. */
+/** Deleted readers keep their references for restoration. Their ids still
+ * protect the table, but a change in which readers can be rebound also
+ * invalidates the confirmation. */
 function separateReviewDigest(
 	snapshot: {
 		readonly tableId: LookupTableId;
 		readonly definitionRevision: string;
 		readonly rowsRevision: string;
-		readonly readerAppIds: readonly string[];
+		readonly readers: readonly LookupReferencingAppSummary[];
 	},
 	source: CopySource,
 ): string {
+	const deleted = snapshot.readers
+		.filter((app) => app.deleted)
+		.map((app) => app.appId);
 	return canonicalJsonDigest({
 		v: 1,
 		action: "separate-table",
 		tableId: snapshot.tableId,
 		definitionRevision: snapshot.definitionRevision,
 		rowsRevision: snapshot.rowsRevision,
-		readerAppIds: [...snapshot.readerAppIds].sort(),
+		readerAppIds: snapshot.readers.map((app) => app.appId).sort(),
+		...(deleted.length > 0 && { deletedReaderAppIds: deleted.sort() }),
 		...(source.kind === "protected" && {
 			sourceScope: source.verifiedScope,
 			generation: source.generationId,
@@ -240,7 +246,8 @@ export async function reviewSeparateTable(
 	if (snapshot === null) return refused("not-found", LOOKUP_TABLE_NOT_FOUND);
 	if (!roleAllowsApp(scope.role, "edit"))
 		return refused("not-permitted", REFRESH_NEEDS_EDITOR);
-	if (snapshot.readers.length === 0)
+	const apps = snapshot.readers.filter((app) => !app.deleted);
+	if (apps.length === 0)
 		return refused("unsupported", SEPARATE_TABLE_NO_READERS);
 	const table = snapshot.definition;
 	const source = await copySource(
@@ -287,14 +294,14 @@ export async function reviewSeparateTable(
 		sourceWorkbookRequired && origin && isCommCareServer(origin.server)
 			? `${COMMCARE_SERVERS[origin.server].baseUrl}/a/${encodeURIComponent(origin.domain)}/fixtures/edit_lookup_tables/`
 			: undefined;
-	const readers = appsThatReadIt(snapshot.readers);
+	const readers = appsThatReadIt(apps);
 	if (readers !== null) lines.push(readers);
 	return {
 		ok: true,
 		review: {
 			title: separateTableTitle(table.name),
 			lines,
-			apps: snapshot.readers,
+			apps,
 			suggested: {
 				name: vacant(table.name, names, " ", LOOKUP_MAX_TABLE_NAME_LENGTH),
 				tag: vacant(table.tag, tags, "_", LOOKUP_MAX_TAG_LENGTH),
@@ -749,7 +756,12 @@ export async function separateLookupTable(
 		tableId,
 	);
 	if (snapshot === null) return refused("not-found", LOOKUP_TABLE_NOT_FOUND);
-	if (appIds.some((appId) => !snapshot.readerAppIds.includes(appId)))
+	const names = new Map(
+		snapshot.readers
+			.filter((app) => !app.deleted)
+			.map((app) => [app.appId, app.appName]),
+	);
+	if (appIds.some((appId) => !names.has(appId)))
 		return refused("review-moved", MANAGEMENT_REVIEW_MOVED);
 	const table = snapshot.definition;
 	const source = await copySource(
@@ -761,9 +773,6 @@ export async function separateLookupTable(
 	if (!source.ok) return source;
 	if (separateReviewDigest(snapshot, source) !== input.reviewDigest)
 		return refused("review-moved", MANAGEMENT_REVIEW_MOVED);
-	const names = new Map(
-		snapshot.readers.map((app) => [app.appId, app.appName]),
-	);
 	const captureAssignments =
 		source.kind === "protected" && source.captureAssignments;
 	const assigned = source.kind === "protected" && source.assigned;
@@ -806,19 +815,21 @@ export async function separateLookupTable(
 				.where("id", "=", tableId)
 				.forUpdate()
 				.executeTakeFirst();
-			const readers = (
-				await readLookupReferencingApps(tx, {
-					projectId: scope.projectId,
-					tableId,
-				})
-			)
-				.map((app) => app.appId)
-				.sort();
+			const readers = await readLookupReferencingApps(tx, {
+				projectId: scope.projectId,
+				tableId,
+			});
 			if (
 				held === undefined ||
-				String(held.definition_revision) !== snapshot.definitionRevision ||
-				String(held.rows_revision) !== snapshot.rowsRevision ||
-				readers.join() !== snapshot.readerAppIds.join()
+				separateReviewDigest(
+					{
+						tableId,
+						definitionRevision: String(held.definition_revision),
+						rowsRevision: String(held.rows_revision),
+						readers,
+					},
+					source,
+				) !== input.reviewDigest
 			)
 				throw new LookupError("conflict", MANAGEMENT_REVIEW_MOVED);
 			const draft = separateDraft(table, input.name, input.tag);
@@ -944,7 +955,11 @@ export async function separateLookupTable(
 		const lockApps = async (tx: Transaction<AppDatabase>) => {
 			for (const appId of appIds) {
 				const app = await lockAppRow(tx, appId);
-				if (app === undefined || app.project_id !== scope.projectId)
+				if (
+					app === undefined ||
+					app.deleted_at !== null ||
+					app.project_id !== scope.projectId
+				)
 					throw new AppMovedError(names.get(appId) ?? appId);
 			}
 		};

@@ -20,6 +20,7 @@ import { withHttpPeer } from "@/__tests__/helpers/httpPeer";
 import type { ProjectDataGrant } from "@/lib/auth/dataGrant";
 import { decrypt } from "@/lib/commcare/encryption";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
+import { repairLookupReferenceEdges, softDeleteApp } from "@/lib/db/apps";
 import {
 	connect,
 	hqRowsOf,
@@ -405,6 +406,12 @@ it("finds no Project the caller is not a member of", async () => {
 
 it("makes a separate table under the preview the user read, and reads nothing of CommCare HQ", async () => {
 	const copy = await seed();
+	const deleted = await h.seedAppWithBlueprint(readerOf([copy], "Old visits"), {
+		owner: "creator",
+		projectId: PROJECT,
+	});
+	await repairLookupReferenceEdges(deleted);
+	await softDeleteApp(deleted, ADMIN);
 	await withHttpPeer(async (peer) => {
 		await asUser(EDITOR, async (client) => {
 			const args = { project_id: PROJECT, table_id: copy.tableId };
@@ -423,6 +430,19 @@ it("makes a separate table under the preview the user read, and reads nothing of
 				apps: [{ app_id: APP, app_name: "Facility visits", deleted: false }],
 				suggested: { name: "facilities 2", tag: "facilities_2" },
 				review_digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+			});
+			expect(
+				await answer(client, "separate_lookup_table", {
+					...args,
+					name: "Clinic facilities",
+					tag: "clinic_facilities",
+					app_ids: [APP, deleted],
+					review_digest: preview.review_digest,
+				}),
+			).toMatchObject({
+				ok: false,
+				reason: "review-moved",
+				message: MANAGEMENT_REVIEW_MOVED,
 			});
 			expect(
 				await refusal(client, "separate_lookup_table", {
