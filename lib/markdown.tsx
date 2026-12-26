@@ -62,8 +62,16 @@ function PassthroughBlockquote({ children }: React.PropsWithChildren) {
 	return <>{children}</>;
 }
 
+/** The Markdown renderer turns a fence's info string into DOM attributes,
+ * even with raw HTML disabled. Neither chat nor Preview highlights code.
+ * Keep the code itself and leave its metadata out of the page. */
+function PlainCode({ children }: React.PropsWithChildren) {
+	return <code>{children}</code>;
+}
+
 const CHAT_SECURITY_OVERRIDES: MarkdownToJSX.Overrides = {
 	a: { component: StripLink },
+	code: { component: PlainCode },
 	img: { component: StripImage },
 	input: { component: StripInput },
 	blockquote: { component: PassthroughBlockquote },
@@ -173,11 +181,11 @@ function labelTextRule(
 function LabelLink({
 	children,
 	href,
-	...rest
+	title,
 }: React.AnchorHTMLAttributes<HTMLAnchorElement>) {
 	if (href === undefined || !isOpenableAddress(href)) return <>{children}</>;
 	return (
-		<a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+		<a href={href} title={title} target="_blank" rel="noopener noreferrer">
 			{children}
 		</a>
 	);
@@ -218,6 +226,7 @@ export function labelMarkdownOptions(
 	const options: MarkdownToJSX.Options = {
 		overrides: {
 			a: { component: LabelLink },
+			code: { component: PlainCode },
 			img: {
 				component:
 					rendering.images === "shown" ? InlinePicture : DescribedPicture,

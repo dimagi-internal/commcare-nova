@@ -128,9 +128,10 @@ describe("ChatMarkdown", () => {
 
 describe("PreviewMarkdown", () => {
 	it('renders a web link with target="_blank" and rel="noopener noreferrer"', () => {
-		const output = label("[docs](https://example.com)");
+		const output = label('[docs](https://example.com "Read more")');
 		expect(output).toContain("<a");
 		expect(output).toContain('href="https://example.com"');
+		expect(output).toContain('title="Read more"');
 		expect(output).toContain('target="_blank"');
 		expect(output).toContain('rel="noopener noreferrer"');
 		expect(output).toContain("docs</a>");
@@ -392,13 +393,20 @@ describe("untrusted HTML stays literal in both renderers", () => {
 		expect(output).toContain("&lt;iframe");
 		expect(output).toContain("literal");
 	});
-	it("preserves newlines inside code blocks instead of injecting breaks", () => {
-		const output = html(
-			<ChatMarkdown>{"```text\nfirst\nsecond\n```"}</ChatMarkdown>,
-		);
-		expect(output).toContain("first\nsecond");
-		expect(output).not.toContain("<br");
-	});
+	it.each([
+		["chat", (text: string) => html(<ChatMarkdown>{text}</ChatMarkdown>)],
+		["Web Apps", (text: string) => label(text)],
+		["Android", (text: string) => label(text, ANDROID)],
+	])(
+		"keeps code and newlines without projecting fence metadata into %s",
+		(_name, render) => {
+			const output = render(
+				'```private-language data-sentry-component="private-annotation" title="private-title"\nfirst\n<second>\n```',
+			);
+			expect(output).toContain("<pre><code>first\n&lt;second&gt;</code></pre>");
+			expect(output).not.toContain("private-");
+		},
+	);
 });
 
 /* ---------------------------------------------------------------------------
