@@ -1942,15 +1942,14 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 		expect(frames.some((frame) => frame.event === "presence")).toBe(false);
 	});
 
-	it("revokes within the cadence on a CONFIRMED ban (isUserActive → false)", async () => {
+	it("revokes within the cadence when a ban lands after connection", async () => {
 		const appId = await seedApp(0);
-		// The ban lands after connect: `isUserActive` reads a definitively
-		// banned/deleted user.
-		await h
-			.pool()
-			.query("UPDATE auth_user SET banned = true WHERE id = $1", [USER]);
-
 		const { frames } = await collectUntil(appId, {
+			async onOpen() {
+				await h
+					.pool()
+					.query("UPDATE auth_user SET banned = true WHERE id = $1", [USER]);
+			},
 			since: 0,
 			timeoutMs: 3_000,
 			predicate: (f) => f.some((x) => x.event === "revoked"),

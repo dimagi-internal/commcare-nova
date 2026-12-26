@@ -231,9 +231,14 @@ describe("stream completion owns reads already in flight", () => {
 	}
 });
 
-it.each(["app", "chat"] as const)(
-	"refuses %s replay when the cached session outlives the original row",
-	async (route) => {
+it.each([
+	["app", "signout"],
+	["chat", "signout"],
+	["app", "ban"],
+	["chat", "ban"],
+] as const)(
+	"refuses %s replay when the cached session outlives a %s",
+	async (route, reason) => {
 		if (route === "chat")
 			await appendStreamChunks({
 				streamId: STREAM,
@@ -245,7 +250,12 @@ it.each(["app", "chat"] as const)(
 			});
 		await h
 			.pool()
-			.query('DELETE FROM auth_session WHERE "userId" = $1', [ACTOR]);
+			.query(
+				reason === "ban"
+					? "UPDATE auth_user SET banned = true WHERE id = $1"
+					: 'DELETE FROM auth_session WHERE "userId" = $1',
+				[ACTOR],
+			);
 		const request = new Request("http://localhost/api/stream");
 		const response =
 			route === "app"
