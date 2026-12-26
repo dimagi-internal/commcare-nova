@@ -1,5 +1,10 @@
 import { Chat } from "@ai-sdk/react";
-import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import {
+	createUIMessageStream,
+	createUIMessageStreamResponse,
+	type UIMessage,
+	type UIMessageChunk,
+} from "ai";
 import { type Kysely, sql } from "kysely";
 import { expect, it, vi } from "vitest";
 import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
@@ -13,7 +18,10 @@ import { productionModelStep } from "@/lib/agent/modelStep";
 import { PostgresCaseStore } from "@/lib/case-store/postgres/store";
 import { HeuristicCaseGenerator } from "@/lib/case-store/sample/heuristic";
 import type { Database } from "@/lib/case-store/sql/database";
+import { SEED_STEPS_CHUNK_TYPE } from "@/lib/chat/hydratedStepFilter";
+import { type InputRound, inputRoundSchema } from "@/lib/chat/inputRound";
 import { answeredInputRound } from "@/lib/chat/inputRoundContinuation";
+import { NovaChatTransport } from "@/lib/chat/novaChatTransport";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import {
 	claimAndReserveRun,
@@ -132,21 +140,47 @@ async function assertCompleteFrames(
 	// Consumption by the actual SDK catches malformed part framing independently
 	// of the writer. Terminal finish belongs to the route after its transaction.
 	expect(chunks).not.toContainEqual({ type: "finish" });
-	const stream = new ReadableStream<UIMessageChunk>({
-		start(controller) {
-			for (const chunk of chunks) controller.enqueue(chunk as UIMessageChunk);
-			controller.close();
+	// Use the route's terminal fold. A receipt-only renewal has no intermediate
+	// message snapshots, but onEnd must still publish the entire original card.
+	let last: UIMessage | undefined;
+	const stream = createUIMessageStream<UIMessage>({
+		originalMessages: seed ? [seed] : [],
+		execute({ writer }) {
+			for (const chunk of chunks) writer.write(chunk as UIMessageChunk);
+		},
+		onEnd({ outcome, responseMessage }) {
+			if (outcome.status === "failed") throw outcome.error;
+			last = responseMessage;
 		},
 	});
-	let last: UIMessage | undefined;
-	for await (const message of readUIMessageStream({
-		message: seed,
-		stream,
-		terminateOnError: true,
-	}))
-		last = message;
+	await stream.pipeTo(new WritableStream());
 	if (!last) throw new Error("Missing SDK response");
 	return last;
+}
+
+function renewalResponse(
+	steps: number,
+	chunks: readonly unknown[],
+	round: InputRound,
+) {
+	return createUIMessageStreamResponse({
+		stream: createUIMessageStream({
+			execute({ writer }) {
+				writer.write({
+					type: SEED_STEPS_CHUNK_TYPE,
+					data: { steps },
+					transient: true,
+				});
+				for (const chunk of chunks) writer.write(chunk as UIMessageChunk);
+				writer.write({
+					type: "data-input-round",
+					data: { round },
+					transient: true,
+				});
+				writer.write({ type: "finish" });
+			},
+		}),
+	});
 }
 
 it.each([
@@ -638,25 +672,45 @@ it.each([
 					expect(
 						recovered.parts.filter((part) => part.type === "tool-askQuestions"),
 					).toHaveLength(1);
-					const chat = new Chat<UIMessage>({
-						messages: [...args.messages, recovered],
+					// A reload during renewal starts with the old transcript. Replay
+					// the active stream through Chat itself before any healing fetch.
+					const round: InputRound = {
+						id: restored.pause.origin,
+						kind: restored.pause.kind,
+						assistantMessageId: args.responseMessageId,
+						toolCallIds: restored.pause.toolCallIds,
+						state: "pending",
+						acceptedStreamId: null,
+					};
+					const steps = pending.parts.filter(
+						(part) => part.type === "step-start",
+					).length;
+					let offered: InputRound | null = null;
+					const chat: Chat<UIMessage> = new Chat({
+						id: args.threadId,
+						messages: [...args.messages, pending],
+						transport: new NovaChatTransport<UIMessage>(
+							{ fetch: async () => renewalResponse(steps, renewal, round) },
+							() => chat.messages,
+						),
+						onData({ type, data }) {
+							if (type === "data-input-round")
+								offered = inputRoundSchema.parse(
+									(data as { round: unknown }).round,
+								);
+						},
 					});
 					try {
+						await chat.resumeStream();
+						expect(chat.status).toBe("ready");
+						expect(offered).toEqual(round);
+						expect(chat.messages).toEqual([...args.messages, recovered]);
 						await chat.addToolOutput({
 							tool: "askQuestions",
 							toolCallId: question.callId,
 							output: { "0": "Yes" },
 						});
-						expect(
-							answeredInputRound(chat.messages, {
-								id: restored.pause.origin,
-								kind: restored.pause.kind,
-								assistantMessageId: args.responseMessageId,
-								toolCallIds: restored.pause.toolCallIds,
-								state: "pending",
-								acceptedStreamId: null,
-							}),
-						).toBe(true);
+						expect(answeredInputRound(chat.messages, offered)).toBe(true);
 						messages = chat.messages;
 					} finally {
 						await chat.stop();

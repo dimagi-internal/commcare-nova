@@ -344,6 +344,10 @@ raw tool errors or ask the user to interpret internal identifiers.
 tool error pauses a run for user input; invalid calls remain SDK errors that the
 agent can repair. An empty question round is never a completion signal, and a
 historical empty card must leave the ordinary composer available.
+When the trailing assistant message already contains the exact unanswered
+question, recovery dispatches the durable call and renews the invitation
+through transient receipts alone. The architect emits `start` with its first
+real step. An empty start would replace the saved card during a cold reconnect.
 
 Peer review closing is runtime state, never a parsed model verdict. The durable
 80-request allowance includes two closing requests with fixed tools and

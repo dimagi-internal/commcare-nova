@@ -277,9 +277,24 @@ export async function runBuildOrchestration(
 				transient: true,
 			});
 	};
+	let messageStarted = false;
 	let stepOpen = false;
 	const startStep = () => {
 		if (stepOpen) throw new Error("An architect stream step is already open.");
+		// Cold resume starts with an empty SDK response. A start frame alone
+		// would replace the hydrated assistant message by id. An invitation
+		// renewal needs only transient receipts, so wait for a real step.
+		if (!messageStarted) {
+			args.writer.write({
+				type: "start",
+				messageId: args.responseMessageId,
+				messageMetadata: {
+					model: MODEL_ROLES.architect.modelId,
+					contextVersion: MODEL_CONTEXT_VERSION,
+				},
+			});
+			messageStarted = true;
+		}
 		args.writer.write({ type: "start-step" });
 		stepOpen = true;
 	};
@@ -341,14 +356,6 @@ export async function runBuildOrchestration(
 		}
 		await runtime.initialize();
 		await emitPlan();
-		args.writer.write({
-			type: "start",
-			messageId: args.responseMessageId,
-			messageMetadata: {
-				model: MODEL_ROLES.architect.modelId,
-				contextVersion: MODEL_CONTEXT_VERSION,
-			},
-		});
 		const condenser: AttachmentCondenser = {
 			extractDocumentStructured: async (options) => {
 				const result = await context.runStructured({
