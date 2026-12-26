@@ -1,6 +1,6 @@
 // A Project move can stage bytes in the private bucket, but only its final
 // reauthorized transaction may give anyone a Library row that names them.
-// Hold the sorted content locks through that commit: another upload or the
+// Hold both Projects' media gates through that commit: another upload or the
 // last-reference cleanup must not replace or remove a staged object between
 // verification and publication. No app, membership or asset row lock spans GCS.
 
@@ -25,9 +25,9 @@ import { log } from "@/lib/logger";
 import {
 	copyAssetObjectIfAbsent,
 	getStoredObjectMetadata,
-	getStoredObjectSize,
 } from "@/lib/storage/media";
-import { withMediaObjectKeyLocks } from "@/lib/storage/mediaObjectKeyLock";
+import { mediaObjectProjectId } from "@/lib/storage/mediaObjectIdentity";
+import { withProjectMediaMoveLocks } from "@/lib/storage/mediaObjectKeyLock";
 import { mapWithConcurrency } from "@/lib/utils/concurrency";
 import { cleanupUnpublishedAssetObject } from "./assetDeletion";
 
@@ -52,13 +52,17 @@ export class MediaCopyFailedError extends Error {
 async function loadSources(
 	ids: readonly MediaAssetId[],
 	projectId: string,
-	lockedDb?: Kysely<AppDatabase>,
+	lockedDb: Kysely<AppDatabase>,
 ): Promise<MediaAssetRecord[]> {
 	const rows = await loadAssetsByIds(ids, projectId, lockedDb);
 	const byId = new Map(rows.map((row) => [row.id, row]));
 	return ids.map((id) => {
 		const source = byId.get(id);
-		if (source?.status !== "ready" || !isMediaKind(source.kind)) {
+		if (
+			source?.status !== "ready" ||
+			!isMediaKind(source.kind) ||
+			mediaObjectProjectId(source.gcsObjectKey) !== projectId
+		) {
 			throw new MediaCopyFailedError(id, {
 				cause: new Error("The referenced source file is unavailable."),
 			});
@@ -85,22 +89,48 @@ async function stageCopy(
 	attempted: Set<string>,
 ): Promise<void> {
 	let lastError: unknown;
+	let stored: Awaited<ReturnType<typeof getStoredObjectMetadata>> = null;
 	for (let attempt = 1; attempt <= MAX_COPY_ATTEMPTS; attempt++) {
 		try {
-			if (existing) {
-				const size = await getStoredObjectSize(destinationKey);
-				if (size !== null) {
-					if (size !== source.sizeBytes || size !== existing.sizeBytes) {
-						throw new Error("The destination file has an unexpected size.");
-					}
-					return;
-				}
-			}
-			const stored = await getStoredObjectMetadata(source.gcsObjectKey);
-			if (!stored || stored.size !== source.sizeBytes) {
+			// A retry can only adopt the original validated generation's bytes.
+			stored ??= await getStoredObjectMetadata(source.gcsObjectKey);
+			if (
+				!stored?.generation ||
+				!stored.checksum ||
+				stored.size !== source.sizeBytes ||
+				stored.contentType !== source.mimeType
+			) {
+				stored = null;
 				throw new Error("The source file is missing or incomplete.");
 			}
+			if (existing) {
+				if (
+					existing.sizeBytes !== stored.size ||
+					existing.mimeType !== stored.contentType
+				) {
+					throw new Error("The destination file metadata does not match.");
+				}
+				// A previous move may have failed verification after creating
+				// the repair object. A ready row alone cannot vouch for it.
+				if (!attempted.has(destinationKey)) {
+					const destination = await getStoredObjectMetadata(destinationKey);
+					if (destination) {
+						if (
+							!destination.generation ||
+							destination.size !== stored.size ||
+							destination.checksum !== stored.checksum ||
+							destination.contentType !== stored.contentType
+						) {
+							throw new Error(
+								"The destination file does not match the source.",
+							);
+						}
+						return;
+					}
+				}
+			}
 			// The write may have landed even if storage loses the response.
+			// Once attempted, always replay via verified create-only copy.
 			attempted.add(destinationKey);
 			await copyAssetObjectIfAbsent({
 				sourceGcsObjectKey: source.gcsObjectKey,
@@ -124,8 +154,8 @@ async function stageCopy(
 }
 
 /**
- * The checked-out session owns both sides of every distinct content identity
- * in global order. Reuse it for all SQL through commit, even when multiple
+ * The checked-out session owns the two Project media gates in global order.
+ * Reuse it for all SQL through commit, even when multiple
  * moves or uploads contend for the same small connection pool.
  */
 export async function withStagedProjectMedia(
@@ -138,76 +168,77 @@ export async function withStagedProjectMedia(
 ): Promise<CommitMoveResult> {
 	const ids = [...new Set(args.assetIds)].sort();
 	if (ids.length === 0) return commit({ assetIdMap: new Map() });
-	const initial = await loadSources(ids, args.fromProjectId);
-	const keys = initial.flatMap((row) => [
-		row.gcsObjectKey,
-		gcsObjectKeyFor(args.toProjectId, row.contentHash, row.extension),
-	]);
 	const attempted = new Set<string>();
 	try {
-		const committed = await withMediaObjectKeyLocks(keys, async (lockedDb) => {
-			const sources = await loadSources(ids, args.fromProjectId, lockedDb);
-			const existing = await findReadyAssetsForMove(
-				lockedDb,
-				args.toProjectId,
-				[...new Set(sources.map((row) => row.contentHash))],
-			);
-			const targets = new Map<string, CopyTarget>();
-			const assetIdMap = new Map<MediaAssetId, MediaAssetId>();
-			const newCopies = new Map<
-				MediaAssetId,
-				{ contentHash: string; gcsObjectKey: string }
-			>();
-			for (const [index, source] of sources.entries()) {
-				const { contentHash } = source;
-				if (
-					initial[index].contentHash !== contentHash ||
-					initial[index].gcsObjectKey !== source.gcsObjectKey
-				) {
-					throw new MediaCopyFailedError(source.id, {
-						cause: new Error(
-							"The source file changed while it was being moved.",
-						),
-					});
-				}
-				// Multiple historical source ids can name the same content.
-				// Copy once and use the same destination id on every carrier.
-				let target = targets.get(contentHash);
-				if (!target) {
-					const winner = existing.get(contentHash);
-					const destinationKey =
-						winner?.gcsObjectKey ??
-						gcsObjectKeyFor(args.toProjectId, contentHash, source.extension);
-					const destinationId = winner?.id ?? asMediaAssetId(randomUUID());
-					target = { source, destinationKey, destinationId, existing: winner };
-					targets.set(contentHash, target);
-					if (!winner)
-						newCopies.set(destinationId, {
-							contentHash,
-							gcsObjectKey: destinationKey,
-						});
-				}
-				assetIdMap.set(source.id, target.destinationId);
-			}
-
-			// The generic mapper rejects at the first error. Capture it here so
-			// every started write finishes before unlock and cleanup.
-			let failure: unknown;
-			await mapWithConcurrency(
-				[...targets.values()],
-				MEDIA_COPY_CONCURRENCY,
-				async (target) => {
-					if (failure) return;
-					try {
-						await stageCopy(target, attempted);
-					} catch (error) {
-						failure ??= error;
+		const committed = await withProjectMediaMoveLocks(
+			args.fromProjectId,
+			args.toProjectId,
+			async (lockedDb) => {
+				const sources = await loadSources(ids, args.fromProjectId, lockedDb);
+				const existing = await findReadyAssetsForMove(
+					lockedDb,
+					args.toProjectId,
+					[...new Set(sources.map((row) => row.contentHash))],
+				);
+				const targets = new Map<string, CopyTarget>();
+				const assetIdMap = new Map<MediaAssetId, MediaAssetId>();
+				const newCopies = new Map<
+					MediaAssetId,
+					{ contentHash: string; gcsObjectKey: string }
+				>();
+				for (const source of sources) {
+					const { contentHash } = source;
+					// Multiple historical source ids can name the same content.
+					// Copy once and use the same destination id on every carrier.
+					let target = targets.get(contentHash);
+					if (!target) {
+						const winner = existing.get(contentHash);
+						const destinationKey =
+							winner?.gcsObjectKey ??
+							gcsObjectKeyFor(args.toProjectId, contentHash, source.extension);
+						if (mediaObjectProjectId(destinationKey) !== args.toProjectId) {
+							throw new MediaCopyFailedError(source.id, {
+								cause: new Error(
+									"The destination file is outside the Project.",
+								),
+							});
+						}
+						const destinationId = winner?.id ?? asMediaAssetId(randomUUID());
+						target = {
+							source,
+							destinationKey,
+							destinationId,
+							existing: winner,
+						};
+						targets.set(contentHash, target);
+						if (!winner)
+							newCopies.set(destinationId, {
+								contentHash,
+								gcsObjectKey: destinationKey,
+							});
 					}
-				},
-			);
-			if (failure) throw failure;
-			return commit({ assetIdMap, stagedMedia: { lockedDb, newCopies } });
-		});
+					assetIdMap.set(source.id, target.destinationId);
+				}
+
+				// The generic mapper rejects at the first error. Capture it here so
+				// every started write finishes before unlock and cleanup.
+				let failure: unknown;
+				await mapWithConcurrency(
+					[...targets.values()],
+					MEDIA_COPY_CONCURRENCY,
+					async (target) => {
+						if (failure) return;
+						try {
+							await stageCopy(target, attempted);
+						} catch (error) {
+							failure ??= error;
+						}
+					},
+				);
+				if (failure) throw failure;
+				return commit({ assetIdMap, stagedMedia: { lockedDb, newCopies } });
+			},
+		);
 		if (committed.kind === "moved") attempted.clear();
 		return committed;
 	} finally {

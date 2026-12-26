@@ -17,7 +17,13 @@ import { assertRetainedThreadReferences } from "./threadSources";
  */
 
 import { randomUUID } from "node:crypto";
-import { type Kysely, type Selectable, sql, type Transaction } from "kysely";
+import {
+	type Insertable,
+	type Kysely,
+	type Selectable,
+	sql,
+	type Transaction,
+} from "kysely";
 import { roleAllowsApp } from "@/lib/auth/projectRoles";
 import { selectedSourceDocumentsSchema } from "@/lib/chat/selectedSources";
 import { collectThreadAttachments } from "@/lib/chat/threadAttachments";
@@ -747,6 +753,54 @@ export async function insertReadyAsset(
 	return withAppTx(insert);
 }
 
+function readyAssetValues(
+	args: ReadyAssetInsert,
+): Insertable<MediaAssetsTable> {
+	return {
+		id: args.assetId,
+		owner: args.owner,
+		project_id: args.project_id,
+		content_hash: args.contentHash,
+		mime_type: args.mimeType,
+		kind: args.kind,
+		extension: args.extension,
+		size_bytes: args.sizeBytes,
+		gcs_object_key: args.gcsObjectKey,
+		original_filename: args.originalFilename,
+		display_name: args.displayName ?? args.originalFilename,
+		...(args.dimensions !== undefined && {
+			dimensions: JSON.stringify(args.dimensions),
+		}),
+		...(args.durationMs !== undefined && { duration_ms: args.durationMs }),
+		...(args.mediaFormat !== undefined && {
+			media_format: args.mediaFormat,
+		}),
+		...(args.extract !== undefined && {
+			extract: JSON.stringify(args.extract),
+		}),
+		status: "ready",
+		created_at: new Date(),
+	};
+}
+
+// Even a row with every optional column binds fewer than 20 parameters.
+// Bound each statement while keeping the entire publication in one transaction.
+const MEDIA_INSERT_BATCH = 1000;
+
+export async function insertReadyAssetsInTransaction(
+	tx: Transaction<AppDatabase>,
+	assets: readonly ReadyAssetInsert[],
+): Promise<void> {
+	for (let start = 0; start < assets.length; start += MEDIA_INSERT_BATCH) {
+		await tx
+			.insertInto("media_assets")
+			.values(
+				assets.slice(start, start + MEDIA_INSERT_BATCH).map(readyAssetValues),
+			)
+			.execute();
+	}
+}
+
 /** Caller-owned publication transaction, so actor-facing writers can keep
  * fresh membership authority and the complete ready insert under one lock set. */
 export async function insertReadyAssetInTransaction(
@@ -755,37 +809,13 @@ export async function insertReadyAssetInTransaction(
 ): Promise<MediaAssetRecord> {
 	const row = await tx
 		.insertInto("media_assets")
-		.values({
-			id: args.assetId,
-			owner: args.owner,
-			project_id: args.project_id,
-			content_hash: args.contentHash,
-			mime_type: args.mimeType,
-			kind: args.kind,
-			extension: args.extension,
-			size_bytes: args.sizeBytes,
-			gcs_object_key: args.gcsObjectKey,
-			original_filename: args.originalFilename,
-			display_name: args.displayName ?? args.originalFilename,
-			...(args.dimensions !== undefined && {
-				dimensions: JSON.stringify(args.dimensions),
-			}),
-			...(args.durationMs !== undefined && { duration_ms: args.durationMs }),
-			...(args.mediaFormat !== undefined && {
-				media_format: args.mediaFormat,
-			}),
-			...(args.extract !== undefined && {
-				extract: JSON.stringify(args.extract),
-			}),
-			status: "ready",
-			created_at: new Date(),
-		})
+		.values(readyAssetValues(args))
 		.returningAll()
 		.executeTakeFirstOrThrow();
 	return mediaAssetRecordFromRow(row);
 }
 
-/** Seed a standalone ready file. Project moves use insertReadyAssetInTransaction
+/** Seed a standalone ready file. Project moves use insertReadyAssetsInTransaction
  * so a new Library file and its app move have the same commit. */
 export async function createReadyAsset(
 	args: Omit<ReadyAssetInsert, "assetId">,
@@ -1188,7 +1218,7 @@ export async function findReadyAssetByProjectAndHash(
 }
 
 /** A move verifies each destination object's bytes before adopting its row.
- * Read every canonical winner in one statement on the content-lock session. */
+ * Read every canonical winner in one statement on the move session. */
 export async function findReadyAssetsForMove(
 	lockedDb: Kysely<AppDatabase>,
 	projectId: string,
@@ -1214,7 +1244,7 @@ function readyAssetsForContents(
 		.selectFrom("media_assets")
 		.distinctOn("content_hash")
 		.where("project_id", "=", projectId)
-		.where("content_hash", "in", contentHashes)
+		.where(sql<boolean>`content_hash = ANY(${contentHashes}::text[])`)
 		.where("status", "=", "ready")
 		.orderBy("content_hash")
 		.orderBy("created_at")
@@ -1278,7 +1308,7 @@ export async function loadAssetsByIds(
 	const rows = await db
 		.selectFrom("media_assets")
 		.selectAll()
-		.where("id", "in", unique)
+		.where(sql<boolean>`id = ANY(${unique}::uuid[])`)
 		.execute();
 	return rows
 		.filter((row) => row.project_id === projectId)
@@ -1332,7 +1362,7 @@ export async function getAssetsInTransaction(
 	const rows = await tx
 		.selectFrom("media_assets")
 		.selectAll()
-		.where("id", "in", unique)
+		.where(sql<boolean>`id = ANY(${unique}::uuid[])`)
 		.orderBy("id")
 		.forShare()
 		.execute();
@@ -1599,17 +1629,18 @@ export async function insertMediaReferenceEdges(
 	},
 ): Promise<string[]> {
 	const unique = [...new Set(args.assetIds)].sort();
-	if (unique.length === 0) return [];
-	await tx
-		.insertInto("media_asset_refs")
-		.values(
-			unique.map((assetId) => ({
-				project_id: args.projectId,
-				app_id: args.appId,
-				asset_id: assetId,
-			})),
-		)
-		.execute();
+	for (let start = 0; start < unique.length; start += MEDIA_INSERT_BATCH) {
+		await tx
+			.insertInto("media_asset_refs")
+			.values(
+				unique.slice(start, start + MEDIA_INSERT_BATCH).map((assetId) => ({
+					project_id: args.projectId,
+					app_id: args.appId,
+					asset_id: assetId,
+				})),
+			)
+			.execute();
+	}
 	return unique;
 }
 

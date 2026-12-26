@@ -639,9 +639,12 @@ media, and chat data as one transaction. It requires no incompatible live stream
 source-owner membership pairs across both Projects, enforces dual `delete` plus
 owner retention, rejects deleted apps, classifies runs only through
 `runLeaseState`, and requires structural/stored lookup targets to match exactly
-and both be empty. The final transaction runs on the session holding the
-sorted media content locks. It locks threads, rechecks the exact authored
-file set, validates source rows, inserts new destination Library rows and
+and both be empty. For a move with media, the final transaction runs on the
+session holding the two exclusive Project media gates in sorted order.
+Publishers and last-reference cleanup take a shared Project gate before their
+exclusive content lock. Reads require neither. The move transaction locks
+threads, rechecks the exact authored file set, validates source rows,
+inserts new destination Library rows in bounded batches and
 locks and validates all destination files, including existing duplicates.
 A failed validation rolls back those inserts before a retry. It remaps
 authored blueprint assets, keeps retained conversation evidence and

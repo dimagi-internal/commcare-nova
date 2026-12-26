@@ -148,10 +148,11 @@ import {
 	deleteMediaReferenceEdges,
 	getAssetsInTransaction,
 	insertMediaReferenceEdges,
-	insertReadyAssetInTransaction,
+	insertReadyAssetsInTransaction,
 	lockAndValidateMediaReferences,
 	type MediaAssetRecord,
 	MediaReferenceProjectionError,
+	type ReadyAssetInsert,
 	validateMediaReferenceRows,
 } from "./mediaAssets";
 import {
@@ -758,8 +759,8 @@ interface ProjectMoveCoreArgs {
 	readonly actorUserId: string;
 }
 
-/** A mapping to pre-existing files needs no publication. For new copies the
- * content locks span both byte storage and the transaction on this session. */
+/** A mapping to pre-existing files needs no publication. During staging,
+ * both Project media gates span byte storage and the move transaction. */
 export interface ProjectMoveMedia {
 	readonly assetIdMap: ReadonlyMap<MediaAssetId, MediaAssetId>;
 	readonly stagedMedia?: {
@@ -1284,6 +1285,7 @@ export async function commitAppProjectMoveInTransaction(
 			sources,
 		);
 		const pending = new Map(args.stagedMedia.newCopies);
+		const inserts: ReadyAssetInsert[] = [];
 		for (const [sourceId, destinationId] of args.assetIdMap) {
 			const copy = pending.get(destinationId);
 			if (!copy) continue;
@@ -1293,7 +1295,7 @@ export async function commitAppProjectMoveInTransaction(
 					"A file changed while Nova was moving the app. You can try again.",
 				);
 			}
-			await insertReadyAssetInTransaction(tx, {
+			inserts.push({
 				assetId: destinationId,
 				owner: args.actorUserId,
 				project_id: args.toProjectId,
@@ -1311,6 +1313,7 @@ export async function commitAppProjectMoveInTransaction(
 			});
 			pending.delete(destinationId);
 		}
+		await insertReadyAssetsInTransaction(tx, inserts);
 	}
 	await lockAndValidateMediaReferences(
 		tx,

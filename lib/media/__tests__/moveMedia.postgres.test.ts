@@ -1,9 +1,10 @@
-// Real Project membership, app moves, media publication, content locks and
+// Real Project membership, app moves, media publication, Project gates and
 // destination read routes. The synthetic viewer and storage are controlled.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { sql } from "kysely";
 import { NextRequest } from "next/server";
 import { beforeEach, expect, it, vi } from "vitest";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
@@ -22,7 +23,9 @@ import {
 import { ProjectMoveDeniedError } from "@/lib/db/commitGuard";
 import {
 	insertReadyAsset,
+	insertReadyAssetsInTransaction,
 	loadAssetById,
+	type ReadyAssetInsert,
 	type WireMediaAsset,
 } from "@/lib/db/mediaAssets";
 import { deleteMediaAssetForActor } from "@/lib/db/mediaDeletion";
@@ -31,8 +34,9 @@ import { admitMutationBatch } from "@/lib/doc/mutationAdmission";
 import { gcsObjectKeyFor, type MediaAssetId } from "@/lib/domain/multimedia";
 import { MediaCopyFailedError, withStagedProjectMedia } from "../moveMedia";
 
-const { objects, copy } = vi.hoisted(() => ({
+const { objects, contentTypes, copy } = vi.hoisted(() => ({
 	objects: new Map<string, Buffer>(),
+	contentTypes: new Map<string, string>(),
 	copy: vi.fn<typeof import("@/lib/storage/media").copyAssetObjectIfAbsent>(),
 }));
 
@@ -41,17 +45,7 @@ vi.mock("@/lib/auth-utils", () => ({
 }));
 vi.mock("@/lib/storage/media", () => ({
 	copyAssetObjectIfAbsent: copy,
-	getStoredObjectMetadata: async (key: string) => {
-		const bytes = objects.get(key);
-		return bytes
-			? {
-					size: bytes.length,
-					generation: "1",
-					checksum: "checksum",
-					contentType: key.endsWith(".png") ? "image/png" : "image/jpeg",
-				}
-			: null;
-	},
+	getStoredObjectMetadata: async (key: string) => metadata(key),
 	getStoredObjectSize: async (key: string) => objects.get(key)?.length ?? null,
 	streamAsset: (key: string) => Readable.from([objects.get(key)]),
 	deleteAsset: async (key: string) => {
@@ -81,17 +75,39 @@ const commitArgs = {
 const PNG = readFileSync(join(import.meta.dirname, "fixtures", "pattern.png"));
 const JPEG = readFileSync(join(import.meta.dirname, "fixtures", "pattern.jpg"));
 
+function metadata(key: string) {
+	const bytes = objects.get(key);
+	return bytes
+		? {
+				size: bytes.length,
+				generation: "1",
+				checksum: createHash("sha256").update(bytes).digest("hex"),
+				contentType:
+					contentTypes.get(key) ??
+					(key.endsWith(".png") ? "image/png" : "image/jpeg"),
+			}
+		: null;
+}
+
 function storeCopy(input: Parameters<typeof copy>[0]) {
 	const source = objects.get(input.sourceGcsObjectKey);
 	if (!source) throw new Error("Missing source object");
-	if (objects.has(input.destinationGcsObjectKey))
-		return { destinationGeneration: "2", replay: true };
-	objects.set(input.destinationGcsObjectKey, source);
-	return { destinationGeneration: "2", replay: false };
+	const replay = objects.has(input.destinationGcsObjectKey);
+	if (!replay) objects.set(input.destinationGcsObjectKey, source);
+	const actual = metadata(input.destinationGcsObjectKey);
+	if (
+		actual?.size !== input.expectedSize ||
+		actual.checksum !== input.expectedChecksum ||
+		actual.contentType !== input.expectedContentType
+	) {
+		throw new Error("Storage verification failed");
+	}
+	return { destinationGeneration: "2", replay };
 }
 
 beforeEach(async () => {
 	objects.clear();
+	contentTypes.clear();
 	copy.mockReset().mockImplementation(async (input) => storeCopy(input));
 	await h.seedProjectMember(ACTOR, SOURCE, "owner");
 	await h.seedApp({
@@ -195,6 +211,14 @@ it("publishes only with the app, keeps a ready winner and leaves the source sibl
 			withStagedProjectMedia(
 				{ ...args, assetIds: preparation.assetIds },
 				async (media) => {
+					if (!media.stagedMedia) throw new Error("Missing locked session");
+					const locks = await sql<{ mode: string }>`
+						SELECT mode FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'
+					`.execute(media.stagedMedia.lockedDb);
+					expect(locks.rows).toEqual([
+						{ mode: "ExclusiveLock" },
+						{ mode: "ExclusiveLock" },
+					]);
 					pendingId = media.assetIdMap.get(logo.id);
 					return commitAppProjectMove(APP, { ...commitArgs, ...media });
 				},
@@ -203,6 +227,7 @@ it("publishes only with the app, keeps a ready winner and leaves the source sibl
 			if (!pendingId) throw new Error("No staged file");
 			expect(destinationKeys()).toHaveLength(2);
 			expect((await library()).map((row) => row.id)).toEqual([winner.id]);
+			expect(await read(winner.id)).toEqual({ status: 200, bytes: JPEG });
 			expect((await read(pendingId)).status).toBe(404);
 			expect((await read(logo.id)).status).toBe(404);
 			expect((await h.readAppRow(APP))?.project_id).toBe(SOURCE);
@@ -380,17 +405,96 @@ it("retains a committed duplicate-source copy even when the move reply is lost",
 	expect(copy).toHaveBeenCalledTimes(1);
 });
 
-it("repairs a missing backing object for a ready destination without duplicating its row", async () => {
+it("replays a verified repair after a lost storage response without duplicating a ready row", async () => {
 	const logo = await image("logo", PNG);
 	const winner = await image("winner", PNG, DESTINATION);
 	objects.delete(winner.gcsObjectKey);
 	await appWithFiles(logo.id);
+	copy.mockImplementationOnce(async (input) => {
+		storeCopy(input);
+		throw new Error("Lost repair response");
+	});
 	await expect(moveAppToProject(args)).resolves.toMatchObject({
 		kind: "moved",
 	});
 	expect((await loadApp(APP))?.blueprint.logo).toBe(winner.id);
 	expect(await read(winner.id)).toEqual({ status: 200, bytes: PNG });
-	expect(copy).toHaveBeenCalledTimes(1);
+	expect(copy).toHaveBeenCalledTimes(2);
+});
+
+it.each(["checksum", "content type"])(
+	"rejects a same-size repair with the wrong %s on retry and on a fresh move",
+	async (mismatch) => {
+		const logo = await image("logo", PNG);
+		const winner = await image("winner", PNG, DESTINATION);
+		objects.delete(winner.gcsObjectKey);
+		await appWithFiles(logo.id);
+		copy.mockImplementationOnce(async (input) => {
+			if (mismatch === "checksum") {
+				objects.set(input.destinationGcsObjectKey, Buffer.alloc(PNG.length));
+			} else {
+				contentTypes.set(input.destinationGcsObjectKey, "image/jpeg");
+			}
+			return storeCopy(input);
+		});
+		await expect(moveAppToProject(args)).rejects.toMatchObject({
+			name: "MediaCopyFailedError",
+			cause: { message: "Storage verification failed" },
+		});
+		expect(copy).toHaveBeenCalledTimes(3);
+		expect(objects.get(winner.gcsObjectKey)?.length).toBe(PNG.length);
+		copy.mockClear();
+		await expect(moveAppToProject(args)).rejects.toBeInstanceOf(
+			MediaCopyFailedError,
+		);
+		expect(copy).not.toHaveBeenCalled();
+		expect((await h.readAppRow(APP))?.project_id).toBe(SOURCE);
+		expect(await loadAssetById(winner.id)).toEqual(winner);
+		expect(objects.get(logo.gcsObjectKey)).toEqual(PNG);
+	},
+);
+
+it("publishes many ready rows in bounded statements and preserves per-file optional metadata", async () => {
+	await h.pool().query(`
+		CREATE TABLE batch_sizes (n int);
+		CREATE FUNCTION record_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			INSERT INTO batch_sizes SELECT count(*) FROM inserted;
+			RETURN NULL;
+		END $$;
+		CREATE TRIGGER record_batch AFTER INSERT ON media_assets
+		REFERENCING NEW TABLE AS inserted FOR EACH STATEMENT EXECUTE FUNCTION record_batch();
+	`);
+	const rows = Array.from({ length: 1001 }, (_, index): ReadyAssetInsert => {
+		const contentHash = index.toString(16).padStart(64, "0");
+		return {
+			assetId: testMediaAssetId(`file-${index}`),
+			owner: ACTOR,
+			project_id: DESTINATION,
+			kind: "image",
+			contentHash,
+			gcsObjectKey: gcsObjectKeyFor(DESTINATION, contentHash, ".png"),
+			originalFilename: `file-${index}.png`,
+			extension: ".png",
+			mimeType: "image/png",
+			mediaFormat: "png",
+			sizeBytes: PNG.length,
+			...(index === 1 && { dimensions: { width: 32, height: 24 } }),
+		};
+	});
+	await h.withTransaction((tx) => insertReadyAssetsInTransaction(tx, rows));
+	expect(
+		(await h.pool().query("SELECT n FROM batch_sizes ORDER BY n")).rows,
+	).toEqual([{ n: 1 }, { n: 1000 }]);
+	expect((await loadAssetById(rows[0].assetId))?.dimensions).toBeUndefined();
+	expect((await loadAssetById(rows[1].assetId))?.dimensions).toEqual({
+		width: 32,
+		height: 24,
+	});
+	expect(await loadAssetById(rows[1000].assetId)).toMatchObject({
+		status: "ready",
+		displayName: "file-1000.png",
+	});
 });
 
 it("refuses unavailable or library-only source ids before any storage write", async () => {
