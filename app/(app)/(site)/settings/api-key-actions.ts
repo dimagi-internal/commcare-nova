@@ -278,24 +278,10 @@ async function isOverLimitMintLoser(
 	return myIndex >= PER_USER_KEY_LIMIT;
 }
 
-/**
- * Verify the session user isn't banned or deleted before performing
- * any authoring side effect. Better Auth's cookie cache (5-minute
- * `maxAge` configured at `lib/auth.ts::session.cookieCache`) means
- * `getSession()` can return a still-valid-looking session payload
- * for up to that window after `admin.banUser` deleted the underlying
- * `auth_session` row: a banned user with a stale cookie would
- * otherwise authenticate every Server Action in the gap. Mirrors
- * `requireAdminAccess`'s direct database read that bypasses the same
- * cache for `role`.
- *
- * Returns the same not-signed-in shape on a banned/deleted account
- * so the wire response doesn't disclose "you used to have an
- * account." `isUserActive` lives in `lib/db/api-keys.ts` for the
- * MCP-route revocation lock; reusing it here keeps the
- * Server Actions and the MCP route consistent on what "user is
- * authorized to act" means.
- */
+/** Recheck the key owner's status at the point of mutation. The session
+ * check covers the acting account, which can be an administrator acting
+ * on behalf of a disabled user. Apply the same rule to the key owner as
+ * the MCP bearer path and return the signed-out response on refusal. */
 async function isAuthorizedSession(
 	userId: string,
 	action: "mint" | "revoke" | "edit",

@@ -887,7 +887,10 @@ interface ImportStoppedBeforeView {
  * day windows are the project space's whole budget, and a wait cannot widen
  * it. The wait runs inside the import's own deadline: one that would
  * outlast it is not begun, and one the deadline cuts short sends nothing
- * more, so either way the answer is HQ's 429.
+ * more, so either way the answer is HQ's 429. The publisher's grant can
+ * also end during the wait or the final save-counter read. A failed check
+ * there propagates before the view is reached, so the publisher can release
+ * the unsent write without treating it as a lost reply.
  */
 export function importApp(
 	creds: CommCareCredentials,
@@ -895,6 +898,8 @@ export function importApp(
 	appName: string,
 	appJson: object,
 	updateAppId?: string,
+	expectedVersion?: undefined,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse>;
 export function importApp(
 	creds: CommCareCredentials,
@@ -903,6 +908,7 @@ export function importApp(
 	appJson: object,
 	updateAppId: string,
 	expectedVersion: number,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse | ImportStoppedBeforeView>;
 export async function importApp(
 	creds: CommCareCredentials,
@@ -911,6 +917,7 @@ export async function importApp(
 	appJson: object,
 	updateAppId?: string,
 	expectedVersion?: number,
+	requireSend?: () => Promise<void>,
 ): Promise<ImportResponse | ImportStoppedBeforeView> {
 	if (
 		!isValidDomainSlug(domain) ||
@@ -948,9 +955,12 @@ export async function importApp(
 			if (updateAppId !== undefined && expectedVersion !== undefined) {
 				const version = await readAppVersions(creds, domain, updateAppId, {
 					cancel: signal,
+					authorizeSend: requireSend,
 				});
 				if ("success" in version)
 					return { kind: "save-not-confirmed", counter: version };
+				if (!signal.aborted && version.currentVersion === expectedVersion)
+					await requireSend?.();
 				if (signal.aborted)
 					return {
 						kind: "save-not-confirmed",
@@ -991,6 +1001,9 @@ export async function importApp(
 				waitMs: wait,
 			});
 			await delay(wait, signal);
+			if (signal.aborted) break;
+			// Updates recheck on every counter GET. A create has no such read.
+			if (expectedVersion === undefined) await requireSend?.();
 			if (signal.aborted) break;
 		}
 
@@ -1465,7 +1478,10 @@ export async function readAppVersions(
 	creds: CommCareCredentials,
 	domain: string,
 	hqAppId: string,
-	options: { readonly cancel?: AbortSignal } = {},
+	options: {
+		readonly cancel?: AbortSignal;
+		readonly authorizeSend?: () => Promise<void>;
+	} = {},
 ): Promise<HqAppVersions | CommCareApiError> {
 	if (!isValidDomainSlug(domain) || !/^[\w-]+$/.test(hqAppId))
 		return { success: false, status: 400 };
@@ -1473,6 +1489,7 @@ export async function readAppVersions(
 	const result = await readHqJson(creds, url, "app versions", {
 		maxBytes: HQ_APP_VERSIONS_MAX_BYTES,
 		cancel: options.cancel,
+		authorizeSend: options.authorizeSend,
 	});
 	if ("success" in result) return result;
 	const data = result.data;

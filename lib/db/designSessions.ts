@@ -49,7 +49,11 @@ import {
 	reapStaleGenerating,
 } from "./apps";
 import { assertProjectCapabilityInTransaction } from "./canonicalCommitKernel";
-import { AppProjectChangedError, RunHolderLostError } from "./commitGuard";
+import {
+	AppProjectChangedError,
+	AppUnavailableError,
+	RunHolderLostError,
+} from "./commitGuard";
 import {
 	debitForDesignSessionReservation,
 	type Reservation,
@@ -261,10 +265,11 @@ export async function assertDesignSessionRunAuthorityInTransaction(
 	if (mapping.app_id !== null) {
 		const app = await tx
 			.selectFrom("apps")
-			.select([...LEASE_COLUMNS, "project_id"])
+			.select([...LEASE_COLUMNS, "project_id", "deleted_at"])
 			.where("id", "=", mapping.app_id)
 			.forUpdate()
 			.executeTakeFirst();
+		if (app && app.deleted_at !== null) throw new AppUnavailableError();
 		if (app === undefined || app.project_id !== args.expectedProjectId) {
 			throw new RunHolderLostError("released");
 		}
@@ -273,6 +278,8 @@ export async function assertDesignSessionRunAuthorityInTransaction(
 		const session = await lockSessionRow(tx, args.designSessionId);
 		if (
 			session === undefined ||
+			session.app_id !== mapping.app_id ||
+			session.project_id !== app.project_id ||
 			session.state === "retired" ||
 			session.authoring_version !== 1
 		)
@@ -904,25 +911,23 @@ export class DesignSessionBusyError extends Error {
 export async function discardDesignSession(
 	designSessionId: string,
 	actorUserId: string,
-	expectedProjectId: string,
 ): Promise<{ outcome: "discarded" | "already_abandoned" }> {
 	return await withAppTx(async (tx) => {
 		await lockActorGenerationGate(tx, actorUserId);
 		const row = await lockSessionRow(tx, designSessionId);
-		if (!row) {
+		// An unbound build has one immutable Project. Resolve it under this
+		// lock and require the same owner and edit grant even on a retry.
+		if (
+			row?.mode !== "build" ||
+			row.app_id !== null ||
+			row.owner_user_id !== actorUserId ||
+			(row.state !== "active" && row.state !== "abandoned")
+		) {
 			throw new DesignSessionStateError(
 				"not_found",
 				"This design session no longer exists.",
 			);
 		}
-		if (row.state === "abandoned") return { outcome: "already_abandoned" };
-		if (row.mode !== "build" || row.state !== "active") {
-			throw new DesignSessionStateError(
-				row.mode !== "build" ? "not_build" : "not_active",
-				"Only an active pre-app design can be discarded; a materialized or edit design follows its app's lifecycle.",
-			);
-		}
-		assertExpectedSessionProject(row, expectedProjectId);
 		await assertProjectCapabilityInTransaction(
 			tx,
 			actorUserId,
@@ -930,12 +935,7 @@ export async function discardDesignSession(
 			"edit",
 			"You no longer have edit access to this design's Project.",
 		);
-		if (row.owner_user_id !== actorUserId) {
-			throw new DesignSessionStateError(
-				"not_found",
-				"Only the design's owner can discard it.",
-			);
-		}
+		if (row.state === "abandoned") return { outcome: "already_abandoned" };
 		const lease = designSessionLeaseState(row);
 		if (lease.live || (lease.paused && !lease.pausedBy(actorUserId))) {
 			throw new DesignSessionBusyError();

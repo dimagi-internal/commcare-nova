@@ -152,7 +152,7 @@ UPDATE` via `lockAppRow`, or the `design_sessions` row for a pre-app target),
 then touches other rows (credit months, entities, the stream). Per-target
 contention resolves as row-lock waits, and every decision reads row state
 inside the locking transaction. Thread writers differ in lock STRENGTH, not
-order: `threads.ts::lockThreadTargetAuthority` holds the authority row `FOR
+order: `generationTargetAuthority.ts::lockGenerationTargetAuthority` holds the authority row `FOR
 SHARE`, because a transcript write proves the holder and never transitions
 it. Share strength still waits behind, and blocks, every claim/release/settle
 UPDATE, while the row's `FOR SHARE` authorization reads and the `FOR KEY
@@ -166,7 +166,7 @@ row, so two same-holder writers creating one fresh thread insert then merge
 instead of colliding. A thread writer never holds the `design_sessions` row
 while acquiring the `apps` row: the Project move holds the app row and then
 updates the session rows bound to it, so that reverse order is a deadlock.
-The pre-app arm of `lockThreadTargetAuthority` therefore re-reads `app_id`
+The pre-app arm of `lockGenerationTargetAuthority` therefore re-reads `app_id`
 under its session share lock and, when the session materialized while it
 waited, rolls back to a savepoint to release that lock before re-resolving
 through the bound-app arm (app row, then session row). ONE deliberate amendment sits in front of
@@ -453,11 +453,15 @@ channels. Replacement waits for bounded closure of the old client before a new
 one is constructed, preserving the exact connection budget in
 `lib/case-store/postgres/connection.ts`.
 
-Both relays recheck the session that opened the connection through
-`lib/auth/streamSession.ts`. A signed-out result, a different session, user
-or acting administrator, or a missing or expired session row ends the stream
-even if Project membership remains valid. A lookup error leaves the decision
-to the next tick. The app relay sends a revocation frame and the chat relay
+Both relays verify the original session row before replay on every connection.
+After the activity write, `authorizeStreamReplay` holds the target and Project
+membership locks through the final session check on the same transaction.
+An unavailable check here returns 503 before any stream opens. Once open,
+both relays recheck on a timer through `lib/auth/streamSession.ts`. A signed-out
+result, a different session, user or acting administrator, loss of the acting
+administrator's role, or a missing or expired session row ends the stream
+even if Project membership remains valid. A lookup error during a live check
+leaves the decision to the next tick. The app relay sends a revocation frame and the chat relay
 closes without reporting a completed turn.
 
 Both relays own their reads through response completion. All app lanes, chat
@@ -638,8 +642,16 @@ media, and chat data as one transaction. It requires no incompatible live stream
 source-owner membership pairs across both Projects, enforces dual `delete` plus
 owner retention, rejects deleted apps, classifies runs only through
 `runLeaseState`, and requires structural/stored lookup targets to match exactly
-and both be empty. The final transaction locks threads and destination assets,
-remaps authored blueprint assets, keeps retained conversation evidence and provenance ids unchanged, re-tenants all cases,
+and both be empty. For a move with media, the final transaction runs on the
+session holding the two exclusive Project media gates in sorted order.
+Publishers and last-reference cleanup take a shared Project gate before their
+exclusive content lock. Reads require neither. The move transaction locks
+threads, rechecks the exact authored file set, validates source rows,
+inserts new destination Library rows in bounded batches and
+locks and validates all destination files, including existing duplicates.
+A failed validation rolls back those inserts before a retry. It remaps
+authored blueprint assets, keeps retained conversation evidence and
+provenance ids unchanged, re-tenants all cases,
 purges presence, flips `project_id`, re-tenants the app's materialized design
 sessions and Project-scoped external-action receipts, appends one attributed
 `project-move` change, and
@@ -817,8 +829,13 @@ Liveness derives from the explicit lease column via
 `generationTargetScope.ts` is the ONE resolver boundary for target
 authorization (`resolveGenerationTargetScope` — opaque
 `AppAccessError("not_found")` on every denial, exactly like app routes);
-an active pre-app build session additionally requires exact owner identity, so
-Project co-members gain visibility only after the session binds an app;
+the resolver checks membership under the authority locks. A pre-app build
+session must be active and belongs to its owner alone, including the plan.
+Bound sessions require an active app in the session's Project. Chat admission
+reads the exact target's history and input round under those same locks.
+A supplied app id alongside a session must identify its bound app. App and
+design hydration recheck the Project before returning. A stream reconnect
+scopes every chunk and tail read to that same target.
 `generationTargets.ts` stays a dependency-free TYPE LEAF holding
 the closed `GenerationTarget` union every target-polymorphic table speaks
 plus the column mappers. Keep them split: the leaf is imported across the
@@ -834,7 +851,7 @@ replaced its PK with the two partial unique indexes). A build thread stays
 design-session-targeted after materialization; the thread/stream writers
 resolve a materialized session's bound app WITHOUT a held lock and then
 lock the APP row `FOR SHARE` as the authority
-(`threads.ts::lockThreadTargetAuthority`),
+(`generationTargetAuthority.ts::lockGenerationTargetAuthority`),
 so run authority delegates in the lock order above — and target
 LIVENESS delegates the same way (`generationTargetHeldLive`: a session
 carrying an `app_id` answers with the app's liveness, so a stream reconnect
@@ -923,12 +940,32 @@ retains mid-batch replay and empty terminal markers with one round trip per poll
 conversation: kind (`questions`, `message`, or `review`), assistant message and
 question-call identities, pending/consumed state, and accepted stream identity.
 Pause publication commits it with the paused transcript, orchestration awaiting
-state, and holder state. The route holds `finish` until that commit; a failed pause
-closes honestly through the failure/cleanup path and publishes no pending receipt.
+state, and holder state. The transcript keeps its original target. Pause and
+failure settlement resolve the current holder after orchestration, since the
+first save can transfer the run and its reservation to the app in that same
+request. The route holds `finish` until the commit. A failed pause
+closes through the failure/cleanup path and publishes no pending receipt.
+A free answer inherits the same run and nonce on a different stream. After
+an ambiguous pause acknowledgement, only the writer that retires its original
+marker under the thread lock may settle the hold. A stale or uncertain writer
+records its usage and leaves the reservation to the current holder or reaper.
+A reaped build pause projects its kind and a checkpoint fingerprint in
+`expired_build_pause`. An explicit restart presents that fingerprint as
+`expiredBuildPauseId`. Under the same actor, target and thread locks used by
+continuation, the claim verifies that the saved pause is still expired and
+the full transcript still matches. Only a new instruction can follow it on
+a text or review restart. Before the first save, reaping a pause retires
+any older pending invitations on other threads of that design in the same
+transaction. A successful restart retires the old
+invitation and binds the new stream with its reservation. A competing tab
+reconciles before any queueing, supersession or debit. The fingerprint grants
+no access and never substitutes for current editor authorization.
 Continuation checks the exact pending invitation under actor, target, and thread
 locks before renewing or replacing the holder, then admits history and consumes
 the invitation in the same transaction. Chargeable text and attachment answers
-include their reservation replacement in that transaction too. A holder nonce or an answered transcript alone grants
+include their reservation replacement in that transaction too. For a server
+round the locked net debit decides affordability, even if the balance before
+the refund is below the edit price. A holder nonce or an answered transcript alone grants
 no new continuation. Duplicate/stale requests return reconciliation without
 changing history or holder state. Question answers must match the stored calls
 and input; message and review invitations require new user input. Legacy clients
@@ -1013,10 +1050,12 @@ messages at all (no run ever wrote to it), and every other assistant
 message merges by id — including one the store never learned, which is the
 self-heal for a turn whose persistence writes all failed.
 Finalize is bookkeeping, never a durability event; there is no end-of-run
-transcript assembly. (A BAILED POST — serialize-wait gate/timeout,
-superseded resume — additionally merges its incoming messages via
-`mergeThreadTurnMessages`, identity/marker untouched, so an answered
-question round survives the refresh the bail recommends.)
+transcript assembly. A timed-out POST or superseded resume can retain an
+answered question round through `mergeThreadTurnMessages`, leaving the
+identity and marker untouched. Access or Project denials skip recovery.
+All incoming history writers, including lost-holder merges, require current
+edit access in the expected Project under the same transaction as the
+transcript and media projection.
 Every thread writer locks the app before its deterministic thread-row lock, so
 the Project move is a serial winner rather than a whole-history race.
 The merge writers MERGE by message id (`mergeTranscript` — union, richer
@@ -1106,7 +1145,11 @@ never disturbs the other:
   tokens before run aggregation; which with a
   direct OpenAI key is the deterministic bill). Resets never touch it. Its
   sole gate consumer is the invisible dollar backstop (`COST_BACKSTOP_USD`),
-  read via `getMonthlyUsage`.
+  read via `getMonthlyUsage`. Standalone document preparation captures the
+  requesting editor and period at this check. Each paid attempt accrues once
+  through the same monthly upsert, including failed and superseded results.
+  Waiting for another caller and reusing a ready extract incur no charge.
+  Only chat uses a run summary and credit reservation.
 - `credit_months` (`CreditMonthDoc`) — the **resettable** user-facing gate.
   Balance is derived, not stored: `allowance(2000) + bonus − consumed`.
 - `credit_grants` (`CreditGrantDoc`) — append-only admin audit of every
@@ -1416,9 +1459,9 @@ succeeds and proves the complete run still has no paid work.
 
 
 
-`commitGuardedBatch` is the one blueprint write every surface shares (chat,
-MCP, auto-save, the cross-Project move): lock the app row → reject when the
-row no longer matches the caller's required `expectedProjectId` → reauth
+`commitGuardedBatch` is the one blueprint write every editor shares (chat,
+MCP, auto-save): lock the app row → reject a missing or deleted app before
+even a replay, or a row outside the caller's required `expectedProjectId` → reauth
 against the fresh Project membership row → dedup latch read → the head test of
 a `publish-placement` or `hq-changes` batch (so a batch id's existence and a
 moved head are said only to a caller authorized under the row) →

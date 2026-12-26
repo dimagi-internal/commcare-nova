@@ -29,18 +29,19 @@ import {
 	repairAppCaseTenancy,
 } from "../apps";
 import {
-	authorizeCaseMutationInTransaction,
+	authorizeCaseAccessInTransaction,
 	authorizeSystemSchemaMutationInTransaction,
 } from "../caseMutationAuthorization";
 import {
 	BlueprintCommitRejectedError,
 	CommitReauthError,
 } from "../commitGuard";
+import { readAuthorizedConversation } from "../conversationRead";
 import {
 	initializeWebActivityRestore,
 	recordWebFormActivity,
 } from "../previewWebActivity";
-import { mergeThreadTurnMessages } from "../threads";
+import { loadThread, mergeThreadTurnMessages } from "../threads";
 import { setupAppStateTestDb } from "./appStateTestDb";
 import { createPerTestAppDb } from "./perTestAppDb";
 
@@ -309,7 +310,7 @@ function makeActorCaseStore(db: Kysely<Database>): PostgresCaseStore {
 		ownerId: ACTOR,
 		db,
 		sampleGenerator: new HeuristicCaseGenerator(),
-		authorizeMutation: authorizeCaseMutationInTransaction,
+		authorizeAccess: authorizeCaseAccessInTransaction,
 	});
 }
 
@@ -594,6 +595,49 @@ describe("atomic Project move", () => {
 			);
 		expect(cases.rows[0]?.count).toBe("0");
 	}, 15_000);
+
+	it("discards a design transcript if its app moves during the read, even for a member of both Projects", async () => {
+		const appId = await seedMoveableApp({ id: "app-moving-thread" });
+		await h.seedProjectMember(ACTOR, DESTINATION, "owner");
+		const designSessionId = await h.seedDesignSession({
+			app_id: appId,
+			owner_user_id: ACTOR,
+			project_id: SOURCE,
+			mode: "edit",
+			state: "completed",
+		});
+		const target = { kind: "design-session", designSessionId } as const;
+		const threadId = "moving-design";
+		await insertThreadFixture(h.db(), {
+			thread_id: threadId,
+			design_session_id: designSessionId,
+			created_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+			thread_type: "build",
+			summary: "Moving",
+			run_id: "run",
+			active_stream_id: null,
+			active_holder_nonce: null,
+			messages: JSON.stringify([
+				{ id: "first", role: "user", parts: [{ type: "text", text: "Build" }] },
+			]),
+		});
+		const load = () => loadThread(target, threadId, ACTOR);
+		await expect(
+			readAuthorizedConversation(target, ACTOR, async () => {
+				const thread = await load();
+				expect(thread?.messages).toHaveLength(1);
+				expect(await commitMove(appId)).toEqual({ kind: "moved" });
+				return thread;
+			}),
+		).rejects.toMatchObject({ name: "AppAccessError", reason: "not_found" });
+		await expect(
+			readAuthorizedConversation(target, ACTOR, load),
+		).resolves.toMatchObject({
+			scope: { projectId: DESTINATION },
+			value: { thread_id: threadId },
+		});
+	});
 
 	it("carries deployments to the destination rather than stranding them", async () => {
 		const appId = await seedMoveableApp({
@@ -1145,6 +1189,7 @@ describe("atomic Project move", () => {
 		// source ids after the atomic thread rewrite.
 		await expect(
 			mergeThreadTurnMessages({
+				actorUserId: ACTOR,
 				target: { kind: "app", appId },
 				threadId: "thread-atomic",
 				messages: originalMessages,

@@ -745,6 +745,9 @@ describe("readHqAppClaims", () => {
 
 	it("names the Project's owners where the person who brought the app in has left it", async () => {
 		await h.seedProjectMember(OWNER, PROJECT, "owner");
+		await sql`UPDATE auth_member SET role = 'viewer, owner ' WHERE "userId" = ${OWNER}`.execute(
+			h.db(),
+		);
 		await h.seedProjectMember(ACTOR, PROJECT, "admin");
 		await birthAdoptedApp(h, {
 			appId: APP,

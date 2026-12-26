@@ -1,4 +1,9 @@
+import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
 import { readOrchestrationHead } from "@/lib/agent/build/orchestratorState";
+import { deriveInterruptedMaterializedBuildStage } from "@/lib/agent/build/progress";
+import { commitThreadInputPause } from "@/lib/chat/threadInputRounds";
+import { refundStaleGeneration } from "@/lib/db/credits";
+import { loadThread } from "@/lib/db/threads";
 import { threadMessagesSql } from "@/lib/db/threadTranscript";
 /**
  * The design-session build turn against a real Postgres testcontainer: the
@@ -24,9 +29,12 @@ import type { Kysely } from "kysely";
 import { beforeEach, describe, expect, it as test, vi } from "vitest";
 import { readMaterializedGenesisReceipt } from "@/lib/agent/change-set/materializeGenesis";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { loadApp } from "@/lib/db/apps";
+import { completeAndSettleRun, loadApp } from "@/lib/db/apps";
 import { CREDITS_PER_BUILD } from "@/lib/db/creditPolicy";
-import { createAndClaimDesignSessionRun } from "@/lib/db/designSessions";
+import {
+	createAndClaimDesignSessionRun,
+	loadDesignSession,
+} from "@/lib/db/designSessions";
 import { getCurrentPeriod } from "@/lib/db/period";
 import type { AppDatabase } from "@/lib/db/pg";
 import { materializeDesignFixture } from "./materializeDesignFixture";
@@ -55,6 +63,15 @@ vi.mock("@/lib/agent", async (importOriginal) => ({
 vi.mock("@/lib/agent/build/orchestrator", () => ({
 	runBuildOrchestration: runBuildOrchestrationMock,
 }));
+
+vi.mock("@/lib/chat/threadInputRounds", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("@/lib/chat/threadInputRounds")>();
+	return {
+		...actual,
+		commitThreadInputPause: vi.fn(actual.commitThreadInputPause),
+	};
+});
 
 const { POST: originalPOST } = await import("../route");
 const responses = new Set<Response>();
@@ -145,6 +162,7 @@ async function threadRow() {
 			"thread_type",
 			"active_stream_id",
 			"active_holder_nonce",
+			"input_round",
 			threadMessagesSql().as("messages"),
 		])
 		.where("thread_id", "=", THREAD)
@@ -182,6 +200,138 @@ beforeEach(async () => {
 });
 
 describe("design-session build turns", () => {
+	it("reconciles an answer only with the authorized thread and exact session binding", async () => {
+		const foreign = await h.seedApp({
+			id: "foreign",
+			owner: "other",
+			project_id: "other-project",
+			status: "complete",
+		});
+		const own = await h.seedApp({
+			id: "own",
+			owner: USER,
+			project_id: PROJECT,
+			status: "complete",
+		});
+		const draft = await h.seedDesignSession({
+			owner_user_id: USER,
+			project_id: PROJECT,
+		});
+		const bound = await h.seedDesignSession({
+			owner_user_id: USER,
+			project_id: PROJECT,
+			app_id: own,
+			state: "materialized",
+		});
+		const inputRound = {
+			id: "actual",
+			kind: "questions",
+			assistantMessageId: "assistant",
+			toolCallIds: ["question"],
+			state: "pending",
+			acceptedStreamId: null,
+		};
+		for (const [threadId, appId, designSessionId] of [
+			["foreign-thread", foreign, null],
+			["own-thread", own, null],
+			["bound-thread", null, bound],
+			["draft-thread", null, draft],
+		] as const) {
+			await insertThreadFixture(appDb, {
+				thread_id: threadId,
+				app_id: appId,
+				design_session_id: designSessionId,
+				thread_type: "build",
+				created_at: new Date().toISOString(),
+				updated_at: new Date().toISOString(),
+				summary: "Waiting",
+				run_id: "run",
+				active_stream_id: `${threadId}-stream`,
+				active_holder_nonce: crypto.randomUUID(),
+				input_round: JSON.stringify(inputRound),
+				messages: "[]",
+			});
+		}
+		const state = async () => ({
+			apps: await appDb.selectFrom("apps").selectAll().orderBy("id").execute(),
+			designs: await appDb
+				.selectFrom("design_sessions")
+				.selectAll()
+				.orderBy("id")
+				.execute(),
+			threads: await appDb
+				.selectFrom("threads")
+				.selectAll()
+				.select(threadMessagesSql().as("messages"))
+				.orderBy("thread_id")
+				.execute(),
+		});
+		const before = await state();
+		const answer = (
+			threadId: string,
+			appId?: string,
+			designSessionId?: string,
+		) =>
+			POST(
+				new Request("http://localhost/api/chat", {
+					method: "POST",
+					body: JSON.stringify({
+						threadId,
+						appId,
+						designSessionId,
+						runId: "run",
+						holderNonce: crypto.randomUUID(),
+						inputRoundId: "previous",
+						messages: [
+							{
+								id: "u",
+								role: "user",
+								parts: [{ type: "text", text: "Continue" }],
+							},
+						],
+					}),
+				}),
+			);
+		for (const [threadId, appId, designSessionId] of [
+			["unused-thread", own, bound],
+			["unused-thread", own, undefined],
+			["foreign-thread", foreign, draft],
+			["foreign-thread", foreign, bound],
+			["foreign-thread", own, bound],
+			["foreign-thread", foreign, undefined],
+			["own-thread", own, bound],
+			["bound-thread", foreign, bound],
+			["bound-thread", own, undefined],
+			["draft-thread", own, draft],
+		] as const) {
+			const denied = await answer(threadId, appId, designSessionId);
+			expect(denied.status).toBe(404);
+			expect(await denied.json()).toEqual({
+				error: "App not found",
+				type: "not_found",
+			});
+		}
+		for (const [threadId, appId, designSessionId] of [
+			["own-thread", own, undefined],
+			["bound-thread", own, bound],
+			["bound-thread", undefined, bound],
+			["draft-thread", undefined, draft],
+		] as const) {
+			const stale = await answer(threadId, appId, designSessionId);
+			expect(stale.status).toBe(409);
+			expect(await stale.json()).toEqual({
+				code: "input_round_stale",
+				threadId,
+				inputRound,
+				activeStreamId: `${threadId}-stream`,
+			});
+		}
+		expect(await state()).toEqual(before);
+		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
+		expect(runBuildOrchestrationMock).not.toHaveBeenCalled();
+		expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+	});
+
 	it("hides an unmaterialized session from Project co-members before touching its thread", async () => {
 		runBuildOrchestrationMock.mockImplementation(async (args) => {
 			args.meter?.track({ inputTokens: 10, outputTokens: 5 });
@@ -222,8 +372,7 @@ describe("design-session build turns", () => {
 			cost: CREDITS_PER_BUILD,
 		});
 
-		/* THREAD belongs to the first session. The private-session admission must
-		 * win before that mismatch can produce the thread guard's distinct 400. */
+		/* A private-session denial and a cross-target thread are indistinguishable. */
 		const denied = await POST(
 			buildRequest({
 				designSessionId: otherSession.designSessionId,
@@ -291,6 +440,7 @@ describe("design-session build turns", () => {
 		/* The orchestrator received the session's exact scope, pre-app. */
 		expect(runBuildOrchestrationMock).toHaveBeenCalledTimes(1);
 		expect(runBuildOrchestrationMock.mock.calls[0]?.[0]).toMatchObject({
+			threadTarget: { kind: "design-session", designSessionId: session.id },
 			designSessionId: session.id,
 			proposedAppId: session.proposed_app_id,
 			projectId: PROJECT,
@@ -331,6 +481,44 @@ describe("design-session build turns", () => {
 			prompt_mode: "build",
 			app_ready: false,
 		});
+
+		// A new typed answer replaces this live hold. Its net charge is
+		// affordable even when the unreserved balance is below the edit rate.
+		await appDb
+			.updateTable("credit_months")
+			.set({ allowance: CREDITS_PER_BUILD + 4 })
+			.where("user_id", "=", USER)
+			.execute();
+		const reply = await POST(
+			new Request("http://localhost/api/chat", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					threadId: THREAD,
+					designSessionId: session.id,
+					runId: session.run_id,
+					holderNonce: thread.active_holder_nonce,
+					inputRoundId: thread.input_round?.id,
+					messages: [
+						...(thread.messages as unknown[]),
+						{
+							id: "follow-up",
+							role: "user",
+							parts: [{ type: "text", text: "Record clinic attendance." }],
+						},
+					],
+				}),
+			}),
+		);
+		expect(reply.status).toBe(200);
+		await responseText(reply);
+		expect(runBuildOrchestrationMock).toHaveBeenCalledTimes(2);
+		expect((await sessionRow()).run_holder_nonce).not.toBe(
+			thread.active_holder_nonce,
+		);
+		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+			CREDITS_PER_BUILD,
+		);
 	}, 30_000);
 
 	it("a failed pre-app outcome settles + refunds the session hold and claws the turn back", async () => {
@@ -413,6 +601,568 @@ describe("design-session build turns", () => {
 		).toMatchObject({ amount: CREDITS_PER_BUILD });
 		expect(wire).toContain('"type":"internal"');
 	}, 30_000);
+
+	it("does not reconnect or promise a refund when neither pause nor cleanup commits", async () => {
+		runBuildOrchestrationMock.mockImplementationOnce(async (args) => {
+			// The turn owns a durable marker. Fail every terminal transition
+			// on that row while leaving the chunk log and lease accessible.
+			await h
+				.pool()
+				.query(`ALTER TABLE threads ADD CONSTRAINT keep_active_stream
+				CHECK (active_stream_id IS NOT NULL) NOT VALID`);
+			args.meter?.track({ inputTokens: 100, outputTokens: 50 });
+			args.writer.write({ type: "start", messageId: args.responseMessageId });
+			args.writer.write({ type: "start-step" });
+			args.writer.write({ type: "text-start", id: "draft" });
+			args.writer.write({
+				type: "text-delta",
+				id: "draft",
+				delta: "Which workflow should come first?",
+			});
+			args.writer.write({ type: "text-end", id: "draft" });
+			args.writer.write({ type: "finish-step" });
+			args.writer.write({ type: "finish" });
+			return {
+				kind: "awaiting-input",
+				pause: {
+					kind: "message",
+					origin: args.responseMessageId,
+					toolCallIds: [],
+					orchestration: {
+						expectedHead: await readOrchestrationHead(args.designSessionId),
+						state: { kind: "awaiting-input" },
+					},
+				},
+			};
+		});
+		const response = await POST(buildRequest());
+		const wire = await responseText(response);
+		expect(wire).toContain("Nova couldn't confirm this pause");
+		expect(wire).not.toContain('"type":"data-input-round-reconciliation"');
+		expect(wire).not.toContain('"type":"data-credit-refund"');
+		expect(wire).not.toContain('"type":"data-input-round"');
+		const session = await sessionRow();
+		expect(session.run_id).not.toBeNull();
+		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+			CREDITS_PER_BUILD,
+		);
+		expect((await threadRow()).active_stream_id).toBe(
+			response.headers.get("x-workflow-run-id"),
+		);
+		const loaded = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(loaded?.active_stream_id).toBeNull();
+		expect(loaded?.resume_interrupted).toBeUndefined();
+		expect(loaded?.recovery_pending).toBe(true);
+		expect(loaded?.holder_nonce).toBeUndefined();
+		await appDb
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("id", "=", session.id)
+			.execute();
+		const expired = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(expired?.recovery_pending).toBeUndefined();
+		expect(expired?.resume_interrupted).toBe(true);
+		// A later lease on the same target must neither block navigation
+		// nor reconnect this failed thread, even if the run id was reused.
+		await appDb
+			.updateTable("design_sessions")
+			.set({
+				run_holder_nonce: crypto.randomUUID(),
+				run_lease_expires_at: new Date(Date.now() + 60_000),
+			})
+			.where("id", "=", session.id)
+			.execute();
+		const superseded = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(superseded?.active_stream_id).toBeNull();
+		expect(superseded?.recovery_pending).toBeUndefined();
+		expect(superseded?.resume_interrupted).toBeUndefined();
+		expect(superseded?.holder_nonce).toBeUndefined();
+	});
+
+	for (const materialize of [false, true]) {
+		it(`does not settle an accepted free answer on a lost pause acknowledgement ${materialize ? "after" : "before"} first save`, async () => {
+			// Spend the entire balance on this build. The answering tab has
+			// zero available credits and inherits the same reserved run.
+			await appDb
+				.updateTable("credit_months")
+				.set({ allowance: CREDITS_PER_BUILD })
+				.where("user_id", "=", USER)
+				.execute();
+			const answered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const answeringTab: { response?: Response; body?: Promise<string> } = {};
+			const actual = await vi.importActual<
+				typeof import("@/lib/chat/threadInputRounds")
+			>("@/lib/chat/threadInputRounds");
+			vi.mocked(commitThreadInputPause).mockImplementationOnce(async (args) => {
+				const round = await actual.commitThreadInputPause(args);
+				// A second tab reloaded the committed pause before this server
+				// received its acknowledgement. Admit its real answer first.
+				const thread = await loadThread(args.target, THREAD, USER);
+				if (!thread?.holder_nonce) throw new Error("Missing paused holder");
+				const session = await sessionRow();
+				answeringTab.response = await POST(
+					new Request("http://localhost/api/chat", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							threadId: THREAD,
+							designSessionId: session.id,
+							appId: session.app_id ?? undefined,
+							runId: thread.run_id,
+							holderNonce: thread.holder_nonce,
+							inputRoundId: round.id,
+							// An older client may forward its renewal options to the
+							// automatic answer. The live invitation still rides free.
+							...(materialize && {
+								redrive: true,
+								expiredBuildPauseId: "a".repeat(64),
+							}),
+							messages: thread.messages.map((message) => ({
+								...message,
+								parts: message.parts.map((part) =>
+									part.type === "tool-askQuestions"
+										? {
+												...part,
+												state: "output-available",
+												output: { "0": "A nurse" },
+											}
+										: part,
+								),
+							})),
+						}),
+					}),
+				);
+				answeringTab.body = responseText(answeringTab.response);
+				await Promise.race([answered.promise, answeringTab.body]);
+				throw new Error("Lost acknowledgement after committing the pause");
+			});
+			runBuildOrchestrationMock
+				.mockImplementationOnce(async (args) => {
+					args.meter?.track({ inputTokens: 100, outputTokens: 50 });
+					args.writer.write({
+						type: "start",
+						messageId: args.responseMessageId,
+					});
+					if (materialize) {
+						const receipt = await materializeDesignFixture({
+							actorUserId: USER,
+							projectId: PROJECT,
+							appId: args.proposedAppId,
+							runId: args.runId,
+							holderNonce: args.holderNonce,
+							designSessionId: args.designSessionId,
+						});
+						args.writer.write({
+							type: "data-app-materialized",
+							data: receipt,
+							transient: true,
+						});
+					}
+					args.writer.write({ type: "start-step" });
+					args.writer.write({
+						type: "tool-input-available",
+						toolName: "askQuestions",
+						toolCallId: "visit-role",
+						input: {
+							header: "Visit",
+							questions: [{ question: "Who visits?", options: [] }],
+						},
+					});
+					args.writer.write({ type: "finish-step" });
+					args.writer.write({ type: "finish" });
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "questions",
+							origin: "visit-role",
+							toolCallIds: ["visit-role"],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(args.designSessionId),
+								state: { kind: "awaiting-input" },
+							},
+						},
+					};
+				})
+				.mockImplementationOnce(async (args) => {
+					args.writer.write({
+						type: "start",
+						messageId: args.responseMessageId,
+					});
+					answered.resolve();
+					await release.promise;
+					args.writer.write({ type: "start-step" });
+					args.writer.write({ type: "text-start", id: "next" });
+					args.writer.write({
+						type: "text-delta",
+						id: "next",
+						delta: "Which forms should the nurse use?",
+					});
+					args.writer.write({ type: "text-end", id: "next" });
+					args.writer.write({ type: "finish-step" });
+					args.writer.write({ type: "finish" });
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "message",
+							origin: "next",
+							toolCallIds: [],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(args.designSessionId),
+								state: { kind: "awaiting-input" },
+							},
+						},
+					};
+				});
+			try {
+				const wire = await responseText(await POST(buildRequest()));
+				expect(answeringTab.response?.status).toBe(200);
+				expect(wire).toContain('"type":"data-input-round-reconciliation"');
+				expect(wire).not.toContain('"type":"data-credit-refund"');
+				expect(wire).not.toContain('"type":"data-input-round"');
+				const [initial] = runBuildOrchestrationMock.mock.calls[0];
+				const [answer] = runBuildOrchestrationMock.mock.calls[1];
+				expect(answer).toMatchObject({
+					runId: initial.runId,
+					holderNonce: initial.holderNonce,
+				});
+				expect(answer.streamId).not.toBe(initial.streamId);
+				const session = await sessionRow();
+				const holder = materialize
+					? await appDb
+							.selectFrom("apps")
+							.selectAll()
+							.where("id", "=", initial.proposedAppId)
+							.executeTakeFirstOrThrow()
+					: session;
+				expect(holder).toMatchObject({
+					run_id: initial.runId,
+					run_holder_nonce: initial.holderNonce,
+					awaiting_input: false,
+					res_settled: false,
+				});
+				if (materialize)
+					expect(holder).toMatchObject({
+						status: "generating",
+						error_type: null,
+					});
+				expect(
+					await loadThread(initial.threadTarget, THREAD, USER),
+				).toMatchObject({
+					active_stream_id: answer.streamId,
+					holder_nonce: answer.holderNonce,
+					input_round: { state: "consumed", acceptedStreamId: answer.streamId },
+				});
+				expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+					CREDITS_PER_BUILD,
+				);
+			} finally {
+				release.resolve();
+				await answeringTab.body;
+			}
+			expect(await answeringTab.body).toContain('"kind":"message"');
+			expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+				CREDITS_PER_BUILD,
+			);
+		});
+	}
+
+	for (const revoked of [false, true]) {
+		it(
+			revoked
+				? "refunds the app and publishes no round when edit is lost between first save and pause"
+				: "pauses the transferred app holder on the first save while keeping the session transcript",
+			async () => {
+				runBuildOrchestrationMock.mockImplementation(async (args) => {
+					args.meter?.track({ inputTokens: 100, outputTokens: 50 });
+					args.writer.write({
+						type: "start",
+						messageId: args.responseMessageId,
+					});
+					const receipt = await materializeDesignFixture({
+						actorUserId: USER,
+						projectId: PROJECT,
+						appId: args.proposedAppId,
+						runId: args.runId,
+						holderNonce: args.holderNonce,
+						designSessionId: args.designSessionId,
+					});
+					args.writer.write({
+						type: "data-app-materialized",
+						data: receipt,
+						transient: true,
+					});
+					args.writer.write({ type: "start-step" });
+					args.writer.write({ type: "text-start", id: "more" });
+					args.writer.write({
+						type: "text-delta",
+						id: "more",
+						delta: "What else should the visit record?",
+					});
+					args.writer.write({ type: "text-end", id: "more" });
+					args.writer.write({ type: "finish-step" });
+					args.writer.write({ type: "finish" });
+					if (revoked) await h.seedProjectMember(USER, PROJECT, "viewer");
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "message",
+							origin: args.responseMessageId,
+							toolCallIds: [],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(args.designSessionId),
+								state: { kind: "awaiting-input" },
+							},
+						},
+					};
+				});
+				const response = await POST(buildRequest());
+				expect(response.status).toBe(200);
+				const wire = await responseText(response);
+				const frames = wireChunks(wire);
+				const session = await sessionRow();
+				expect(session).toMatchObject({
+					state: "materialized",
+					run_id: null,
+					run_holder_nonce: null,
+					res_settled: null,
+					awaiting_input: false,
+				});
+				const app = await appDb
+					.selectFrom("apps")
+					.selectAll()
+					.where("id", "=", session.app_id ?? "")
+					.executeTakeFirstOrThrow();
+				const thread = await appDb
+					.selectFrom("threads")
+					.select([
+						"input_round",
+						"active_stream_id",
+						"active_holder_nonce",
+						"design_session_id",
+						"app_id",
+					])
+					.where("thread_id", "=", THREAD)
+					.executeTakeFirstOrThrow();
+				expect(thread).toMatchObject({
+					app_id: null,
+					design_session_id: session.id,
+					active_stream_id: null,
+				});
+				const credit = await appDb
+					.selectFrom("credit_months")
+					.select("consumed")
+					.where("user_id", "=", USER)
+					.executeTakeFirstOrThrow();
+				const head = await readOrchestrationHead(session.id);
+				const rounds = frames.filter(
+					(frame) => frame.type === "data-input-round",
+				);
+				const refunds = frames.filter(
+					(frame) => frame.type === "data-credit-refund",
+				);
+				if (revoked) {
+					expect(wire).toContain('"type":"access_revoked"');
+					expect(app).toMatchObject({
+						status: "error",
+						error_type: "access_revoked",
+						awaiting_input: false,
+						res_settled: true,
+					});
+					expect(thread.input_round).toBeNull();
+					expect(head?.state.kind).not.toBe("awaiting-input");
+					expect(rounds).toHaveLength(0);
+					expect(refunds).toHaveLength(1);
+					expect(credit.consumed).toBe(0);
+					return;
+				}
+				const [args] = runBuildOrchestrationMock.mock.calls[0];
+				expect(app).toMatchObject({
+					status: "generating",
+					run_id: args.runId,
+					run_holder_nonce: args.holderNonce,
+					awaiting_input: true,
+					res_reserved: CREDITS_PER_BUILD,
+					res_settled: false,
+				});
+				expect(thread.active_holder_nonce).toBe(args.holderNonce);
+				expect(thread.input_round).toMatchObject({
+					kind: "message",
+					state: "pending",
+					assistantMessageId: args.responseMessageId,
+				});
+				expect(rounds.map((frame) => frame.data)).toEqual([
+					{ round: thread.input_round },
+				]);
+				expect(head?.state.kind).toBe("awaiting-input");
+				expect(refunds).toHaveLength(0);
+				expect(credit.consumed).toBe(CREDITS_PER_BUILD);
+				expect(
+					await loadThread({ kind: "app", appId: app.id }, THREAD, USER),
+				).toMatchObject({
+					design_session_id: session.id,
+					run_paused: true,
+					holder_nonce: args.holderNonce,
+					input_round: thread.input_round,
+				});
+
+				// The reaper keeps the orchestration checkpoint but retires the
+				// invitation. Reopening must offer Resume, never a dead answer.
+				await appDb
+					.updateTable("apps")
+					.set({ updated_at: new Date(0) })
+					.where("id", "=", app.id)
+					.execute();
+				expect(
+					await refundStaleGeneration(app.id, {
+						mode: "build",
+						runId: args.runId,
+						nonce: args.holderNonce,
+					}),
+				).toBe("reaped");
+				const reopened = await loadThread(
+					{ kind: "app", appId: app.id },
+					THREAD,
+					USER,
+				);
+				expect(reopened).toMatchObject({
+					input_round: null,
+					active_stream_id: null,
+					expired_build_pause: { kind: "message", id: expect.any(String) },
+				});
+				expect(reopened?.holder_nonce).toBeUndefined();
+				const saved = await loadDesignSession(session.id);
+				if (!saved) throw new Error("Materialized design disappeared");
+				expect(
+					deriveInterruptedMaterializedBuildStage(
+						saved,
+						await readOrchestrationHead(session.id),
+					),
+				).toBe("incomplete");
+				expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
+				if (!reopened?.expired_build_pause)
+					throw new Error("Missing recovery checkpoint");
+				const restart = (id: string) =>
+					POST(
+						new Request("http://localhost/api/chat", {
+							method: "POST",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({
+								appId: app.id,
+								designSessionId: session.id,
+								threadId: THREAD,
+								expiredBuildPauseId: reopened.expired_build_pause?.id,
+								messages: [
+									...reopened.messages,
+									{
+										id,
+										role: "user",
+										parts: [
+											{
+												type: "text",
+												text: "Please continue building the app.",
+											},
+										],
+									},
+								],
+							}),
+						}),
+					);
+				const stale = async (id: string) => {
+					const rejected = await restart(id);
+					expect(rejected.status).toBe(409);
+					expect(await rejected.json()).toMatchObject({
+						code: "input_round_stale",
+						threadId: THREAD,
+					});
+				};
+				const release = Promise.withResolvers<void>();
+				runBuildOrchestrationMock.mockImplementationOnce(async (next) => {
+					await release.promise;
+					next.writer.write({
+						type: "start",
+						messageId: next.responseMessageId,
+					});
+					next.writer.write({ type: "start-step" });
+					next.writer.write({ type: "text-start", id: "checkpoint" });
+					next.writer.write({
+						type: "text-delta",
+						id: "checkpoint",
+						delta: "Review paused.",
+					});
+					next.writer.write({ type: "text-end", id: "checkpoint" });
+					next.writer.write({ type: "finish-step" });
+					next.writer.write({ type: "finish" });
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "review",
+							origin: next.responseMessageId,
+							toolCallIds: [],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(next.designSessionId),
+								state: {
+									kind: "awaiting-input",
+									reviewCheckpoint: {
+										reviewId: crypto.randomUUID(),
+										contextId: crypto.randomUUID(),
+										summaryAvailable: true,
+									},
+								},
+							},
+						},
+					};
+				});
+				// The winner spends the balance. A stale restart still reconciles,
+				// never waits behind it or turns into a new paid edit.
+				await appDb
+					.updateTable("credit_months")
+					.set({ allowance: CREDITS_PER_BUILD })
+					.where("user_id", "=", USER)
+					.execute();
+				const winner = await restart("winning-tab");
+				const completed = responseText(winner);
+				try {
+					expect(winner.status).toBe(200);
+					await stale("while-running");
+				} finally {
+					release.resolve();
+					await completed;
+				}
+				const next = runBuildOrchestrationMock.mock.calls[1][0];
+				expect(next.runId).not.toBe(args.runId);
+				expect(next.holderNonce).not.toBe(args.holderNonce);
+				const newerPause = await threadRow();
+				expect(newerPause.input_round).toMatchObject({
+					kind: "review",
+					state: "pending",
+				});
+				await stale("while-paused-again");
+				expect(await threadRow()).toEqual(newerPause);
+				expect(
+					await completeAndSettleRun(app.id, next.runId, next.holderNonce),
+				).toBe("owned");
+				await stale("after-completion");
+				expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(
+					CREDITS_PER_BUILD,
+				);
+				expect(runBuildOrchestrationMock).toHaveBeenCalledTimes(2);
+				expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+			},
+		);
+	}
 
 	it("a completed build lands data-app-materialized before data-done and settles under the transferred holder", async () => {
 		runBuildOrchestrationMock.mockImplementation(async (args) => {

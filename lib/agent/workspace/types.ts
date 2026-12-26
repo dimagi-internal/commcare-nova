@@ -105,8 +105,8 @@ export type WorkspaceMutationOutcome =
 	| { readonly ok: false; readonly error: string };
 
 /** The impact lookup a surface injects at host construction —
- *  production passes the schema store's `conversionImpact` bound to
- *  the host's app; tests stub it. The result is the case store's
+ *  production binds `conversionImpact` to the host's app, Project
+ *  and actor. Tests stub it. The result is the case store's
  *  own `ConversionImpact` (a type-only import — no storage code
  *  enters any graph), so a field added to the store's preview reaches
  *  every consumer or fails compile, never silently goes missing. */

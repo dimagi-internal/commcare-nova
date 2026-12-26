@@ -1,4 +1,10 @@
-import { readUIMessageStream, type UIMessageChunk } from "ai";
+import { Chat } from "@ai-sdk/react";
+import {
+	createUIMessageStream,
+	createUIMessageStreamResponse,
+	type UIMessage,
+	type UIMessageChunk,
+} from "ai";
 import { type Kysely, sql } from "kysely";
 import { expect, it, vi } from "vitest";
 import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
@@ -12,11 +18,21 @@ import { productionModelStep } from "@/lib/agent/modelStep";
 import { PostgresCaseStore } from "@/lib/case-store/postgres/store";
 import { HeuristicCaseGenerator } from "@/lib/case-store/sample/heuristic";
 import type { Database } from "@/lib/case-store/sql/database";
+import { SEED_STEPS_CHUNK_TYPE } from "@/lib/chat/hydratedStepFilter";
+import { type InputRound, inputRoundSchema } from "@/lib/chat/inputRound";
+import { answeredInputRound } from "@/lib/chat/inputRoundContinuation";
+import { NovaChatTransport } from "@/lib/chat/novaChatTransport";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { claimAndReserveRun, loadApp, setAwaitingInput } from "@/lib/db/apps";
+import {
+	claimAndReserveRun,
+	loadApp,
+	reacquireLease,
+	setAwaitingInput,
+} from "@/lib/db/apps";
 import {
 	claimAndReserveDesignSessionRun,
 	createAndClaimDesignSessionRun,
+	reacquireDesignSessionLease,
 	setDesignSessionAwaitingInput,
 } from "@/lib/db/designSessions";
 import { withAppTx } from "@/lib/db/pg";
@@ -100,7 +116,10 @@ async function runBuildOrchestration(args: RunBuildOrchestrationArgs) {
 	return result;
 }
 
-async function assertCompleteFrames(chunks: readonly unknown[]) {
+async function assertCompleteFrames(
+	chunks: readonly unknown[],
+	seed?: UIMessage,
+) {
 	let open = false;
 	let frames = 0;
 	for (const raw of chunks) {
@@ -116,23 +135,52 @@ async function assertCompleteFrames(chunks: readonly unknown[]) {
 			expect(open).toBe(true);
 	}
 	expect(open).toBe(false);
-	expect(frames).toBeGreaterThan(0);
+	if (seed) expect(frames).toBe(0);
+	else expect(frames).toBeGreaterThan(0);
 	// Consumption by the actual SDK catches malformed part framing independently
 	// of the writer. Terminal finish belongs to the route after its transaction.
 	expect(chunks).not.toContainEqual({ type: "finish" });
-	const stream = new ReadableStream<UIMessageChunk>({
-		start(controller) {
-			for (const chunk of chunks) controller.enqueue(chunk as UIMessageChunk);
-			controller.close();
+	// Use the route's terminal fold. A receipt-only renewal has no intermediate
+	// message snapshots, but onEnd must still publish the entire original card.
+	let last: UIMessage | undefined;
+	const stream = createUIMessageStream<UIMessage>({
+		originalMessages: seed ? [seed] : [],
+		execute({ writer }) {
+			for (const chunk of chunks) writer.write(chunk as UIMessageChunk);
+		},
+		onEnd({ outcome, responseMessage }) {
+			if (outcome.status === "failed") throw outcome.error;
+			last = responseMessage;
 		},
 	});
-	let snapshots = 0;
-	for await (const _message of readUIMessageStream({
-		stream,
-		terminateOnError: true,
-	}))
-		snapshots++;
-	expect(snapshots).toBeGreaterThan(0);
+	await stream.pipeTo(new WritableStream());
+	if (!last) throw new Error("Missing SDK response");
+	return last;
+}
+
+function renewalResponse(
+	steps: number,
+	chunks: readonly unknown[],
+	round: InputRound,
+) {
+	return createUIMessageStreamResponse({
+		stream: createUIMessageStream({
+			execute({ writer }) {
+				writer.write({
+					type: SEED_STEPS_CHUNK_TYPE,
+					data: { steps },
+					transient: true,
+				});
+				for (const chunk of chunks) writer.write(chunk as UIMessageChunk);
+				writer.write({
+					type: "data-input-round",
+					data: { round },
+					transient: true,
+				});
+				writer.write({ type: "finish" });
+			},
+		}),
+	});
 }
 
 it.each([
@@ -451,6 +499,10 @@ it.each([
 					"unified-test",
 				);
 				const args: RunBuildOrchestrationArgs = {
+					threadTarget: {
+						kind: "design-session",
+						designSessionId: claim.designSessionId,
+					},
 					designSessionId: claim.designSessionId,
 					proposedAppId: claim.proposedAppId,
 					projectId,
@@ -534,12 +586,13 @@ it.each([
 						return { blueprint: app.blueprint, head };
 					},
 				};
+				let pending: UIMessage | undefined;
 				if (questionPause) {
 					expect(await runBuildOrchestration(args)).toEqual({
 						kind: "awaiting-input",
 						pause: expect.objectContaining({ origin: expect.any(String) }),
 					});
-					await assertCompleteFrames(chunks);
+					pending = await assertCompleteFrames(chunks);
 				} else if (interruption !== "uninterrupted") {
 					await expect(runBuildOrchestration(args)).rejects.toThrow(
 						"Simulated connection loss",
@@ -594,32 +647,98 @@ it.each([
 						).holderNonce;
 					}
 				}
+				const materializedAppId =
+					interruption === "question-after-save" ? claim.proposedAppId : null;
+				let messages = args.messages;
+				if (pending) {
+					// A replacement claim renews an expired invitation without consuming
+					// a model step. Fold the actual stream onto its original SDK seed.
+					const renewal: unknown[] = [];
+					const requestCount = requests.length;
+					const restored = await runBuildOrchestration({
+						...args,
+						runId,
+						holderNonce,
+						materializedAppId,
+						messages: [...args.messages, pending],
+						writer: { write: (chunk) => renewal.push(chunk) },
+					});
+					if (restored.kind !== "awaiting-input")
+						throw new Error("Missing renewed invitation");
+					expect(requests).toHaveLength(requestCount);
+					expect(restored.pause.kind).toBe("questions");
+					const recovered = await assertCompleteFrames(renewal, pending);
+					expect(recovered.parts).toEqual(pending.parts);
+					expect(
+						recovered.parts.filter((part) => part.type === "tool-askQuestions"),
+					).toHaveLength(1);
+					// A reload during renewal starts with the old transcript. Replay
+					// the active stream through Chat itself before any healing fetch.
+					const round: InputRound = {
+						id: restored.pause.origin,
+						kind: restored.pause.kind,
+						assistantMessageId: args.responseMessageId,
+						toolCallIds: restored.pause.toolCallIds,
+						state: "pending",
+						acceptedStreamId: null,
+					};
+					const steps = pending.parts.filter(
+						(part) => part.type === "step-start",
+					).length;
+					let offered: InputRound | null = null;
+					const chat: Chat<UIMessage> = new Chat({
+						id: args.threadId,
+						messages: [...args.messages, pending],
+						transport: new NovaChatTransport<UIMessage>(
+							{ fetch: async () => renewalResponse(steps, renewal, round) },
+							() => chat.messages,
+						),
+						onData({ type, data }) {
+							if (type === "data-input-round")
+								offered = inputRoundSchema.parse(
+									(data as { round: unknown }).round,
+								);
+						},
+					});
+					try {
+						await chat.resumeStream();
+						expect(chat.status).toBe("ready");
+						expect(offered).toEqual(round);
+						expect(chat.messages).toEqual([...args.messages, recovered]);
+						await chat.addToolOutput({
+							tool: "askQuestions",
+							toolCallId: question.callId,
+							output: { "0": "Yes" },
+						});
+						expect(answeredInputRound(chat.messages, offered)).toBe(true);
+						messages = chat.messages;
+					} finally {
+						await chat.stop();
+					}
+					const resumed = materializedAppId
+						? await reacquireLease(
+								materializedAppId,
+								runId,
+								holderNonce,
+								"build",
+								actorUserId,
+								projectId,
+							)
+						: await reacquireDesignSessionLease(
+								claim.designSessionId,
+								runId,
+								holderNonce,
+								actorUserId,
+								projectId,
+							);
+					expect(resumed.outcome).toBe("owned");
+				}
 				const resumedArgs: RunBuildOrchestrationArgs = {
 					...args,
 					runId,
 					holderNonce,
-					...(questionPause && {
-						materializedAppId:
-							interruption === "question-after-save"
-								? claim.proposedAppId
-								: null,
-						messages: [
-							...args.messages,
-							{
-								id: "ordinary-answer",
-								role: "assistant",
-								parts: [
-									{
-										type: "tool-askQuestions",
-										toolCallId: question.callId,
-										state: "output-available",
-										input: question.input,
-										output: { "0": "Yes" },
-									},
-								],
-							},
-						],
-					}),
+					materializedAppId,
+					messages,
 				};
 				const result = await runBuildOrchestration(resumedArgs);
 				expect(result.kind).toBe("completed");
@@ -906,6 +1025,10 @@ it.each([false, true])(
 			},
 			async (provider) => {
 				const args: RunBuildOrchestrationArgs = {
+					threadTarget: {
+						kind: "design-session",
+						designSessionId: claim.designSessionId,
+					},
 					designSessionId: claim.designSessionId,
 					proposedAppId: claim.proposedAppId,
 					projectId,

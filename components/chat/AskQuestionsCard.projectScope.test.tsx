@@ -2,7 +2,10 @@
 
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { InputRound } from "@/lib/chat/inputRound";
+import { createInputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
 import { AskQuestionsCard } from "./AskQuestionsCard";
+import { ChatMessage } from "./ChatMessage";
 
 afterEach(cleanup);
 const input = {
@@ -67,6 +70,76 @@ describe("AskQuestionsCard committed composer binding", () => {
 		});
 		expect(pendingAnswerRef.current).toBeNull();
 	});
+
+	it("accepts fresh answers when a timed-out invitation restores the same card without a reload", () => {
+		const pendingAnswerRef = answerRoute();
+		const addToolOutput = vi.fn();
+		const round: InputRound = {
+			id: "expired",
+			kind: "questions",
+			assistantMessageId: "message",
+			toolCallIds: ["ask"],
+			state: "pending",
+			acceptedStreamId: null,
+		};
+		const original = createInputRoundContinuation({
+			runId: "first",
+			holderNonce: "first-holder",
+			inputRound: round,
+		});
+		const card = (owner: typeof original) => (
+			<ChatMessage
+				message={{
+					id: round.assistantMessageId,
+					role: "assistant",
+					parts: [
+						{
+							type: "tool-askQuestions",
+							toolCallId: "ask",
+							input,
+							state: "input-available",
+						},
+					],
+				}}
+				questionActivationId={owner.activationId}
+				pendingQuestionToolCallIds={owner.actionableRound?.toolCallIds}
+				pendingAnswerRef={pendingAnswerRef}
+				addToolOutput={addToolOutput}
+			/>
+		);
+		const view = render(card(original));
+		act(() => currentAnswer(pendingAnswerRef)("Nurses"));
+		const staleAnswer = currentAnswer(pendingAnswerRef);
+		act(() => staleAnswer("Clinics"));
+		expect(addToolOutput).toHaveBeenCalledTimes(1);
+		expect(pendingAnswerRef.current).toBeNull();
+
+		// Reconciliation replaces the Chat, retaining the message and tool IDs.
+		const restored = createInputRoundContinuation({
+			expiredBuildPause: { kind: "questions", id: round.id },
+		});
+		view.rerender(card(restored));
+		expect(pendingAnswerRef.current).toBeNull();
+		restored.beginRun("renewed");
+		restored.receiveHolder("new-holder");
+		restored.adopt({ ...round, id: "renewed-round" });
+		view.rerender(card(restored));
+		act(() => staleAnswer("Obsolete"));
+		act(() => currentAnswer(pendingAnswerRef)("Coaches"));
+		expect(addToolOutput).toHaveBeenCalledTimes(1);
+		act(() => currentAnswer(pendingAnswerRef)("Schools"));
+		expect(addToolOutput).toHaveBeenCalledTimes(2);
+		expect(addToolOutput).toHaveBeenLastCalledWith({
+			tool: "askQuestions",
+			toolCallId: "ask",
+			output: {
+				"0": "User Responded: Coaches",
+				"1": "User Responded: Schools",
+			},
+		});
+		expect(pendingAnswerRef.current).toBeNull();
+	});
+
 	it("cleans up its route without removing a later committed card's registration", () => {
 		const pendingAnswerRef = answerRoute();
 		const addToolOutput = vi.fn();

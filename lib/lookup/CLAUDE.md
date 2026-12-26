@@ -510,7 +510,10 @@ copy of the table there, with that origin, held to the same reviewed revisions
 and readers (`readLookupTableReviewSnapshot` reads them for any table, plain or
 not). The table keeps its id, so no app changes. **Create a separate table**
 (`lib/deployment/separateTable.ts`) writes the reviewed definition and rows in
-one transaction. Postgres copies live rows and segment references, and decodes
+one transaction. Only active readers can be chosen. Deleted apps keep their
+references and still protect the table. The review binds the reader ids and
+which are deleted. Each chosen app must still be active under its row lock
+before any table is copied. Postgres copies live rows and segment references, and decodes
 a protected source generation after proving current access and binding the
 exact generation to the review. The copy gets new row identities and a
 separate storage charge. It retains saved Nova assignments even in global

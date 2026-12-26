@@ -104,6 +104,7 @@ import {
 import {
 	AppHeadMovedError,
 	AppProjectChangedError,
+	AppUnavailableError,
 	appChangeFingerprintMatches,
 	BlueprintCommitRejectedError,
 	CommitReauthError,
@@ -718,11 +719,13 @@ export async function assertAppCapabilityInTransaction(
 	);
 }
 
-/** Reject a writer whose admitted Project snapshot no longer matches the app. */
-export function assertExpectedAppProject(
-	app: Pick<Selectable<AppsTable>, "project_id">,
+/** Interactive work requires a live app in the Project that admitted it.
+ * Restore, system repairs and terminal run cleanup have separate protocols. */
+export function assertActiveAppProject(
+	app: PersistedBlueprintAppRow | undefined,
 	expectedProjectId: string,
-): void {
+): asserts app is PersistedBlueprintAppRow {
+	if (!app || app.deleted_at !== null) throw new AppUnavailableError();
 	if (app.project_id !== expectedProjectId) {
 		throw new AppProjectChangedError();
 	}
@@ -1035,18 +1038,13 @@ export async function commitCanonicalBatch(
 		tx: Transaction<AppDatabase>,
 	): Promise<CanonicalCommitReceipt> => {
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) {
-			throw new Error(
-				`[commitGuardedBatch] app row missing for appId=${appId}`,
-			);
-		}
-		// Reject a caller admitted against an older Project placement, or one
-		// who no longer holds edit there, before anything is said about the
+		// Reject a deleted app, a caller admitted against an older Project,
+		// or one who no longer holds edit, before anything is said about the
 		// app: the batch latch and the head test below answer only a caller
 		// this transaction has authorized under the app row. Explicit rename
 		// Phase A shares this transaction, so no case/schema write can escape
 		// before this fresh scope check.
-		assertExpectedAppProject(fresh, args.expectedProjectId);
+		assertActiveAppProject(fresh, args.expectedProjectId);
 		await assertProjectCapabilityInTransaction(
 			tx,
 			actorUserId,

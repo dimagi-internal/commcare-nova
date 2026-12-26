@@ -14,7 +14,7 @@
  * API key field behavior:
  *   - Idle / error: plaintext text input, editable
  *   - Verifying / configured / deleting: masked, disabled
- *   - On success: stays masked (credentials saved server-side)
+ *   - On success: forget the plaintext, keep only the mask
  *   - On error: reverts to plaintext with the original value intact
  */
 
@@ -145,6 +145,9 @@ export function CommCareSettings({
 
 	/* ── Apply a settings snapshot from any action's result ───────── */
 	const applySettings = useCallback((settings: CommCareSettingsPublic) => {
+		// A later refresh can show a disconnected form. It must never reveal
+		// a key from an earlier successful verification.
+		setApiKey("");
 		if (settings.configured) {
 			setUsername(settings.username);
 			setServer(settings.server);

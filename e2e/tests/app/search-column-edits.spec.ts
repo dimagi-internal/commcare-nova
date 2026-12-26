@@ -43,6 +43,14 @@ function finalSave(
 	});
 }
 
+// A menu may still be closing with the same explanation beside each
+// unavailable choice. Only the live region reports a rejected edit.
+function inlineRefusal(page: Page, message: RegExp) {
+	return page
+		.locator('[aria-live="polite"][aria-atomic="true"]')
+		.getByText(message);
+}
+
 function locationRule(page: Page) {
 	const branch = page
 		.getByText("Use this value", { exact: true })
@@ -72,7 +80,7 @@ test("a distance rule restores refused coordinates on blur and keeps them after 
 		name: "Change value",
 		exact: true,
 	});
-	const refusal = page.getByText(/This list orders cases by distance/);
+	const refusal = inlineRefusal(page, /This list orders cases by distance/);
 
 	// The label cannot come back once this branch decides distance.
 	await expect(coordinates).toHaveValue("pending");
@@ -130,7 +138,7 @@ test("changing the distance source skips a saved label the new guard would selec
 	expect(saved.ok()).toBe(true);
 	await expect(coordinates).toHaveValue("");
 	await expect(
-		page.getByText(/This list orders cases by distance/),
+		inlineRefusal(page, /This list orders cases by distance/),
 	).toHaveCount(0);
 	await openColumn(page, appId, "Visit location");
 	await expect(guard).toHaveValue("1");
@@ -144,7 +152,7 @@ test("a Search rule restores a refused match but leaves a malformed number to co
 	await openColumn(page, appId, "Visit status");
 	const match = page.getByRole("textbox", { name: "Value to match" }).first();
 	const result = page.getByRole("textbox", { name: "Number value" });
-	const refusal = page.getByText(/Available only in Web Apps/);
+	const refusal = inlineRefusal(page, /Available only in Web Apps/);
 
 	// Losing the first match would select a Search answer on Android.
 	await expect(match).toHaveValue("Ada");

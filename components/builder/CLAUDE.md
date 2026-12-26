@@ -1033,8 +1033,11 @@ Chromium checks native upload progress and cancellation against a local server.
 
 `ProjectMediaResource` captures each mounted native element, retires it on a
 Project reset and on unmount, and renews that capture when its keyed source
-changes. Reading only `ref.current` during reset is insufficient: an earlier
-subscriber can unmount the element and clear the ref before the callback runs.
+changes. A retained Activity can reveal the same element again. Restore its
+source only for a current, authorized Project. Reading only `ref.current`
+during reset is insufficient because an earlier subscriber can unmount the
+element and clear the ref before the callback runs. The browser players that
+carry spoken labels across menus use the same `retireProjectMedia` cleanup.
 Browser coverage uses decoded image bytes and playing native audio.
 
 `media/documentExtraction.ts` owns one asset's extraction observation: terminal

@@ -56,3 +56,19 @@ describe("chatRequestSchema new-app scope", () => {
 		).toEqual({ holderNonce: "12345678-1234-4234-8234-123456789abc" });
 	});
 });
+
+it("canonicalizes design and holder UUIDs without changing opaque app, run or thread ids", () => {
+	const upper = "12345678-1234-4234-8234-123456789ABC";
+	const opaque = { appId: upper, threadId: upper, runId: upper };
+	expect(
+		chatRequestSchema.parse({
+			...opaque,
+			designSessionId: upper,
+			holderNonce: upper,
+		}),
+	).toEqual({
+		...opaque,
+		designSessionId: upper.toLowerCase(),
+		holderNonce: upper.toLowerCase(),
+	});
+});

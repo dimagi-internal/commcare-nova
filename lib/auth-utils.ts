@@ -20,59 +20,10 @@ import { ApiError } from "./apiError";
 import { getAuth, type Session } from "./auth";
 import { getAuthDb } from "./auth/db";
 import { ensurePersonalProject } from "./auth/provisionProject";
+import { sessionRowIsCurrent } from "./auth/sessionAuthority";
 import { CROSS_ORIGIN_REFUSAL } from "./auth-public";
-import { isUserActive } from "./db/api-keys";
 import { AppAccessError, resolveProjectAccess } from "./db/appAccess";
 import { log } from "./logger";
-
-/**
- * Live check that a session's user is still active (not banned or deleted).
- * Better Auth's compact cookie cache (5-minute `maxAge`, configured at
- * `lib/auth.ts::session.cookieCache`) means a raw `getSession` can return a
- * still-valid-looking payload for up to that window after a ban or deletion
- * revoked the underlying session row (CWE-613). The MCP api-key route
- * (`api-key-auth.ts`) and the api-key Server Actions (`api-key-actions.ts`)
- * already gate on this `isUserActive` read; this is the shared primitive that
- * extends the same revocation lock to EVERY authenticated surface.
- *
- * It runs at the two session choke points — `getSessionSafe` (route handlers)
- * and `getSession` (RSC + Server Actions) — so a revoked user is denied on
- * every page, API route, and action within the cache window, not just the
- * costly/mutating ones. The cost is one Postgres read per authenticated
- * request (the cookie cache still spares the Better Auth session-row read);
- * unauthenticated requests pay nothing (no session → no lookup).
- *
- * A definitive `false` (banned/deleted) DENIES; a lookup ERROR fails OPEN (see
- * the body) — denying every authenticated request on a transient Postgres
- * blip would be a self-inflicted outage, far worse than the bounded revocation
- * gap that only reopens while Postgres itself is unreachable.
- */
-async function sessionUserIsActive(session: Session): Promise<boolean> {
-	// During admin impersonation `session.user` is the impersonated TARGET, so
-	// gate revocation on the ACTING ADMIN (`impersonatedBy`): banning a user
-	// then impersonating them to investigate must NOT read as signed-out, and a
-	// banned admin still can't impersonate. Single-sourced here so the two
-	// session choke points can't drift on the impersonation rule.
-	const userId = session.session.impersonatedBy ?? session.user.id;
-	try {
-		return await isUserActive(userId);
-	} catch (err) {
-		// Fail OPEN on a lookup ERROR — distinct from a definitive `false`
-		// (banned/deleted), which still denies. Because this now runs on EVERY
-		// authenticated request (RSC renders, API routes, Server Actions,
-		// including the per-inline-image media route), denying on a transient
-		// Postgres blip would mass-sign-out the whole user base and break every
-		// media load — strictly worse than the bounded revocation gap that
-		// reopens only during an outage, when the app is already degraded. Use
-		// `log.warn` (Cloud-Logging-only, NOT mirrored to Sentry) so an outage
-		// doesn't also flood Sentry with one event per authenticated request.
-		log.warn("[auth] user-status lookup failed; allowing (fail-open)", {
-			userId,
-			err: err instanceof Error ? err.message : String(err),
-		});
-		return true;
-	}
-}
 
 // ── Sentry user attribution ─────────────────────────────────────────
 
@@ -150,8 +101,6 @@ type OpenAIKeyResult = OpenAIKeyResolved | OpenAIKeyError;
  * surface; this function authorizes server-to-OpenAI LLM calls.
  */
 export async function resolveOpenAIKey(req: Request): Promise<OpenAIKeyResult> {
-	// `getSessionSafe` already applies the live banned/deleted revocation lock,
-	// so a revoked user reads as signed-out here (no paid model call).
 	let session: Session | null;
 	try {
 		session = await getSessionSafe(req);
@@ -187,7 +136,6 @@ export async function resolveOpenAIKey(req: Request): Promise<OpenAIKeyResult> {
  * so the admin dashboard reflects actual app usage, not just chat activity.
  */
 export async function requireSession(req: Request): Promise<Session> {
-	// `getSessionSafe` already applies the live banned/deleted revocation lock.
 	const session = await getSessionSafe(req);
 	if (!session) {
 		throw new ApiError("Authentication required", 401);
@@ -263,29 +211,35 @@ function sessionWasRefused(error: unknown): boolean {
 }
 
 /**
- * The session as Better Auth and the live revocation lock see it.
- *
- * Null means the caller was judged and is signed out: auth headers are missing
- * or invalid, or the resolved user has been banned or deleted ({@link
- * sessionUserIsActive}). A throw means the check could not run and nothing was
- * decided about the caller.
- *
- * Request handlers authenticate through {@link getSessionSafe}, which reports
- * that throw and answers it as a 503. This is for a caller that asks again on
- * a timer and reads a check that could not run as "ask again".
+ * Better Auth may serve a signed snapshot for five minutes. Always check
+ * that the session and its acting account are still authorized in Postgres
+ * before exposing it. Only the provider can refuse a cookie with a 4xx.
+ * A failed database read must reach the caller as a failed check.
  */
-export async function readSession(req: Request): Promise<Session | null> {
+async function readSessionFromHeaders(
+	requestHeaders: Headers,
+): Promise<Session | null> {
+	const auth = await getAuth();
+	let session: Session | null;
 	try {
-		const auth = await getAuth();
-		const result = await auth.api.getSession({ headers: req.headers });
-		if (!result) return null;
-		if (!(await sessionUserIsActive(result))) return null;
-		identifySentryUser(result);
-		return result;
+		session = (await auth.api.getSession({ headers: requestHeaders })) ?? null;
 	} catch (error) {
 		if (sessionWasRefused(error)) return null;
 		throw error;
 	}
+	if (!session || !(await sessionRowIsCurrent(session, await getAuthDb())))
+		return null;
+	identifySentryUser(session);
+	return session;
+}
+
+/**
+ * Read afresh for each stream check. A confirmed refusal returns null.
+ * Lookup failures reach the next retry on a stream, or a 503 through
+ * {@link getSessionSafe} on a new request.
+ */
+export function readSession(req: Request): Promise<Session | null> {
+	return readSessionFromHeaders(req.headers);
 }
 
 /** The methods a browser sends from another page without the page reading the answer. */
@@ -350,13 +304,9 @@ export async function getSessionSafe(req: Request): Promise<Session | null> {
  * The root layout and page-level auth checks both call `getSession()` — without
  * caching, each would be a separate database read for the same session.
  *
- * Returns null if not authenticated — use when authentication is optional
- * (e.g. the landing page checking whether to redirect). Also returns null when
- * the resolved user has been banned or deleted ({@link sessionUserIsActive}),
- * so the universal revocation lock applies to every RSC page and Server Action
- * that authenticates through here, not just the costly/mutating ones. A sign-in
- * check that could not run is rethrown as it is, so the route's error boundary
- * answers it instead of a redirect to sign-in.
+ * Returns null for a missing or refused session, including one revoked
+ * since the cookie was cached. An unavailable check reaches the route's
+ * error boundary so it can be retried without redirecting to sign-in.
  */
 export const getSession = cache(async (): Promise<Session | null> => {
 	/* Bail out of static prerendering before touching auth or the database.
@@ -365,18 +315,7 @@ export const getSession = cache(async (): Promise<Session | null> => {
 	 * missing secret throws a warning and the session read hangs in Cloud Build
 	 * where there's no database. */
 	await connection();
-	try {
-		const auth = await getAuth();
-		const session =
-			(await auth.api.getSession({ headers: await headers() })) ?? null;
-		if (!session) return null;
-		if (!(await sessionUserIsActive(session))) return null;
-		identifySentryUser(session);
-		return session;
-	} catch (error) {
-		if (sessionWasRefused(error)) return null;
-		throw error;
-	}
+	return readSessionFromHeaders(await headers());
 });
 
 /**
@@ -439,9 +378,8 @@ export async function requireAuth(): Promise<Session> {
  *
  * Reads the auth user's `role` directly from `auth_user` to bypass the
  * 5-minute session cookie cache, ensuring demotions take effect immediately.
- * If admin access was revoked, the session is deleted from Postgres (live
- * revocation) and the user is redirected to the landing page. Stale auth
- * cookies become harmless — the next `getSession()` returns null.
+ * A stale administrator session also gets a best-effort sign-out. Denial
+ * does not depend on the sign-out succeeding.
  */
 export async function requireAdminAccess(): Promise<Session> {
 	const session = await requireAuth();
@@ -456,10 +394,10 @@ export async function requireAdminAccess(): Promise<Session> {
 	 * so admin demotions take effect on the next page load, not after the
 	 * 5-minute cache window. */
 	if (!(await readsFreshAsAdmin(session.user.id))) {
-		/* Live revocation — sign out clears the session row and wipes auth
-		 * cookies so stale role data can't linger. */
-		const auth = await getAuth();
-		await auth.api.signOut({ headers: await headers() });
+		if (session.user.role === "admin") {
+			const auth = await getAuth();
+			await auth.api.signOut({ headers: await headers() }).catch(() => {});
+		}
 		redirect("/");
 	}
 	return session;
@@ -471,8 +409,7 @@ export async function requireAdminAccess(): Promise<Session> {
  * Bump `lastActiveAt` on `auth_user`. The request owns this write through
  * completion; a failed activity update is logged without denying access.
  *
- * Logs at WARN (Cloud-Logging-only, NOT mirrored to Sentry) for the same reason
- * `sessionUserIsActive` does: this runs on EVERY authenticated request, so a
+ * Logs at WARN (Cloud Logging only). This runs on every authenticated request, so a
  * Postgres slowdown / pool-saturation window would otherwise emit one Sentry
  * event per request and bury real errors. A lost activity timestamp is benign.
  */

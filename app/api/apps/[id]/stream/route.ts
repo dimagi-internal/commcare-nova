@@ -11,10 +11,10 @@
  * the poke carries no data, so no notification content is ever lost; a missed
  * poke degrades to the next poke or the reconnect catch-up, never to lost data.
  *
- * Connect-time authorization checks app membership (the user must have access).
+ * Connect-time authorization checks the live session and app membership.
  * A ~10 s cadence re-checks the session plus the current Project/role/canEdit
  * tuple; a confirmed view loss revokes, while an authorized tuple change reloads.
- * Ban/deletion is a separate `isUserActive` signal. A transient backend blip
+ * The session check covers bans and deletions. A transient backend error
  * skips the tick.
  *
  * The 60-minute Cloud Run request cap surfaces as a transparent EventSource
@@ -79,7 +79,10 @@ import { sql } from "kysely";
 import { greatestFoldBaselineSeq } from "@/lib/agent/change-set/baseLoader";
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import {
+	authorizeStreamReplay,
+	streamSessionIsCurrent,
+} from "@/lib/auth/streamSession";
 import { requireSession } from "@/lib/auth-utils";
 import type { AppStatusFrame } from "@/lib/collab/appStatusFrame";
 import { lookupManifestFrameSchema } from "@/lib/collab/lookupManifestFrame";
@@ -90,11 +93,11 @@ import {
 import type { PreviewTargetFactsFrame } from "@/lib/collab/previewTargetFactsFrame";
 import type { ReloadFrame } from "@/lib/collab/reloadFrame";
 import type { RevocationReason } from "@/lib/collab/revocationFrame";
-import { isUserActive } from "@/lib/db/api-keys";
 import {
 	AppAccessError,
 	publishedQuestionsForStream,
 	reauthorizeStreamScope,
+	resolveAppScopeInTransaction,
 	type TransactionalAppScope,
 } from "@/lib/db/appAccess";
 import { readAppChangeStreamRowsSince } from "@/lib/db/appChangeStream";
@@ -210,7 +213,9 @@ export async function GET(
 
 		/* Re-authorize app membership. An `AppAccessError` retains the route's
 		 * IDOR-safe 404 if the user lacks access. */
-		const scope = await reauthorizeStreamScope(appId, userId);
+		const scope = await authorizeStreamReplay(session, (tx) =>
+			resolveAppScopeInTransaction(tx, appId, userId, "view"),
+		);
 
 		return openStream({
 			session,
@@ -801,18 +806,6 @@ function openStream(args: {
 								revokeAndClose("session-revoked");
 								return;
 							}
-
-							/* Confirmed ban/deletion. `isUserActive` throws on a DB fault, so a
-							 * throw is transient → skip (do not revoke). */
-							try {
-								if (!(await isUserActive(userId))) {
-									revokeAndClose("account-inactive");
-									return;
-								}
-							} catch {
-								return; // transient: leave the stream open, re-check next tick
-							}
-							if (closed) return;
 
 							/* Confirmed view loss revokes. An authorized Project, role, or edit-
 							 * capability change instead reloads through the snapshot handoff. */

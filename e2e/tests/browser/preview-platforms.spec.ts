@@ -24,6 +24,13 @@ import {
 } from "../../lib/previewPlatformScenarios";
 import { PLATFORM_IDS } from "../../lib/previewPlatformsFixture";
 
+declare global {
+	interface Window {
+		__startedMedia: HTMLMediaElement[];
+		speechCalls: string[];
+	}
+}
+
 /**
  * Preview plays one platform at a time: one test per browser scenario the
  * cell table (`lib/preview/__tests__/platformCells.ts`) names, each running
@@ -66,6 +73,17 @@ function openPlatformsPeer(browserDefines?: Readonly<Record<string, string>>) {
 			"@/lib/deployment/actions": boundary,
 			"@/lib/doc/platformChangePreflight": boundary,
 			"@/lib/preview/app-tests/actions": boundary,
+			"@/components/builder/app-setup/AppSetupWorkspace": boundary,
+			"@/components/builder/case-operations/CaseOperationDetailCanvas":
+				boundary,
+			"@/components/builder/case-operations/CaseOperationsCanvas": boundary,
+			"@/components/builder/conditions/DisplayConditionCanvas": boundary,
+			"@/components/builder/data-review/DataReviewScreen": boundary,
+			"@/components/builder/form-links/FormLinkDetailCanvas": boundary,
+			"@/components/builder/form-links/FormLinksCanvas": boundary,
+			"@/components/builder/project-data/ProjectDataWorkspace": boundary,
+			"@/components/builder/case-list-config/CaseListConfigWorkspace": boundary,
+			"@/components/preview/screens/CaseListScreen": boundary,
 		},
 		browserDefines,
 	);
@@ -958,10 +976,7 @@ const PREVIEW_PLATFORM_CHECKS: Readonly<
 				},
 			});
 		});
-		const speech = () =>
-			page.evaluate(
-				() => (window as unknown as { speechCalls: string[] }).speechCalls,
-			);
+		const speech = () => page.evaluate(() => window.speechCalls);
 		await openScenario(page, "label-texts-android");
 		await expect(
 			page.getByText("Full name of the person", { exact: true }),
@@ -979,6 +994,21 @@ const PREVIEW_PLATFORM_CHECKS: Readonly<
 		await expect
 			.poll(speech)
 			.toEqual(["cancel", "speak:Say the full name", "cancel"]);
+		await page.evaluate(() => window.previewPlatforms.setPlatform("android"));
+		await page.getByRole("button", { name: /^Read aloud/ }).click();
+		expect(
+			await page.evaluate(() => {
+				window.previewPlatforms.revoke();
+				return window.speechCalls;
+			}),
+		).toEqual([
+			"cancel",
+			"speak:Say the full name",
+			"cancel",
+			"cancel",
+			"speak:Say the full name",
+			"cancel",
+		]);
 	},
 	async "label-markdown-android"(page) {
 		await openScenario(page, "label-markdown-android");
@@ -1009,14 +1039,14 @@ const PREVIEW_PLATFORM_CHECKS: Readonly<
 		).toBe(false);
 	},
 	async "menu-grid-android"(page) {
-		/* Every element the page plays, kept so the test can read it after the
-		 * screen that started it has gone. */
+		/* Keep each real player across navigation. Loop the one-second WAV
+		 * so the test owns the end of playback even on a slow machine. */
 		await page.addInitScript(() => {
-			const started: HTMLMediaElement[] = [];
-			Object.assign(window, { __startedMedia: started });
+			window.__startedMedia = [];
 			const play = HTMLMediaElement.prototype.play;
 			HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
-				started.push(this);
+				this.loop = true;
+				window.__startedMedia.push(this);
 				return play.call(this);
 			};
 		});
@@ -1024,35 +1054,68 @@ const PREVIEW_PLATFORM_CHECKS: Readonly<
 		const grid = page.locator('[data-menu-layout="grid"]');
 		const tile = grid.getByRole("button", { name: /^Visits/ });
 		await expect(grid.locator("audio")).toHaveAccessibleName("Visits");
-		const heard = () =>
-			page.evaluate(() =>
-				(
-					(window as unknown as { __startedMedia: HTMLMediaElement[] })
-						.__startedMedia ?? []
-				).some(
-					// A player taken out of the page is paused there; one that
-					// keeps playing is still going or has reached its end.
-					(el) => el.played.length > 0 && (!el.paused || el.ended),
-				),
+		const playing = () =>
+			page.evaluate(
+				() =>
+					window.__startedMedia.filter(
+						(el) => el.played.length > 0 && !el.paused,
+					).length,
 			);
-		await tile.hover();
-		await page.mouse.down();
-		try {
-			await expect.poll(heard).toBe(true);
-			// The hold alone opens nothing.
-			expect(page.url()).not.toContain(PLATFORM_IDS.module);
-		} finally {
-			await page.mouse.up();
-		}
-		/* Android delivers the tap when the worker lets go of a tile it held,
-		 * so the menu opens while its label keeps playing. This page mounts
-		 * Home alone, so the opening shows as the builder's location moving
-		 * to the menu. */
-		await expect.poll(() => page.url()).toContain(PLATFORM_IDS.module);
-		expect(await heard()).toBe(true);
+		const holdAndOpen = async (count: number) => {
+			await tile.hover();
+			await page.mouse.down();
+			try {
+				await expect.poll(playing).toBe(count);
+				// The hold alone opens nothing.
+				expect(page.url()).not.toContain(PLATFORM_IDS.module);
+			} finally {
+				await page.mouse.up();
+			}
+			await expect(
+				page.getByRole("button", { name: "Visit", exact: true }),
+			).toBeVisible();
+			expect(page.url()).toContain(PLATFORM_IDS.module);
+			expect(await playing()).toBe(count);
+		};
+		await holdAndOpen(1);
 		expect(
 			run.mediaRequests.some((path) => path.includes(PLATFORM_IDS.menuSound)),
 		).toBe(true);
+		await page.evaluate(() => window.previewPlatforms.restartPreview());
+		await expect.poll(playing).toBe(0);
+		await page.goBack();
+		await holdAndOpen(1);
+		await page.goBack();
+		await holdAndOpen(2);
+		// Observe the very same stack as revocation, before React can remove
+		// the screen. Both copies and the one from the prior run must be empty.
+		const retired = await page.evaluate(() => {
+			window.previewPlatforms.revoke();
+			return window.__startedMedia.map((el) => ({
+				paused: el.paused,
+				src: el.getAttribute("src"),
+				ready: el.readyState,
+			}));
+		});
+		expect(retired).toEqual(
+			Array(3).fill({ paused: true, src: null, ready: 0 }),
+		);
+		// With no remaining source, resource selection ends at NETWORK_EMPTY.
+		// currentSrc can still name the last URL even with no playable data.
+		await expect
+			.poll(() =>
+				page.evaluate(() =>
+					window.__startedMedia.map((el) => ({
+						empty: el.networkState === HTMLMediaElement.NETWORK_EMPTY,
+						buffered: el.buffered.length,
+						source: el.getAttribute("src"),
+						paused: el.paused,
+					})),
+				),
+			)
+			.toEqual(
+				Array(3).fill({ empty: true, buffered: 0, source: null, paused: true }),
+			);
 	},
 	async "logo-android"(page) {
 		const run = await openScenario(page, "logo-android");

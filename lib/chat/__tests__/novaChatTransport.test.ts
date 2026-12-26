@@ -2,6 +2,7 @@ import { Chat } from "@ai-sdk/react";
 import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import { testMediaAssetId } from "@/__tests__/helpers/uuid";
+import { chatRequestIsRedrive } from "@/components/chat/chatLifecycle";
 import type { NovaUIMessage } from "../attachmentRefs";
 import { type InputRound, inputRoundSchema } from "../inputRound";
 import { createInputRoundContinuation } from "../inputRoundContinuation";
@@ -42,23 +43,28 @@ const messages: UIMessage[] = [
 	},
 ];
 
+const sseHeaders = {
+	"content-type": "text/event-stream",
+	"x-vercel-ai-ui-message-stream": "v1",
+	"x-workflow-run-id": "stream",
+};
 function sse(parts: unknown[]) {
 	return new Response(
 		parts.map((part) => `data: ${JSON.stringify(part)}\n\n`).join("") +
 			"data: [DONE]\n\n",
 		{
-			headers: {
-				"content-type": "text/event-stream",
-				"x-vercel-ai-ui-message-stream": "v1",
-				"x-workflow-run-id": "stream",
-			},
+			headers: sseHeaders,
 		},
 	);
 }
 
 describe("continuation through Nova's installed SDK transport", () => {
 	it("does not recursively POST an answered card after a successful unframed reply", async () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			runId: "run",
+			holderNonce: "private",
+			inputRound: round,
+		});
 		const requests: unknown[] = [];
 		const transport = new NovaChatTransport<UIMessage>(
 			{
@@ -77,7 +83,7 @@ describe("continuation through Nova's installed SDK transport", () => {
 					]);
 				},
 				prepareSendMessagesRequest: ({ messages }) => ({
-					body: { messages, inputRoundId: continuation.round?.id },
+					body: { messages, ...continuation.requestIdentity },
 				}),
 			},
 			() => chat.messages,
@@ -107,7 +113,11 @@ describe("continuation through Nova's installed SDK transport", () => {
 	});
 
 	it("consumes authority through transient data even when text has no step boundaries", async () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			runId: "run",
+			holderNonce: "private",
+			inputRound: round,
+		});
 		let calls = 0;
 		const transport = new NovaChatTransport<UIMessage>(
 			{
@@ -296,3 +306,224 @@ it.each(["http", "stream", "resume"])(
 		}
 	},
 );
+
+it("restores a saved question and its earlier steps on the same Chat after a cold replay", async () => {
+	const continuation = createInputRoundContinuation({});
+	const saved: UIMessage[] = [
+		{
+			id: "assistant",
+			role: "assistant",
+			parts: [
+				{ type: "step-start" },
+				{ type: "text", text: "Saved context" },
+				{ type: "step-start" },
+				{
+					type: "tool-askQuestions",
+					toolCallId: "ask",
+					state: "input-available",
+					input: {
+						header: "Team",
+						questions: [{ question: "Who?", options: [] }],
+					},
+				},
+			],
+		},
+	];
+	const activation = continuation.activationId;
+	const transport = new NovaChatTransport<UIMessage>(
+		{
+			fetch: async () =>
+				sse([
+					{ type: "data-seed-steps", data: { steps: 1 }, transient: true },
+					{ type: "data-run-id", data: { runId: "live" }, transient: true },
+					{
+						type: "data-holder-nonce",
+						data: { holderNonce: "private" },
+						transient: true,
+					},
+					{ type: "start", messageId: "assistant" },
+					{ type: "start-step" },
+					{
+						type: "tool-input-available",
+						toolCallId: "ask",
+						toolName: "askQuestions",
+						input: {},
+					},
+					{ type: "finish-step" },
+					{ type: "data-input-round", data: { round }, transient: true },
+					{ type: "finish" },
+				]),
+		},
+		() => chat.messages,
+	);
+	const chat: Chat<UIMessage> = new Chat<UIMessage>({
+		id: "thread",
+		messages: structuredClone(saved),
+		transport,
+		onData: ({ type, data }) => {
+			const value = data as Record<string, unknown>;
+			if (type === "data-run-id") continuation.beginRun(value.runId as string);
+			if (type === "data-holder-nonce")
+				continuation.receiveHolder(value.holderNonce as string);
+			if (type === "data-input-round")
+				continuation.adopt(inputRoundSchema.parse(value.round));
+		},
+	});
+	try {
+		continuation.markResuming();
+		await chat.resumeStream();
+		expect(chat.error).toBeUndefined();
+		expect(continuation.takeResumeHeal(chat.status)).toBe(true);
+		const restored = continuation.reconcileReplay(
+			{
+				run_id: "live",
+				holder_nonce: "private",
+				input_round: round,
+				messages: saved,
+			},
+			chat.messages,
+		);
+		if (!restored) throw new Error("Expected the same invitation");
+		chat.messages = restored;
+		expect(chat.messages).toEqual(saved);
+		expect(continuation.activationId).toBe(activation);
+		await chat.addToolOutput({
+			tool: "askQuestions",
+			toolCallId: "ask",
+			output: { "0": "Nurses" },
+		});
+		expect(continuation.claimAutomatic(chat.messages)).toBe(true);
+	} finally {
+		await chat.stop();
+	}
+});
+
+it("sends a last answer clicked before renewal finishes without reusing recovery flags", async () => {
+	const checkpoint = { kind: "questions" as const, id: "c".repeat(64) };
+	const continuation = createInputRoundContinuation({
+		expiredBuildPause: checkpoint,
+	});
+	const requests: Record<string, unknown>[] = [];
+	const receivedBodies: unknown[] = [];
+	const heals: boolean[] = [];
+	const release = Promise.withResolvers<void>();
+	const transport = new NovaChatTransport<UIMessage>(
+		{
+			fetch: async (_url, init) => {
+				requests.push(JSON.parse(String(init?.body)));
+				if (requests.length > 1) return sse([{ type: "finish" }]);
+				const frames = [
+					{ type: "data-run-id", data: { runId: "renewed" }, transient: true },
+					{
+						type: "data-holder-nonce",
+						data: { holderNonce: "private" },
+						transient: true,
+					},
+					{ type: "data-input-round", data: { round }, transient: true },
+				];
+				const encode = (text: string) => new TextEncoder().encode(text);
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						async start(controller) {
+							controller.enqueue(
+								encode(
+									frames
+										.map((part) => `data: ${JSON.stringify(part)}\n\n`)
+										.join(""),
+								),
+							);
+							await release.promise;
+							controller.enqueue(
+								encode('data: {"type":"finish"}\n\ndata: [DONE]\n\n'),
+							);
+							controller.close();
+						},
+					}),
+					{ headers: sseHeaders },
+				);
+			},
+			prepareSendMessagesRequest: ({ messages, trigger, body }) => {
+				receivedBodies.push(body);
+				const redrive = chatRequestIsRedrive(trigger, body, continuation);
+				continuation.markSubmitted(redrive);
+				return {
+					body: {
+						messages,
+						...continuation.requestIdentity,
+						...(redrive ? { redrive: true } : {}),
+					},
+				};
+			},
+		},
+		() => chat.messages,
+	);
+	const chat: Chat<UIMessage> = new Chat<UIMessage>({
+		id: "thread",
+		messages: [
+			{
+				id: "assistant",
+				role: "assistant",
+				parts: [
+					{
+						type: "tool-askQuestions",
+						toolCallId: "ask",
+						state: "input-available",
+						input: {
+							header: "Team",
+							questions: [{ question: "Who?", options: [] }],
+						},
+					},
+				],
+			},
+		],
+		transport,
+		onFinish: () => {
+			heals.push(continuation.takeResumeHeal(chat.status));
+		},
+		onData: ({ type, data }) => {
+			const value = data as Record<string, unknown>;
+			if (type === "data-run-id") continuation.beginRun(value.runId as string);
+			if (type === "data-holder-nonce")
+				continuation.receiveHolder(value.holderNonce as string);
+			if (type === "data-input-round")
+				continuation.adopt(inputRoundSchema.parse(value.round));
+		},
+		sendAutomaticallyWhen: ({ messages }) =>
+			continuation.claimAutomatic(messages),
+	});
+	const send = chat.sendMessage(undefined, { body: { redrive: true } });
+	let readHeldDuringAnswer: () => boolean;
+	try {
+		await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
+		readHeldDuringAnswer = continuation.guardTranscriptRead();
+		await chat.addToolOutput({
+			tool: "askQuestions",
+			toolCallId: "ask",
+			output: { "0": "Nurses" },
+		});
+		expect(requests).toHaveLength(1);
+		expect(readHeldDuringAnswer()).toBe(true);
+	} finally {
+		release.resolve();
+		try {
+			await send;
+		} finally {
+			await chat.stop();
+		}
+	}
+	expect(chat.error).toBeUndefined();
+	expect(heals).toEqual([false, false]);
+	expect(readHeldDuringAnswer()).toBe(false);
+	expect(requests).toHaveLength(2);
+	expect(receivedBodies[1]).toEqual({ redrive: true });
+	expect(requests[0]).toMatchObject({
+		expiredBuildPauseId: checkpoint.id,
+		redrive: true,
+	});
+	expect(requests[1]).toEqual({
+		runId: "renewed",
+		holderNonce: "private",
+		inputRoundId: round.id,
+		messages,
+	});
+});

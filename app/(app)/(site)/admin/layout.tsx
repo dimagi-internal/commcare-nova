@@ -1,16 +1,16 @@
 /**
  * Admin layout: admin gate for the entire /admin/* tree.
  *
- * The global header is rendered by the root layout. This layout only
- * enforces admin access: non-admins are redirected before any HTML is sent.
+ * Check the shell on entry. Each streamed read also checks access, since
+ * a navigation within /admin can reuse this layout.
  */
-import { requireAdminAccess } from "@/lib/auth-utils";
+import { adminPageQueries } from "@/lib/db/admin";
 
 export default async function AdminLayout({
 	children,
 }: {
 	children: React.ReactNode;
 }) {
-	await requireAdminAccess();
+	await adminPageQueries();
 	return children;
 }

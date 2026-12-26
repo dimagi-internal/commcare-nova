@@ -24,6 +24,7 @@ import type { GenerationTarget } from "@/lib/db/generationTargets";
 import type {
 	DesignBuildCostPhase,
 	DurableUsageIdentity,
+	LLMCallUsage,
 } from "@/lib/db/usage";
 import { strictStructuredSchema } from "./strictStructuredOutput";
 import {
@@ -51,12 +52,7 @@ export interface StructuredModelRunArgs<T> {
  *  tokens accrue, the step counter does not move). */
 export interface SubGenerationUsageMeter {
 	track(
-		usage: {
-			inputTokens: number;
-			outputTokens: number;
-			cacheReadTokens?: number;
-			cacheWriteTokens?: number;
-		},
+		usage: LLMCallUsage,
 		opts?: {
 			step?: boolean;
 			model?: string;
@@ -65,12 +61,7 @@ export interface SubGenerationUsageMeter {
 	): void;
 	trackDurable?(
 		identity: DurableUsageIdentity,
-		usage: {
-			inputTokens: number;
-			outputTokens: number;
-			cacheReadTokens?: number;
-			cacheWriteTokens?: number;
-		},
+		usage: LLMCallUsage,
 		opts?: {
 			step?: boolean;
 			model?: string;
@@ -117,7 +108,7 @@ export async function runStructuredWith<T>(
 	args: StructuredModelRunArgs<T>,
 	track: (usage: LanguageModelUsage) => void,
 ): Promise<SubGenerationObjectResult<T>> {
-	const result = await streamObjectWith<T>({
+	return streamObjectWith<T>({
 		model,
 		system: args.system,
 		schema: strictStructuredSchema(args.schema),
@@ -128,13 +119,20 @@ export async function runStructuredWith<T>(
 		providerOptions: args.providerOptions,
 		abortSignal: args.signal,
 		onProgress: args.onProgress,
+		onUsage: track,
 	});
-	if (result.usage) track(result.usage);
-	return result;
 }
 
-/** Translate an AI SDK usage report into the meter's shape — shared by both
- *  implementations so cache token details never silently drop. */
+/** Normalize every SDK usage receipt, including cache discounts and writes. */
+export function subGenerationTokens(usage: LanguageModelUsage): LLMCallUsage {
+	return {
+		inputTokens: usage.inputTokens ?? 0,
+		outputTokens: usage.outputTokens ?? 0,
+		cacheReadTokens: usage.inputTokenDetails?.cacheReadTokens,
+		cacheWriteTokens: usage.inputTokenDetails?.cacheWriteTokens,
+	};
+}
+
 export function meterSubGenerationUsage(
 	meter: SubGenerationUsageMeter,
 	usage: LanguageModelUsage,
@@ -144,15 +142,7 @@ export function meterSubGenerationUsage(
 		phase?: DesignBuildCostPhase;
 	} = {},
 ): void {
-	meter.track(
-		{
-			inputTokens: usage.inputTokens ?? 0,
-			outputTokens: usage.outputTokens ?? 0,
-			cacheReadTokens: usage.inputTokenDetails?.cacheReadTokens,
-			cacheWriteTokens: usage.inputTokenDetails?.cacheWriteTokens,
-		},
-		opts,
-	);
+	meter.track(subGenerationTokens(usage), opts);
 }
 
 /** Meter a persisted provider response under its exact context/step identity.
@@ -169,12 +159,7 @@ export function meterDurableSubGenerationUsage(
 		phase?: DesignBuildCostPhase;
 	} = {},
 ): void {
-	const normalized = {
-		inputTokens: usage.inputTokens ?? 0,
-		outputTokens: usage.outputTokens ?? 0,
-		cacheReadTokens: usage.inputTokenDetails?.cacheReadTokens,
-		cacheWriteTokens: usage.inputTokenDetails?.cacheWriteTokens,
-	};
+	const normalized = subGenerationTokens(usage);
 	if (meter.trackDurable !== undefined) {
 		meter.trackDurable(identity, normalized, opts);
 		return;

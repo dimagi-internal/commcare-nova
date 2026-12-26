@@ -32,6 +32,7 @@ import {
 	readOrchestrationHead,
 } from "@/lib/agent/build/orchestratorState";
 import { authoringStage } from "@/lib/agent/build/progress";
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import {
 	type AdmittedSources,
 	admitIncomingSources,
@@ -39,19 +40,14 @@ import {
 } from "@/lib/agent/incomingSources";
 import { EDIT_TURN_LIMIT_MESSAGE } from "@/lib/agent/solutionsArchitect";
 import { productionSourceMaterialDeps } from "@/lib/agent/sources.server";
-import { CHAT_REQUEST_MAX_BYTES, declaredBodyTooLarge } from "@/lib/apiError";
+import { ApiError, CHAT_REQUEST_MAX_BYTES, readJsonBody } from "@/lib/apiError";
 import { resolveOpenAIKey } from "@/lib/auth-utils";
-import { withSchemaContext } from "@/lib/case-store";
 import { ThreadAttachmentUnavailableError } from "@/lib/chat/attachmentErrors";
 import { isOpenAICompactionChunk } from "@/lib/chat/compaction";
 import { DurableStreamWriter } from "@/lib/chat/durableStreamWriter";
 import { SEED_STEPS_CHUNK_TYPE } from "@/lib/chat/hydratedStepFilter";
 import type { InputRound } from "@/lib/chat/inputRound";
 import { MAX_CHAT_MESSAGE_CHARS } from "@/lib/chat/limits";
-import {
-	type IncomingSourceReference,
-	incomingSourceReferences,
-} from "@/lib/chat/sourceAdmission";
 import { CHAT_STREAM_HEADERS } from "@/lib/chat/streamHeaders";
 import { createOpenPartTracker } from "@/lib/chat/streamPartClosure";
 import { commitThreadInputPause } from "@/lib/chat/threadInputRounds";
@@ -90,28 +86,28 @@ import {
 import {
 	claimAndReserveDesignSessionRun,
 	createAndClaimDesignSessionRun,
-	type DesignSessionDoc,
 	DesignSessionStateError,
 	failAndRefundDesignSessionRun,
 	loadDesignSession,
 	loadMaterializedSessionForApp,
 	reacquireDesignSessionLease,
 } from "@/lib/db/designSessions";
+import { currentGenerationHolderTarget } from "@/lib/db/generationTargetScope";
 import type { GenerationTarget } from "@/lib/db/generationTargets";
 import { materializeCaseStoreSchemas } from "@/lib/db/materializeCaseStoreSchemas";
 import { pruneChatStreamChunks } from "@/lib/db/streamChunks";
 import { loadThreadRetainedSources } from "@/lib/db/threadSources";
 import {
+	authorizeChatTurn,
+	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	clawBackThreadResponse,
 	consumeInputRoundInTransaction,
 	InputRoundRejectedError,
 	loadThreadSelectedSources,
-	loadThreadSourceMessages,
 	mergeThreadTurnMessages,
 	persistResponseSnapshot,
-	resolveThreadStream,
 	selectThreadSource,
 	upsertThreadTurn,
 } from "@/lib/db/threads";
@@ -158,13 +154,16 @@ const LEGACY_BUILD_REPAIR_MESSAGE =
 
 /** Resolve an app-target BUILD turn's orchestration scope: the bound
  * materialized design session, or null for a legacy pre-pipeline row. */
-async function resolveBoundBuildSession(appId: string): Promise<{
+async function resolveBoundBuildSession(
+	appId: string,
+	expectedProjectId: string,
+): Promise<{
 	designSessionId: string;
 	proposedAppId: string;
 	materialized: true;
 } | null> {
 	const bound = await loadMaterializedSessionForApp(appId);
-	return bound === null
+	return bound === null || bound.project_id !== expectedProjectId
 		? null
 		: { designSessionId: bound.id, proposedAppId: appId, materialized: true };
 }
@@ -172,15 +171,13 @@ async function resolveBoundBuildSession(appId: string): Promise<{
 // ── Route Handler ──────────────────────────────────────────────────────
 
 export async function POST(req: Request) {
-	// Bound the UNauthenticated parse ahead of `resolveOpenAIKey` below. The
-	// cap is generous enough for the largest real request (blueprint + bounded
-	// message history); the message/attachment/text limits stay as the secondary,
-	// post-parse controls. Enforced on BOTH the declared size (cheap, pre-buffer)
-	// AND the actual byte length: a chunked request omits Content-Length, so the
-	// declared-size check alone would wave a headerless stream into the full
-	// parse. Buffering is bounded by Cloud Run's ~32 MB inbound limit.
-	const tooLarge = () =>
-		Response.json(
+	// Bound both declared and streamed bytes before parsing anonymous input.
+	let body: unknown;
+	try {
+		body = await readJsonBody(req, CHAT_REQUEST_MAX_BYTES);
+	} catch (error) {
+		if (!(error instanceof ApiError && error.status === 413)) throw error;
+		return Response.json(
 			{
 				error:
 					"That request is too large to process. Start a fresh conversation, the history has grown past what one request can send.",
@@ -188,15 +185,8 @@ export async function POST(req: Request) {
 			},
 			{ status: 413 },
 		);
-	if (declaredBodyTooLarge(req, CHAT_REQUEST_MAX_BYTES)) return tooLarge();
-	const rawBody = await req.arrayBuffer();
-	if (rawBody.byteLength > CHAT_REQUEST_MAX_BYTES) return tooLarge();
-	let body: { messages?: unknown; [k: string]: unknown };
-	try {
-		body = JSON.parse(new TextDecoder().decode(rawBody));
-	} catch {
-		// Malformed-but-within-cap JSON: a clean 4xx, not an opaque 500 (matches
-		// the structured 413 above and the 400s below).
+	}
+	if (body === null || typeof body !== "object" || !("messages" in body)) {
 		return Response.json(
 			{ error: "Invalid request body", type: "invalid_request" },
 			{ status: 400 },
@@ -223,6 +213,26 @@ export async function POST(req: Request) {
 		return new Response(JSON.stringify({ error: "Invalid request body" }), {
 			status: 400,
 		});
+	}
+	// The SDK may forward the preceding request's body when an answer
+	// arrives during streaming. An answer always uses its live invitation.
+	const answering = parsed.data.inputRoundId !== undefined;
+	const expiredBuildPauseId = answering
+		? undefined
+		: parsed.data.expiredBuildPauseId;
+	const redrive = !answering && parsed.data.redrive === true;
+	if (
+		expiredBuildPauseId !== undefined &&
+		(!parsed.data.threadId ||
+			(!parsed.data.appId && !parsed.data.designSessionId) ||
+			parsed.data.runId !== undefined ||
+			parsed.data.holderNonce !== undefined ||
+			(!redrive && messages.at(-1)?.role !== "user"))
+	) {
+		return Response.json(
+			{ error: "Invalid build recovery request", type: "invalid_request" },
+			{ status: 400 },
+		);
 	}
 	if (
 		parsed.data.inputRoundId !== undefined &&
@@ -296,24 +306,23 @@ export async function POST(req: Request) {
 	 * real mode isn't loaded yet. The authoritative charge is derived from
 	 * the app row's own status once the app is created/loaded (`appReady` /
 	 * `cost` below) and re-checked inside the claim transaction. */
-	/* A typed continuation after waitForInput replaces this actor's paused hold
-	 * inside the locked claim transaction. Do not compare the balance with the
-	 * gross charge first: the transaction refunds the old marker and checks the
-	 * net debit atomically. The raw transcript shape plus the run capability
-	 * keeps this exception narrow; neither is authoritative, so the later claim
-	 * still proves every fact before generation. */
+	/* A chargeable answer to an input round (or a legacy waitForInput)
+	 * replaces this actor's paused hold. Checking gross balance before the
+	 * refund rejects an affordable answer. The locked claim verifies the
+	 * invitation, actor, holder and net debit before any generation. */
 	const replacesPausedHold =
-		parsed.data.redrive !== true &&
+		!redrive &&
 		parsed.data.runId !== undefined &&
 		parsed.data.holderNonce !== undefined &&
 		(parsed.data.appId !== undefined ||
 			parsed.data.designSessionId !== undefined) &&
-		typedMessageResumesDesignWait(messages);
+		(parsed.data.inputRoundId !== undefined ||
+			typedMessageResumesDesignWait(messages));
 	const { chargeable, preflightCost } = creditGateDecision({
 		rawMessages: messages,
 		existingApp: parsed.data.appId !== undefined,
 		replacesPausedHold,
-		redrive: parsed.data.redrive,
+		redrive,
 	});
 	/* A holder nonce is a per-CLAIM capability, never thread attribution. A
 	 * chargeable instruction/redrive always gets a fresh server value even if a
@@ -356,7 +365,9 @@ export async function POST(req: Request) {
 			);
 		}
 
-		if (chargeable && preflightCost > 0) {
+		// Check a retired checkpoint under the claim lock before considering
+		// another charge. A stale tab may have spent the balance in its winner.
+		if (chargeable && preflightCost > 0 && !expiredBuildPauseId) {
 			const balance = await getCurrentCreditBalance(userId);
 			if (balance < preflightCost) {
 				return Response.json(
@@ -389,107 +400,51 @@ export async function POST(req: Request) {
 	 * persistence so failure paths below can still surface it if needed. */
 	const effectiveRunId = chatRunIdSchema.parse(runId ?? crypto.randomUUID());
 
-	/* A pre-app design session is owner-private even inside a shared Project.
-	 * Resolve and authorize a presented session BEFORE consulting any thread
-	 * identity: otherwise the thread target/run guards become an oracle that
-	 * distinguishes another owner's private session from an ordinary miss.
-	 * The admitted row and role are reused below, so one request never reasons
-	 * from two different session snapshots. */
-	let presentedDesignSession: DesignSessionDoc | undefined;
-	let presentedDesignSessionRole: string | undefined;
+	// Authorize exactly one conversation target before returning activity or
+	// consulting a previous attachment. A bound design also proves its app.
 	const presentedSessionId = parsed.data.designSessionId;
-	if (presentedSessionId !== undefined) {
-		let session: DesignSessionDoc | null;
-		try {
-			session = await loadDesignSession(presentedSessionId);
-		} catch (err) {
-			log.error("[chat] design-session read failed", err);
-			return Response.json(
-				{
-					error: "Couldn't load this design. Please try again shortly.",
-					type: "internal",
-				},
-				{ status: 503 },
-			);
-		}
-		if (
-			session === null ||
-			(session.app_id === null && session.owner_user_id !== userId)
-		) {
-			return Response.json(
-				{ error: "App not found", type: "not_found" },
-				{ status: 404 },
-			);
-		}
-		try {
-			const access = await resolveProjectAccess(
-				userId,
-				session.project_id,
-				"edit",
-			);
-			presentedDesignSession = session;
-			presentedDesignSessionRole = access.role;
-		} catch (err) {
+	const authorizeConversation = () =>
+		authorizeChatTurn({
+			actorUserId: userId,
+			mayStartThread:
+				chargeable &&
+				parsed.data.inputRoundId === undefined &&
+				!expiredBuildPauseId,
+			designSessionId: presentedSessionId,
+			appId: parsed.data.appId,
+			threadId,
+			messages,
+		}).catch((err: unknown) => {
 			if (err instanceof AppAccessError) {
 				return Response.json(
 					{ error: "App not found", type: "not_found" },
 					{ status: 404 },
 				);
 			}
-			throw err;
-		}
-	}
-
-	/* Thread-identity guard: BEFORE any persistence work (a rejection here
-	 * must not mint an orphan session). `threadId` is client-minted, so an id
-	 * that already exists must belong to THIS turn's target: an app-target
-	 * turn's thread must name that app, a design turn's thread must name that
-	 * session — and a fresh build (neither id) can have no thread yet. The
-	 * write path re-enforces this structurally (`upsertThreadTurn` guards the
-	 * target); this read just turns the failure into a clean 400. Fails
-	 * CLOSED on a read error: proceeding unguarded would let the later
-	 * guarded write silently drop the conversation instead. */
-	let existingThread: Awaited<ReturnType<typeof resolveThreadStream>> = null;
-	try {
-		existingThread = await resolveThreadStream(threadId);
-		const threadMatchesTarget =
-			existingThread === null ||
-			(existingThread.target.kind === "app"
-				? existingThread.target.appId === parsed.data.appId
-				: existingThread.target.designSessionId ===
-					parsed.data.designSessionId);
-		if (!threadMatchesTarget) {
+			log.error("[chat] conversation admission failed", err);
 			return Response.json(
 				{
-					error:
-						"That conversation belongs to a different app. Reload the page to pick up the right conversation list.",
-					type: "invalid_request",
+					error: "Couldn't load this conversation. Please try again shortly.",
+					type: "internal",
 				},
-				{ status: 400 },
+				{ status: 503 },
 			);
-		}
-		if (
-			!chargeable &&
-			parsed.data.inputRoundId === undefined &&
-			(existingThread === null || existingThread.runId !== effectiveRunId)
-		) {
-			return Response.json(
-				{
-					error:
-						"This answer round was superseded. Refresh to continue from the current conversation.",
-					type: "invalid_request",
-				},
-				{ status: 400 },
-			);
-		}
-	} catch (err) {
-		log.error("[chat] thread-identity read failed", err);
+		});
+	const admission = await authorizeConversation();
+	if (admission instanceof Response) return admission;
+	const { existingThread, references, scope } = admission;
+	if (
+		!chargeable &&
+		parsed.data.inputRoundId === undefined &&
+		(existingThread === null || existingThread.runId !== effectiveRunId)
+	) {
 		return Response.json(
 			{
-				error: "Couldn't load this conversation. Please try again shortly.",
-				type: "internal",
+				error:
+					"This answer round was superseded. Refresh to continue from the current conversation.",
+				type: "invalid_request",
 			},
-			{ status: 503 },
+			{ status: 400 },
 		);
 	}
 
@@ -515,8 +470,6 @@ export async function POST(req: Request) {
 	};
 
 	let admittedSources: AdmittedSources = new Map();
-	let admittedSourceProject: string | undefined;
-	let references: IncomingSourceReference[] = [];
 	const rejectedSources = (error: Error) => ({
 		code: "source_not_admitted" as const,
 		type: "attachment_unavailable" as const,
@@ -536,20 +489,12 @@ export async function POST(req: Request) {
 	const sourceRejection = async (
 		authorizedProjectId: string,
 	): Promise<Response | null> => {
-		if (admittedSourceProject === authorizedProjectId) return null;
 		try {
-			const previous =
-				existingThread &&
-				messages.some((message) => message.metadata?.attachments?.length)
-					? await loadThreadSourceMessages(existingThread.target, threadId)
-					: [];
-			references = incomingSourceReferences(messages, previous);
 			admittedSources = await admitIncomingSources({
 				references,
 				projectId: authorizedProjectId,
 				signal: req.signal,
 			});
-			admittedSourceProject = authorizedProjectId;
 			return null;
 		} catch (error) {
 			if (error instanceof IncomingSourceUnavailableError) {
@@ -586,28 +531,15 @@ export async function POST(req: Request) {
 		});
 	}
 
-	/*
-	 * Resolve appId for authenticated users. Existing apps already have
-	 * an ID from the client. New builds create a real app row
-	 * (status: 'generating') so log events have an app to live under from the start.
-	 *
-	 * The app doc is created BEFORE the concurrency check so it acts as a
-	 * lock: a second concurrent request will see this row in the in-transaction
-	 * concurrency scan
-	 * and reject. Without this ordering, two simultaneous requests could both
-	 * pass the check before either writes a doc (classic TOCTOU).
-	 */
-	/* A presented design session is the authoritative scope: it knows its own
-	 * app binding (or lack of one), so a stray `appId` beside it is ignored
-	 * rather than raced against the session's state. */
-	let appId =
-		parsed.data.designSessionId !== undefined ? undefined : parsed.data.appId;
+	// A session may bind an app only through its stored materialization.
+	let appId = scope?.appId ?? undefined;
 	/* The design-session scope this turn RUNS THE ORCHESTRATOR under — set for
 	 * a fresh chat build (a session is created + claimed in one gated
 	 * transaction), a presented `designSessionId` continuation still building,
 	 * and an app-target BUILD claim whose app has a bound materialized session
-	 * (a re-drive of an interrupted design build). `materialized` decides
-	 * which authority row the run holds: the session pre-app, the app after.
+	 * (a re-drive of an interrupted design build). `materialized` describes
+	 * admission only. A first save transfers the holder to the app, so a
+	 * pause or failure resolves the current binding after orchestration.
 	 * Undefined for an EDIT turn — including the edit continuation of a
 	 * materialized session's thread, whose lineage rides
 	 * `designLineageSessionId` below instead. */
@@ -619,13 +551,13 @@ export async function POST(req: Request) {
 		  }
 		| undefined;
 	/* The thread-lineage binding: set whenever this turn belongs to a design
-	 * session's conversation — every `designSessionRun` case PLUS the edit
-	 * continuation of a session that already materialized and completed. A
-	 * build thread stays design-session-targeted for its whole life
+	 * session's conversation, including edits after materialization. An app
+	 * thread can also continue a materialized build while addressing the app.
+	 * A session thread stays design-session-targeted for its whole life
 	 * (`lib/db/threads.ts` guards rows by exact target), so the turn's
 	 * generation target derives from THIS binding, not from whether the
 	 * orchestrator runs. */
-	let designLineageSessionId: string | undefined;
+	let designLineageSessionId = presentedSessionId;
 	/* The credit reservation this run booked: set atomically with the claim
 	 * (`claimAndReserveRun` / `createAndClaimDesignSessionRun`) pre-stream on
 	 * the free / first-claim paths, or inside `execute` after the
@@ -681,12 +613,8 @@ export async function POST(req: Request) {
 			(!!presentedHolderNonce &&
 				parsed.data.runId !== undefined &&
 				existingThread !== null);
-		if (!resumesPause || parsed.data.redrive === true) return undefined;
-		if (
-			projectId === undefined ||
-			existingThread === null ||
-			parsed.data.runId === undefined
-		)
+		if (!expiredBuildPauseId && (!resumesPause || redrive)) return undefined;
+		if (projectId === undefined || existingThread === null)
 			throw new Error("Missing continuation identity");
 		const continuationTarget = existingThread.target;
 		const expectedProjectId = projectId;
@@ -697,6 +625,18 @@ export async function POST(req: Request) {
 				tx: import("kysely").Transaction<import("@/lib/db/pg").AppDatabase>,
 			) => {
 				admittedContinuation = null;
+				if (expiredBuildPauseId) {
+					await checkExpiredBuildPauseInTransaction(tx, {
+						target: continuationTarget,
+						actorUserId: userId,
+						threadId,
+						expiredBuildPauseId,
+						redrive,
+						messages,
+					});
+					return;
+				}
+				if (!priorRunId) throw new Error("Missing continuation run");
 				consumeRound = await checkThreadClaimContinuationInTransaction(tx, {
 					target: continuationTarget,
 					threadId,
@@ -713,6 +653,7 @@ export async function POST(req: Request) {
 			) => {
 				const persisted = await upsertThreadTurn(
 					{
+						actorUserId: userId,
 						target: continuationTarget,
 						threadId,
 						runId: effectiveRunId,
@@ -785,122 +726,127 @@ export async function POST(req: Request) {
 		 * concurrency, affordability, reservation, and holder commit together
 		 * or nothing does, so a rejected first turn leaves no orphan. */
 		if (presentedSessionId !== undefined) {
-			const session = presentedDesignSession;
-			if (session === undefined || presentedDesignSessionRole === undefined) {
-				throw new Error(
-					"[chat] compiler invariant: a presented design session was not admitted",
+			if (scope?.state !== "active" || scope.proposedAppId === null) {
+				return Response.json(
+					{ error: "App not found", type: "not_found" },
+					{ status: 404 },
 				);
 			}
-			projectId = session.project_id;
-			projectRole = presentedDesignSessionRole;
-			designLineageSessionId = session.id;
+			projectId = scope.projectId;
+			projectRole = scope.role;
 			const roundRejection = inputRoundRejection();
 			if (roundRejection) return roundRejection;
 			const sourceFailure = await sourceRejection(projectId);
 			if (sourceFailure) return sourceFailure;
-			if (session.state === "materialized" && session.app_id !== null) {
-				/* The design already became an app; this turn continues against
-				 * it (the thread stays session-targeted, the app row is the run
-				 * authority). Falls through to the app admission below. */
-				appId = session.app_id;
-			} else if (session.state !== "active") {
-				return Response.json(
-					{
-						error:
-							"This design was discarded, so it can't continue. Start a new app to build again.",
-						type: "invalid_request",
-					},
-					{ status: 400 },
-				);
-			} else if (session.proposed_app_id === null) {
-				throw new Error(
-					"[chat] compiler invariant: an active build session carries no proposed app id",
-				);
-			} else {
-				designSessionRun = {
-					designSessionId: session.id,
-					proposedAppId: session.proposed_app_id,
-					materialized: false,
-				};
-				cost = chargeable ? chargeAmount(false) : 0;
-				if (chargeable) {
-					try {
-						const claimed = await claimAndReserveDesignSessionRun(
-							session.id,
-							effectiveRunId,
-							userId,
-							cost,
-							projectId,
-							holderNonce,
-							claimContinuation("build"),
+			designSessionRun = {
+				designSessionId: presentedSessionId,
+				proposedAppId: scope.proposedAppId,
+				materialized: false,
+			};
+			cost = chargeable ? chargeAmount(false) : 0;
+			if (chargeable) {
+				try {
+					const claimed = await claimAndReserveDesignSessionRun(
+						presentedSessionId,
+						effectiveRunId,
+						userId,
+						cost,
+						projectId,
+						holderNonce,
+						claimContinuation("build"),
+					);
+					reservation = claimed.reservation;
+					holderNonce = claimed.holderNonce;
+				} catch (err) {
+					if (err instanceof ThreadAttachmentUnavailableError)
+						return Response.json(
+							projectionRejection(err) ?? {
+								error: err.message,
+								type: "attachment_unavailable",
+							},
+							{ status: 409 },
 						);
-						reservation = claimed.reservation;
-						holderNonce = claimed.holderNonce;
-					} catch (err) {
-						if (err instanceof ThreadAttachmentUnavailableError)
+					if (err instanceof InputRoundRejectedError)
+						return Response.json(err.reconciliation, { status: 409 });
+					if (err instanceof RunConflictError) {
+						/* A design session is single-author scope: the conflicting
+						 * holder is this user's own live run in another tab, so a
+						 * pre-stream 429 is honest — nothing to serialize behind. */
+						return Response.json(
+							{
+								error: MESSAGES.generation_in_progress,
+								type: "generation_in_progress",
+							},
+							{ status: 429 },
+						);
+					}
+					if (err instanceof GenerationInProgressError) {
+						return Response.json(
+							{
+								error: MESSAGES.generation_in_progress,
+								type: "generation_in_progress",
+							},
+							{ status: 429 },
+						);
+					}
+					if (err instanceof OutOfCreditsError) {
+						return Response.json(
+							{ error: MESSAGES.out_of_credits, type: "out_of_credits" },
+							{ status: 429 },
+						);
+					}
+					if (
+						expiredBuildPauseId &&
+						err instanceof DesignSessionStateError &&
+						err.reason === "not_active"
+					) {
+						// A competing restart can save the app during file admission.
+						// The session claim then fails before checking the checkpoint.
+						// Reauthorize the same thread on its new authority before sharing activity.
+						const current = await authorizeConversation();
+						if (current instanceof Response) return current;
+						if (
+							current.scope?.state === "materialized" &&
+							current.scope.appId === scope.proposedAppId &&
+							current.scope.projectId === scope.projectId &&
+							current.existingThread
+						) {
 							return Response.json(
-								projectionRejection(err) ?? {
-									error: err.message,
-									type: "attachment_unavailable",
+								{
+									code: "input_round_stale",
+									threadId,
+									inputRound: null,
+									activeStreamId: current.existingThread.activeStreamId,
 								},
 								{ status: 409 },
 							);
-						if (err instanceof InputRoundRejectedError)
-							return Response.json(err.reconciliation, { status: 409 });
-						if (err instanceof RunConflictError) {
-							/* A design session is single-author scope: the conflicting
-							 * holder is this user's own live run in another tab, so a
-							 * pre-stream 429 is honest — nothing to serialize behind. */
-							return Response.json(
-								{
-									error: MESSAGES.generation_in_progress,
-									type: "generation_in_progress",
-								},
-								{ status: 429 },
-							);
 						}
-						if (err instanceof GenerationInProgressError) {
-							return Response.json(
-								{
-									error: MESSAGES.generation_in_progress,
-									type: "generation_in_progress",
-								},
-								{ status: 429 },
-							);
-						}
-						if (err instanceof OutOfCreditsError) {
-							return Response.json(
-								{ error: MESSAGES.out_of_credits, type: "out_of_credits" },
-								{ status: 429 },
-							);
-						}
-						if (
-							err instanceof DesignSessionStateError ||
-							err instanceof AppProjectChangedError ||
-							err instanceof CommitReauthError
-						) {
-							return Response.json(
-								{ error: "App not found", type: "not_found" },
-								{ status: 404 },
-							);
-						}
-						log.error("[chat] design-session claim failed", err);
+					}
+					if (
+						err instanceof DesignSessionStateError ||
+						err instanceof AppProjectChangedError ||
+						err instanceof CommitReauthError
+					) {
 						return Response.json(
-							{
-								error: "Unable to start this run. Please try again shortly.",
-								type: "internal",
-							},
-							{ status: 503 },
+							{ error: "App not found", type: "not_found" },
+							{ status: 404 },
 						);
 					}
-				} else {
-					/* A free answered-question continuation re-acquires the paused
-					 * SESSION holder inside `execute`, exactly like the app path. */
-					resumeMustCheckSupersede = true;
+					log.error("[chat] design-session claim failed", err);
+					return Response.json(
+						{
+							error: "Unable to start this run. Please try again shortly.",
+							type: "internal",
+						},
+						{ status: 503 },
+					);
 				}
+			} else {
+				/* A free answered-question continuation re-acquires the paused
+				 * SESSION holder inside `execute`, exactly like the app path. */
+				resumeMustCheckSupersede = true;
 			}
-		}
-		if (!appId && designSessionRun === undefined) {
+		} else {
 			const expectedProjectId = parsed.data.expectedProjectId;
 			if (expectedProjectId === undefined) {
 				return Response.json(
@@ -1023,6 +969,8 @@ export async function POST(req: Request) {
 				userId,
 				"edit",
 			);
+			if (snapshot.projectId !== scope?.projectId)
+				throw new AppAccessError("not_found");
 			loadedApp = snapshot.app;
 			publishedQuestionIds = snapshot.publishedQuestions;
 			projectId = snapshot.projectId;
@@ -1068,7 +1016,7 @@ export async function POST(req: Request) {
 			 * lifecycle scan (a valid app at rest is `complete`), so the route
 			 * refuses rather than guessing a build method that no longer
 			 * exists. */
-			const bound = await resolveBoundBuildSession(appId);
+			const bound = await resolveBoundBuildSession(appId, projectId);
 			if (bound === null) {
 				return Response.json(
 					{ error: LEGACY_BUILD_REPAIR_MESSAGE, type: "invalid_request" },
@@ -1076,7 +1024,7 @@ export async function POST(req: Request) {
 				);
 			}
 			designSessionRun = bound;
-			designLineageSessionId = bound.designSessionId;
+			if (!existingThread) designLineageSessionId = bound.designSessionId;
 		}
 		/* Deliberately NO second advisory balance read at the derived rate. On
 		 * the direct path the claim transaction's own affordability check
@@ -1149,8 +1097,9 @@ export async function POST(req: Request) {
 									userId,
 									"edit",
 								);
+								if (readmitted.projectId !== projectId)
+									throw new AppAccessError("not_found");
 								loadedApp = readmitted.app;
-								projectId = readmitted.projectId;
 								projectRole = readmitted.role;
 							} catch (readmitErr) {
 								if (readmitErr instanceof AppAccessError) {
@@ -1171,7 +1120,7 @@ export async function POST(req: Request) {
 								directClaimMode === "build" &&
 								designSessionRun === undefined
 							) {
-								const bound = await resolveBoundBuildSession(appId);
+								const bound = await resolveBoundBuildSession(appId, projectId);
 								if (bound === null) {
 									return Response.json(
 										{
@@ -1646,8 +1595,11 @@ export async function POST(req: Request) {
 					 * via `status` (no lock) → no heartbeat. `appReady` is the build-vs-edit
 					 * signal. */
 					editLease: appReady,
-					conversionImpact: async (args) =>
-						(await withSchemaContext()).conversionImpact({ appId, ...args }),
+					conversionImpact: (args) =>
+						readToolConversionImpact(
+							{ appId, projectId, actorUserId: userId },
+							args,
+						),
 				});
 
 				/* Latch so the refund toast fires at most once per run. */
@@ -1755,14 +1707,6 @@ export async function POST(req: Request) {
 								throw new Error("A question pause requires pending questions");
 							committedInputRound = await commitThreadInputPause({
 								target,
-								holderTarget:
-									designSessionRun !== undefined &&
-									!designSessionRun.materialized
-										? {
-												kind: "design-session",
-												designSessionId: designSessionRun.designSessionId,
-											}
-										: { kind: "app", appId },
 								threadId,
 								streamId,
 								runId: effectiveRunId,
@@ -1788,6 +1732,20 @@ export async function POST(req: Request) {
 													});
 											}
 										: undefined,
+							}).catch((error: unknown) => {
+								// A confirmed loss of authority is final. Let the fold finish
+								// without a round so the normal pause cleanup and refund run,
+								// and reserve transcript retries for transient write failures.
+								if (
+									!(
+										error instanceof CommitReauthError ||
+										error instanceof AppProjectChangedError ||
+										error instanceof RunHolderLostError
+									)
+								)
+									throw error;
+								failure = classifyError(error);
+								return null;
 							});
 						};
 
@@ -1887,58 +1845,63 @@ export async function POST(req: Request) {
 					 * reserved nothing. Every other terminal path: the drain-end finally,
 					 * `failRun`, the paused arm: is a POST that owns or continues the
 					 * holding run, so it defaults true. */
-					if (paused && !committedInputRound) {
+					let heldApp = opts?.heldApp ?? true;
+					const pauseCommitFailed = paused && !committedInputRound;
+					if (pauseCommitFailed) {
 						paused = false;
+						opts = { ...opts, failureSource: "route:pause-commit-failed" };
 						foldOutcome = "failed";
-						failure = {
+						failure ??= {
 							type: "internal",
 							message:
-								"This conversation could not pause safely. Refresh to continue.",
+								"Nova couldn't confirm this pause. You can reload to check whether the conversation can continue.",
 							recoverable: true,
 							raw: "pause_commit_failed",
 						};
-						if (foldMessageId) {
-							try {
-								await clawBackThreadResponse({
-									target,
-									threadId,
-									streamId,
-									messageId: foldMessageId,
-									revertTo: foldSeed,
-								});
-							} catch (error) {
-								log.error(
-									"[chat] pause failure transcript cleanup failed; retaining interruption marker",
-									error,
-									{ threadId, streamId },
-								);
-							}
+						// A lost commit acknowledgement may hide a successful pause,
+						// even one already answered on a new stream under this very
+						// run and nonce. Retiring the original marker under the target
+						// and thread locks proves no answer can still consume it.
+						let retired: boolean | undefined;
+						try {
+							retired = await clawBackThreadResponse({
+								target,
+								threadId,
+								streamId,
+								pauseOwner: { runId: effectiveRunId, holderNonce },
+								messageId: foldMessageId ?? responseMessageId,
+								revertTo: foldSeed,
+							});
+						} catch (error) {
+							log.error(
+								"[chat] pause cleanup uncertain; leaving settlement to the current holder or reaper",
+								error,
+								{ threadId, streamId },
+							);
 						}
-						if (
-							designSessionRun !== undefined &&
-							!designSessionRun.materialized
-						) {
-							try {
-								await failAndRefundDesignSessionRun(
-									designSessionRun.designSessionId,
-									effectiveRunId,
-									holderNonce,
-									"pause_commit_failed",
-								);
-							} catch (error) {
-								log.error(
-									"[chat] pause failure session settlement failed",
-									error,
-									{ threadId },
-								);
-							}
-							ctx.emitError(failure, "route:pause-commit-failed");
-							opts = { ...opts, heldApp: false };
+						if (!retired) heldApp = false;
+						if (retired === undefined) {
+							// No proof of a successor. A reconciliation would reconnect
+							// to this very stream and replay its own reconciliation.
+							ctx.emitError(failure, "route:pause-cleanup-uncertain");
+						} else if (!retired) {
+							// Fetch fresh authorized state, never republish the old invitation.
+							writer.write({
+								type: "data-input-round-reconciliation",
+								data: {
+									code: "input_round_stale",
+									threadId,
+									inputRound: null,
+									activeStreamId: null,
+								},
+								transient: true,
+							});
 						}
 					}
-					let heldApp = opts?.heldApp ?? true;
 					if (failure) usage.markRunFailed();
-					await usage.flush();
+					await usage.flush({
+						deferReservationRefund: pauseCommitFailed && !heldApp,
+					});
 					if (failure && heldApp) {
 						/* Failed-run terminal write: use the target that currently owns the
 						 * hold. A pre-app failure has no app to settle; a session that
@@ -1960,23 +1923,22 @@ export async function POST(req: Request) {
 						let settleOutcome: ReacquireOutcome | "failed" = "failed";
 						let failureAppId: string | null = appId;
 						try {
-							const session =
-								target.kind === "design-session"
-									? await loadDesignSession(target.designSessionId)
-									: undefined;
-							if (session === null) {
+							const holderTarget = await currentGenerationHolderTarget(target);
+							if (!holderTarget) {
 								settleOutcome = "released";
-							} else if (session?.app_id === null) {
+							} else if (holderTarget.kind === "design-session") {
 								failureAppId = null;
 								({ settled: refundSettled, outcome: settleOutcome } =
 									await failAndRefundDesignSessionRun(
-										session.id,
+										holderTarget.designSessionId,
 										effectiveRunId,
 										holderNonce,
-										failure.type,
+										pauseCommitFailed && failure.type === "internal"
+											? "pause_commit_failed"
+											: failure.type,
 									));
 							} else {
-								failureAppId = session?.app_id ?? appId;
+								failureAppId = holderTarget.appId;
 								({ settled: refundSettled, outcome: settleOutcome } =
 									await settleAndRelease(
 										failureAppId,
@@ -2154,7 +2116,7 @@ export async function POST(req: Request) {
 				};
 
 				/**
-				 * Persist a BAILED POST's incoming history before it closes. A bail
+				 * Persist a still-authorized POST's incoming history before it closes. A bail
 				 * (a serialize-wait gate rejection or timeout, a superseded resume)
 				 * runs nothing and must not claim the thread, but its history is
 				 * real client state: an answered askQuestions round exists only in
@@ -2168,6 +2130,7 @@ export async function POST(req: Request) {
 				const persistBailedHistory = async (): Promise<void> => {
 					try {
 						await mergeThreadTurnMessages({
+							actorUserId: userId,
 							admittedSources,
 							target,
 							threadId,
@@ -2212,7 +2175,7 @@ export async function POST(req: Request) {
 					 * The clean close (the durable writer seals a terminal `finish`)
 					 * ends the client's send; its post-close heal re-fetches the
 					 * thread and attaches to whatever the winner is streaming. */
-					if (parsed.data.redrive) {
+					if (redrive) {
 						log.info("[chat] re-drive lost the claim race. Bailing clean", {
 							appId,
 							threadId,
@@ -2332,7 +2295,10 @@ export async function POST(req: Request) {
 								 * admission read resolves it. A sessionless non-complete
 								 * app is a legacy row awaiting the one-off repair. */
 								if (adopted === "build" && designSessionRun === undefined) {
-									const bound = await resolveBoundBuildSession(appId);
+									const bound = await resolveBoundBuildSession(
+										appId,
+										projectId,
+									);
 									if (bound === null) {
 										gateBail = {
 											type: "internal",
@@ -2388,7 +2354,11 @@ export async function POST(req: Request) {
 							},
 							"route:serialize-wait-gate",
 						);
-						await persistBailedHistory();
+						if (
+							gateBail.type !== "access_revoked" &&
+							gateBail.type !== "app_changed"
+						)
+							await persistBailedHistory();
 						await finalizeRun(undefined, { heldApp: false });
 						return;
 					}
@@ -2496,8 +2466,8 @@ export async function POST(req: Request) {
 								failure,
 								{ appId },
 							);
+							await persistBailedHistory();
 						}
-						await persistBailedHistory();
 						await failRun(failure, "route:serialize-wait-snapshot");
 						return;
 					}
@@ -2558,6 +2528,7 @@ export async function POST(req: Request) {
 								throw new Error("Missing continuation holder");
 							const persisted = await upsertThreadTurn(
 								{
+									actorUserId: userId,
 									target,
 									threadId,
 									runId: effectiveRunId,
@@ -2665,7 +2636,7 @@ export async function POST(req: Request) {
 								},
 								`route:resume-${reacquire}`,
 							);
-							await persistBailedHistory();
+							if (reacquire === "failed") await persistBailedHistory();
 							await finalizeRun(undefined, { heldApp: false });
 							return;
 						}
@@ -2740,7 +2711,7 @@ export async function POST(req: Request) {
 				 * on, a page refresh hydrates the user's turn and reconnects to the
 				 * run by THREAD id. Rejection paths above never CLAIM the thread:
 				 * `run_id` and the live-stream marker stay the owning run's, but
-				 * they do merge the incoming messages (`persistBailedHistory`) so an
+				 * still-authorized requests merge their incoming messages so an
 				 * answered question round survives the refresh their bail messages
 				 * recommend.
 				 * `false` means the id belongs to another app (the pre-stream guard
@@ -2752,6 +2723,7 @@ export async function POST(req: Request) {
 				try {
 					if (!threadPersisted)
 						threadPersisted = await upsertThreadTurn({
+							actorUserId: userId,
 							target,
 							threadId,
 							runId: effectiveRunId,
@@ -2766,8 +2738,8 @@ export async function POST(req: Request) {
 							 * history, and the by-id merge would otherwise keep the
 							 * stored copy forever). */
 							admittedSources,
-							redrive: parsed.data.redrive === true,
-							clearInputRound: chargeable && parsed.data.redrive !== true,
+							redrive,
+							clearInputRound: chargeable && !redrive,
 						});
 				} catch (err) {
 					if (err instanceof RunHolderLostError) {
@@ -2798,6 +2770,18 @@ export async function POST(req: Request) {
 				// construction. The route owns claims, billing and stream settlement.
 				if (designSessionRun !== undefined && !appReady) {
 					const design = designSessionRun;
+					if (target.kind === "app") {
+						// Progress belongs to the bound design, but this conversation's
+						// sends, retained sources and transcript still address the app.
+						writer.write({
+							type: "data-build-session",
+							data: {
+								designSessionId: design.designSessionId,
+								materializedAppId: target.appId,
+							},
+							transient: true,
+						});
+					}
 					/* The orchestration's cancellation seam. The run deliberately
 					 * ignores browser disconnects (it drains server-side), so
 					 * nothing fires this mid-run; aborting when the branch settles
@@ -2807,6 +2791,7 @@ export async function POST(req: Request) {
 					const orchestrationAbort = new AbortController();
 					try {
 						const outcome = await runBuildOrchestration({
+							threadTarget: target,
 							streamId,
 							designSessionId: design.designSessionId,
 							proposedAppId: design.proposedAppId,
@@ -3401,7 +3386,7 @@ export async function POST(req: Request) {
 						/* Every retry replaces the volatile tail with current private work.
 						 * Completed checkpoints and pending edits both survive interruption. */
 						const continuation =
-							turnRetries > 0 || parsed.data.redrive
+							turnRetries > 0 || redrive
 								? buildWorkStateMessage(await work.status(), true)
 								: null;
 						const retrySourceContext = continuation

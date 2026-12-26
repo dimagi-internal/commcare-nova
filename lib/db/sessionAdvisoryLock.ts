@@ -33,10 +33,9 @@ import { type AppDatabase, getAppPool } from "@/lib/db/pg";
  * CommCare HQ, and holds no lock at all; its writes fold against the
  * fresh row per transaction instead (`lib/deployment/store.ts`).
  *
- * Identities are sorted before acquisition so every caller takes them in the
- * same order and an A-then-B body cannot deadlock against a B-then-A one. A
- * hash collision only over-serializes two unrelated identities; it can never
- * weaken safety.
+ * Sort all identities together regardless of mode, acquiring a repeated
+ * identity only once in the strongest requested mode. This avoids upgrading
+ * a shared lock or reversing acquisition order for opposite moves.
  */
 
 // Keep one pooled connection available for unrelated request work. Every lock
@@ -97,11 +96,17 @@ function databasePinnedToClient(
  * to the pool.
  */
 export async function withSessionAdvisoryLocks<T>(
-	identities: readonly string[],
+	identities: {
+		readonly exclusive: readonly string[];
+		readonly shared?: readonly string[];
+	},
 	label: string,
 	body: (lockedDb: Kysely<AppDatabase>) => Promise<T>,
 ): Promise<T> {
-	const lockIdentities = [...new Set(identities)].sort();
+	const exclusive = new Set(identities.exclusive);
+	const lockIdentities = [
+		...new Set([...exclusive, ...(identities.shared ?? [])]),
+	].sort();
 	if (lockIdentities.length === 0) {
 		throw new Error(`${label} requires at least one lock identity.`);
 	}
@@ -131,7 +136,9 @@ export async function withSessionAdvisoryLocks<T>(
 			try {
 				for (const identity of lockIdentities) {
 					await client.query(
-						"SELECT pg_advisory_lock(hashtextextended($1, 0::bigint))",
+						exclusive.has(identity)
+							? "SELECT pg_advisory_lock(hashtextextended($1, 0::bigint))"
+							: "SELECT pg_advisory_lock_shared(hashtextextended($1, 0::bigint))",
 						[identity],
 					);
 					acquired.push(identity);
@@ -141,6 +148,14 @@ export async function withSessionAdvisoryLocks<T>(
 			} catch (error) {
 				failed = true;
 				failure = error;
+				// An interrupted acquisition can leave a session lock whose
+				// acknowledgement never arrived. Release known locks below and
+				// discard that session even if those unlocks all succeed.
+				if (acquired.length !== lockIdentities.length)
+					discardClient =
+						error instanceof Error
+							? error
+							: new Error(`${label} advisory lock failed.`);
 			}
 			try {
 				await lockedDb?.destroy();
@@ -154,7 +169,9 @@ export async function withSessionAdvisoryLocks<T>(
 				const identity = acquired[index];
 				try {
 					const result = await client.query<{ unlocked: boolean }>(
-						"SELECT pg_advisory_unlock(hashtextextended($1, 0::bigint)) AS unlocked",
+						exclusive.has(identity)
+							? "SELECT pg_advisory_unlock(hashtextextended($1, 0::bigint)) AS unlocked"
+							: "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0::bigint)) AS unlocked",
 						[identity],
 					);
 					if (result.rows[0]?.unlocked !== true) {

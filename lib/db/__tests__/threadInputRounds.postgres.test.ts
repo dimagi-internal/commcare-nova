@@ -11,6 +11,7 @@ import {
 	completeAndSettleRun,
 	reacquireLease,
 } from "../apps";
+import { refundStaleDesignSessionRun, refundStaleGeneration } from "../credits";
 import {
 	claimAndReserveDesignSessionRun,
 	completeAndSettleDesignSessionRun,
@@ -20,6 +21,7 @@ import type { GenerationTarget } from "../generationTargets";
 import { getCurrentPeriod } from "../period";
 import type { AppDatabase } from "../pg";
 import {
+	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	consumeInputRoundInTransaction,
@@ -70,10 +72,7 @@ const answered: UIMessage = {
 	),
 };
 
-async function seed(
-	kind: "app" | "design-session",
-	pauseKind: "questions" | "message" | "review" = "questions",
-) {
+async function startTurn(kind: "app" | "design-session") {
 	const period = getCurrentPeriod();
 	await h.seedCreditMonth(ACTOR, period, {
 		allowance: 1000,
@@ -113,6 +112,7 @@ async function seed(
 					}),
 				};
 	await upsertThreadTurn({
+		actorUserId: ACTOR,
 		target,
 		threadId: THREAD,
 		runId: RUN,
@@ -122,9 +122,16 @@ async function seed(
 		messages: [user],
 		expectedProjectId: PROJECT,
 	});
+	return { target, period };
+}
+
+async function seed(
+	kind: "app" | "design-session",
+	pauseKind: "questions" | "message" | "review" = "questions",
+) {
+	const { target, period } = await startTurn(kind);
 	const round = await commitThreadInputPause({
 		target,
-		holderTarget: target,
 		threadId: THREAD,
 		streamId: "initial-stream",
 		runId: RUN,
@@ -178,18 +185,105 @@ async function snapshot(target: GenerationTarget) {
 	};
 }
 
+it("keeps only the latest timed-out thread recoverable on a pre-app design", async () => {
+	const { target } = await seed("design-session");
+	if (target.kind !== "design-session") throw new Error("Expected a design");
+	const expire = async (nonce: string) => {
+		await h
+			.db()
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("id", "=", target.designSessionId)
+			.execute();
+		expect(
+			await refundStaleDesignSessionRun(target.designSessionId, {
+				mode: "build",
+				runId: RUN,
+				nonce,
+			}),
+		).toBe("reaped");
+	};
+	await expire(NONCE);
+	const old = await loadThread(target, THREAD, ACTOR);
+	if (!old?.expired_build_pause) throw new Error("Expected a checkpoint");
+	const checkpoint = old.expired_build_pause.id;
+	const nonce = crypto.randomUUID();
+	// Even a reused run id belongs to a new generation on the other thread.
+	await claimAndReserveDesignSessionRun(
+		target.designSessionId,
+		RUN,
+		ACTOR,
+		100,
+		PROJECT,
+		nonce,
+	);
+	const second = {
+		target,
+		actorUserId: ACTOR,
+		expectedProjectId: PROJECT,
+		threadId: "other-thread",
+		runId: RUN,
+		holderNonce: nonce,
+		streamId: "second-stream",
+	};
+	await upsertThreadTurn({ ...second, threadType: "build", messages: [user] });
+	await commitThreadInputPause({
+		...second,
+		mode: "build",
+		responseMessage: question,
+		pause: {
+			kind: "questions",
+			origin: "second-origin",
+			toolCallIds: ["question-call"],
+		},
+	});
+	await expire(nonce);
+	const retired = await loadThread(target, THREAD, ACTOR);
+	expect(retired?.messages).toEqual(old.messages);
+	expect(retired?.expired_build_pause).toBeUndefined();
+	expect(
+		(await loadThread(target, second.threadId, ACTOR))?.expired_build_pause
+			?.kind,
+	).toBe("questions");
+	const before = await snapshot(target);
+	await expect(
+		claimAndReserveDesignSessionRun(
+			target.designSessionId,
+			"stale",
+			ACTOR,
+			100,
+			PROJECT,
+			crypto.randomUUID(),
+			{
+				check: (tx) =>
+					checkExpiredBuildPauseInTransaction(tx, {
+						target,
+						threadId: THREAD,
+						actorUserId: ACTOR,
+						redrive: true,
+						expiredBuildPauseId: checkpoint,
+						messages: old.messages as UIMessage[],
+					}),
+				commit: async () => {
+					throw new Error("Unexpected stale claim");
+				},
+			},
+		),
+	).rejects.toBeInstanceOf(InputRoundRejectedError);
+	expect(await snapshot(target)).toEqual(before);
+});
+
 for (const kind of ["app", "design-session"] as const)
 	describe(`${kind} input round`, () => {
-		it("commits the pending invitation, final response and pause together; a failed state commit changes nothing", async () => {
+		it("publishes only the committed invitation and replays only the exact receipt", async () => {
 			const { target, round } = await seed(kind);
 			const before = await snapshot(target);
 			expect(before.thread.active_stream_id).toBeNull();
 			expect(before.thread.input_round).toEqual(round);
 			expect(before.holder.awaiting_input).toBe(true);
-			await expect(
+			const retry = (origin: string) =>
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: "initial-stream",
 					runId: RUN,
@@ -200,22 +294,29 @@ for (const kind of ["app", "design-session"] as const)
 					responseMessage: question,
 					pause: {
 						kind: "questions",
-						origin: "durable-call-origin",
+						origin,
 						toolCallIds: ["question-call"],
 					},
 					commitState: async () => {
 						throw new Error("Committed pause state must not append twice");
 					},
-				}),
-			).resolves.toEqual(round);
+				});
+			await expect(retry("durable-call-origin")).resolves.toEqual(round);
+			await expect(retry("different-origin")).rejects.toMatchObject({
+				outcome: "superseded",
+			});
 			expect(await snapshot(target)).toEqual(before);
 			expect((await loadThread(target, THREAD, ACTOR))?.input_round).toEqual(
 				round,
 			);
+		});
+
+		it("rolls back a failed state commit on the active stream", async () => {
+			const { target } = await startTurn(kind);
+			const before = await snapshot(target);
 			await expect(
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: "initial-stream",
 					runId: RUN,
@@ -259,6 +360,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: RUN,
@@ -321,7 +423,6 @@ for (const kind of ["app", "design-session"] as const)
 			await expect(
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: won.thread.active_stream_id as string,
 					runId: RUN,
@@ -363,6 +464,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>, holderNonce: string) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: id,
@@ -449,6 +551,7 @@ for (const kind of ["app", "design-session"] as const)
 			const commit = async (tx: Transaction<AppDatabase>) => {
 				await upsertThreadTurn(
 					{
+						actorUserId: ACTOR,
 						target,
 						threadId: THREAD,
 						runId: RUN,
@@ -559,6 +662,7 @@ for (const kind of ["app", "design-session"] as const)
 						commit: async (tx: Transaction<AppDatabase>, nonce: string) => {
 							await upsertThreadTurn(
 								{
+									actorUserId: ACTOR,
 									target,
 									threadId: THREAD,
 									runId: "typed-resume",
@@ -654,6 +758,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>, holderNonce: string) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: id,
@@ -760,7 +865,151 @@ for (const kind of ["app", "design-session"] as const)
 			expect(loaded?.run_paused).not.toBe(true);
 			expect(loaded?.holder_nonce).toBeUndefined();
 			expect(loaded?.input_round).toBeNull();
+			expect(loaded?.expired_build_pause).toBeUndefined();
 		});
+
+		it.each(["review", "questions", "message"] as const)(
+			"shares %s status without private control and binds recovery to the expired transcript",
+			async (pause) => {
+				const { target, round } = await seed(kind, pause);
+				const owner = await loadThread(target, THREAD, ACTOR);
+				expect(owner).toMatchObject({
+					input_round: round,
+					run_paused: true,
+					holder_nonce: NONCE,
+				});
+				expect(owner?.expired_build_pause).toBeUndefined();
+				const holder = { mode: "build" as const, runId: RUN, nonce: NONCE };
+				if (target.kind === "app") {
+					await h.seedProjectMember("teammate", PROJECT, "editor");
+					const observer = await loadThread(target, THREAD, "teammate");
+					expect(observer).toMatchObject({
+						input_round: round,
+						run_paused: true,
+					});
+					expect(observer?.holder_nonce).toBeUndefined();
+					await h
+						.db()
+						.updateTable("apps")
+						.set({ updated_at: new Date(0) })
+						.where("id", "=", target.appId)
+						.execute();
+					expect(await refundStaleGeneration(target.appId, holder)).toBe(
+						"reaped",
+					);
+				} else {
+					await h
+						.db()
+						.updateTable("design_sessions")
+						.set({ run_lease_expires_at: new Date(0) })
+						.where("id", "=", target.designSessionId)
+						.execute();
+					expect(
+						await refundStaleDesignSessionRun(target.designSessionId, holder),
+					).toBe("reaped");
+				}
+				const expired = await loadThread(target, THREAD, ACTOR);
+				expect(expired).toMatchObject({
+					input_round: null,
+					active_stream_id: null,
+					expired_build_pause: {
+						kind: pause,
+						id: expect.stringMatching(/^[0-9a-f]{64}$/),
+					},
+				});
+				expect(expired?.holder_nonce).toBeUndefined();
+				expect(expired?.run_paused).toBeUndefined();
+				expect(expired?.resume_interrupted).toBeUndefined();
+				if (!expired?.expired_build_pause)
+					throw new Error("Expected checkpoint");
+				const checkpoint = expired.expired_build_pause.id;
+				const frozen = expired.messages as UIMessage[];
+				const restart = (id: string, tab: string, history = frozen) => {
+					const messages =
+						pause === "questions"
+							? history
+							: [...history, { ...user, id: tab }];
+					const continuation = {
+						check: (tx: Transaction<AppDatabase>) =>
+							checkExpiredBuildPauseInTransaction(tx, {
+								target,
+								actorUserId: ACTOR,
+								threadId: THREAD,
+								messages,
+								expiredBuildPauseId: id,
+								redrive: pause === "questions",
+							}),
+						commit: async (
+							tx: Transaction<AppDatabase>,
+							holderNonce: string,
+						) => {
+							await upsertThreadTurn(
+								{
+									target,
+									actorUserId: ACTOR,
+									threadId: THREAD,
+									threadType: "build",
+									expectedProjectId: PROJECT,
+									runId: tab,
+									streamId: tab,
+									holderNonce,
+									messages,
+									clearInputRound: true,
+								},
+								tx,
+							);
+						},
+					};
+					return target.kind === "app"
+						? claimAndReserveRun(
+								target.appId,
+								"build",
+								tab,
+								ACTOR,
+								100,
+								PROJECT,
+								crypto.randomUUID(),
+								{ continuation },
+							)
+						: claimAndReserveDesignSessionRun(
+								target.designSessionId,
+								tab,
+								ACTOR,
+								100,
+								PROJECT,
+								crypto.randomUUID(),
+								continuation,
+							);
+				};
+				await expect(restart("different", "ignored")).rejects.toBeInstanceOf(
+					InputRoundRejectedError,
+				);
+				await expect(
+					restart(checkpoint, "extra", [
+						{ ...answered, id: "earlier-answer" },
+						...frozen,
+					]),
+				).rejects.toBeInstanceOf(InputRoundRejectedError);
+				const attempts = await Promise.allSettled([
+					restart(checkpoint, "tab-a"),
+					restart(checkpoint, "tab-b"),
+				]);
+				expect(
+					attempts.filter((result) => result.status === "fulfilled"),
+				).toHaveLength(1);
+				const refused = attempts.find((result) => result.status === "rejected");
+				expect(refused?.status === "rejected" && refused.reason).toBeInstanceOf(
+					InputRoundRejectedError,
+				);
+				const accepted = await snapshot(target);
+				expect(accepted.thread.input_round).toBeNull();
+				expect(accepted.thread.active_stream_id).toMatch(/^tab-[ab]$/);
+				expect(accepted.thread.active_holder_nonce).not.toBe(NONCE);
+				expect(accepted.consumed).toBe(100);
+				if (pause === "questions")
+					expect(accepted.thread.messages).toEqual(frozen);
+			},
+		);
 
 		it("refuses incomplete answers and mismatched question identity before touching the holder", async () => {
 			const { target, round } = await seed(kind);
@@ -821,3 +1070,46 @@ for (const kind of ["app", "design-session"] as const)
 			}
 		});
 	});
+
+it("redacts both explicit and legacy reconciliation when a thread resolves outside the locked target", async () => {
+	const { target: owner } = await seed("app");
+	const before = await snapshot(owner);
+	const target = {
+		kind: "design-session",
+		designSessionId: await h.seedDesignSession({
+			owner_user_id: ACTOR,
+			project_id: PROJECT,
+		}),
+	} as const;
+	const args = {
+		target,
+		actorUserId: ACTOR,
+		threadId: THREAD,
+		holderNonce: NONCE,
+		runId: RUN,
+		messages: [user, answered],
+	};
+	const denied = {
+		reconciliation: {
+			code: "input_round_stale",
+			threadId: THREAD,
+			inputRound: null,
+			activeStreamId: null,
+		},
+	};
+	await expect(
+		h
+			.db()
+			.transaction()
+			.execute((tx) =>
+				checkInputRoundInTransaction(tx, { ...args, inputRoundId: "other" }),
+			),
+	).rejects.toMatchObject(denied);
+	await expect(
+		h
+			.db()
+			.transaction()
+			.execute((tx) => checkThreadClaimContinuationInTransaction(tx, args)),
+	).rejects.toMatchObject(denied);
+	expect(await snapshot(owner)).toEqual(before);
+});

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
+import { createInputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
 import { mutationCommitVerdict } from "@/lib/doc/commitVerdicts";
 import {
 	hydratePersistedBlueprint,
@@ -9,9 +10,12 @@ import {
 import { LOOKUP_CONTEXT_UNAVAILABLE } from "@/lib/doc/lookupReferences";
 import { canonicalAppGenesis } from "@/lib/doc/scaffolds";
 import { asMediaAssetId } from "@/lib/domain/multimedia";
+import { createDesignProgressStore } from "@/lib/session/designProgressStore";
 import {
 	adoptTranscriptKeepingRicherLocal,
+	applyThreadActivationProgress,
 	authoritativeThreadActivationOptions,
+	buildContinuationAction,
 	chatCallbackCanPublish,
 	chatGenerationCanWrite,
 	chatRequestIsRedrive,
@@ -22,11 +26,13 @@ import {
 	designProgressTracksBuildFailure,
 	designSessionScopeTracksProgress,
 	expectedProjectIdForChatRequest,
+	initialThreadDesignSessionId,
 	mergeRetainedUserTextSuffix,
 	parseAppMaterializationReceipt,
 	rememberDesignBuildResumeEligibility,
 	retireProjectAttachmentRefs,
 	threadActivationNeedsIncompleteSeed,
+	threadActivationProgress,
 	threadResumeHealPath,
 	threadResumeHealTarget,
 	trailingDesignWaitsForInput,
@@ -158,11 +164,16 @@ describe("design wait terminal", () => {
 
 describe("interrupted-turn request routing", () => {
 	it("preserves automatic regenerate redrive semantics", () => {
-		expect(chatRequestIsRedrive("regenerate-message", undefined)).toBe(true);
-		expect(chatRequestIsRedrive("submit-message", { redrive: true })).toBe(
-			true,
-		);
-		expect(chatRequestIsRedrive("submit-message", undefined)).toBe(false);
+		const continuation = createInputRoundContinuation({});
+		expect(
+			chatRequestIsRedrive("regenerate-message", undefined, continuation),
+		).toBe(true);
+		expect(
+			chatRequestIsRedrive("submit-message", { redrive: true }, continuation),
+		).toBe(true);
+		expect(
+			chatRequestIsRedrive("submit-message", undefined, continuation),
+		).toBe(false);
 	});
 
 	it("offers only a stopped recoverable build an resume", () => {
@@ -344,6 +355,32 @@ describe("design progress activity ownership", () => {
 });
 
 describe("authoritative thread activation", () => {
+	it("uses the page design on refresh only if the page has no conversation", () => {
+		expect(initialThreadDesignSessionId(null, "page")).toBe("page");
+		expect(
+			initialThreadDesignSessionId({ design_session_id: null }, "page"),
+		).toBeUndefined();
+		expect(
+			initialThreadDesignSessionId({ design_session_id: "saved" }, "page"),
+		).toBe("saved");
+	});
+	it("keeps a sealed request with a live lease idle until a fresh load", () => {
+		const activation = authoritativeThreadActivationOptions(
+			{
+				run_id: "run-failed",
+				active_stream_id: null,
+				recovery_pending: true,
+				messages: [],
+			},
+			true,
+		);
+		expect(activation).toMatchObject({ resume: false, redrive: false });
+		const continuation = createInputRoundContinuation(activation);
+		expect(continuation.recoveryPending).toBe(true);
+		expect(continuation.requiresReconciliation).toBe(true);
+		expect(continuation.canContinueReview).toBe(false);
+		expect(continuation.actionableRound).toBeNull();
+	});
 	it("passes through the actor-bound holder nonce and clears it when omitted", () => {
 		expect(
 			authoritativeThreadActivationOptions(
@@ -360,6 +397,7 @@ describe("authoritative thread activation", () => {
 			holderNonce: "00000000-0000-4000-8000-000000000001",
 			inputRound: null,
 			legacyInputPause: false,
+			expiredBuildPause: undefined,
 			resume: true,
 			redrive: false,
 			buildResume: true,
@@ -635,6 +673,217 @@ describe("new-app Project handoff", () => {
 });
 
 describe("post-resume transcript healing", () => {
+	it("keeps the reviewed plan on pause refresh only within this Project, thread and design", () => {
+		const store = createDesignProgressStore();
+		const scope = { designSessionId: "design", materializedAppId: "app" };
+		const plan = { revision: 2, reviewedRevision: 2, markdown: "Clinic plan" };
+		const progress = { scope, stage: "review-paused" as const };
+		const seed = () =>
+			store
+				.getState()
+				.seedSession({ ...scope, stage: "building", revision: 7, plan });
+		seed();
+		applyThreadActivationProgress(store.getState(), progress, true);
+		expect(store.getState()).toMatchObject({
+			stage: "review-paused",
+			plan,
+			revision: 7,
+		});
+		applyThreadActivationProgress(
+			store.getState(),
+			{ scope, stage: null },
+			true,
+		);
+		expect(store.getState().plan).toEqual(plan);
+		for (const [sameThreadAndProject, nextScope] of [
+			[false, scope],
+			[true, { ...scope, designSessionId: "another" }],
+			[true, { ...scope, materializedAppId: "another" }],
+		] as const) {
+			seed();
+			applyThreadActivationProgress(
+				store.getState(),
+				{ ...progress, scope: nextScope },
+				sameThreadAndProject,
+			);
+			expect(store.getState()).toMatchObject({
+				...nextScope,
+				plan: null,
+				revision: 0,
+			});
+		}
+		seed();
+		applyThreadActivationProgress(store.getState(), null, true);
+		expect(store.getState().plan).toBeNull();
+	});
+
+	it("restores an app-owned build without changing its send target or confusing a reaped pause for a pending review", () => {
+		const known = { designSessionId: "bound", materializedAppId: "app" };
+		const thread = {
+			run_id: "run",
+			design_session_id: null,
+			active_stream_id: null,
+			messages: [],
+		};
+		const idle = authoritativeThreadActivationOptions(thread, true);
+		const input = {
+			...idle,
+			known,
+			materializedAppId: "app",
+			resumableDesignSessionIds: new Set(["bound"]),
+		};
+		expect(idle.designSessionId).toBeNull();
+		expect(threadActivationProgress(input)).toEqual({
+			scope: known,
+			stage: "incomplete",
+		});
+		expect(threadActivationProgress({ ...input, known: undefined })).toBeNull();
+		expect(
+			threadActivationProgress({ ...input, materializedAppId: "other" }),
+		).toBeNull();
+		expect(
+			threadActivationProgress({ ...input, buildUnfinished: false }),
+		).toBeNull();
+		expect(threadActivationProgress({ ...input, resume: true })).toEqual({
+			scope: known,
+			stage: null,
+		});
+		const pending = authoritativeThreadActivationOptions(
+			{
+				...thread,
+				run_paused: true,
+				input_round: {
+					id: "review",
+					kind: "review",
+					state: "pending",
+					assistantMessageId: "message",
+					toolCallIds: [],
+					acceptedStreamId: null,
+				},
+			},
+			true,
+		);
+		expect(threadActivationProgress({ ...input, ...pending })).toEqual({
+			scope: known,
+			stage: "review-paused",
+		});
+		const session = { appId: "app", buildUnfinished: true };
+		const paused = { stage: "review-paused" as const, failure: null };
+		expect(
+			buildContinuationAction(
+				paused,
+				session,
+				"ready",
+				createInputRoundContinuation(pending),
+			),
+		).toBeNull();
+		const owned = createInputRoundContinuation({
+			...pending,
+			holderNonce: "private",
+		});
+		const deliberate = buildContinuationAction(paused, session, "ready", owned);
+		expect(deliberate).toEqual({
+			kind: "review",
+			message: { text: "Please continue the unfinished peer review." },
+			options: undefined,
+		});
+		expect(owned.requestIdentity.inputRoundId).toBe("review");
+		const afterTimeout = authoritativeThreadActivationOptions(
+			{
+				...thread,
+				expired_build_pause: { kind: "review", id: "checkpoint-review" },
+			},
+			true,
+		);
+		expect(threadActivationProgress({ ...input, ...afterTimeout })?.stage).toBe(
+			"review-paused",
+		);
+		const fresh = createInputRoundContinuation(afterTimeout);
+		expect(buildContinuationAction(paused, session, "ready", fresh)).toEqual(
+			deliberate,
+		);
+		expect(JSON.parse(JSON.stringify(fresh.requestIdentity))).toEqual({
+			expiredBuildPauseId: "checkpoint-review",
+		});
+		for (const tab of [fresh, owned]) {
+			expect(
+				buildContinuationAction(
+					paused,
+					{ ...session, buildUnfinished: false },
+					"ready",
+					tab,
+				),
+			).toBeNull();
+		}
+		expect(
+			buildContinuationAction(paused, session, "streaming", fresh),
+		).toBeNull();
+		fresh.beginRun("new-review");
+		expect(buildContinuationAction(paused, session, "ready", fresh)).toBeNull();
+		const expired = authoritativeThreadActivationOptions(
+			{
+				...thread,
+				expired_build_pause: { kind: "questions", id: "checkpoint-questions" },
+			},
+			true,
+		);
+		expect(expired.redrive).toBe(false);
+		expect(
+			threadActivationProgress({
+				...input,
+				...expired,
+				resumableDesignSessionIds: new Set(),
+			}),
+		).toEqual({ scope: known, stage: "incomplete" });
+		const incomplete = { stage: "incomplete" as const, failure: null };
+		// A /build/new tab promotes in place without a new page seed. Its
+		// live app ID decides whether Resume is offered for a saved workflow.
+		expect(
+			buildContinuationAction(
+				incomplete,
+				session,
+				"ready",
+				createInputRoundContinuation(idle),
+			),
+		).toMatchObject({ kind: "build", options: { body: { redrive: true } } });
+		const preApp = { buildUnfinished: true };
+		expect(
+			buildContinuationAction(
+				incomplete,
+				preApp,
+				"ready",
+				createInputRoundContinuation(idle),
+			),
+		).toBeNull();
+		for (const live of [session, preApp]) {
+			expect(
+				buildContinuationAction(
+					incomplete,
+					live,
+					"ready",
+					createInputRoundContinuation(expired),
+				),
+			).toEqual({
+				kind: "questions",
+				message: undefined,
+				options: { body: { redrive: true } },
+			});
+		}
+		const exhausted = createInputRoundContinuation({
+			...expired,
+			expiredBuildPause: { kind: "message", id: "checkpoint-message" },
+		});
+		expect(
+			buildContinuationAction(incomplete, session, "ready", exhausted),
+		).toEqual({
+			kind: "build",
+			message: { text: "Please continue building the app." },
+			options: undefined,
+		});
+		expect(JSON.parse(JSON.stringify(exhausted.requestIdentity))).toEqual({
+			expiredBuildPauseId: "checkpoint-message",
+		});
+	});
 	it("uses the design-session authority before an app exists", () => {
 		const target = threadResumeHealTarget(undefined, "design-1");
 		expect(target).toEqual({ kind: "design-session", id: "design-1" });

@@ -10,6 +10,8 @@
  * per user), NOT a single SQL join across them.
  */
 
+import "server-only";
+import { cache } from "react";
 import type {
 	AdminStats,
 	AdminUserDetailResponse,
@@ -18,8 +20,10 @@ import type {
 	CreditGrantAudit,
 	UsagePeriod,
 } from "@/lib/admin/types";
+import { requireAdmin, requireAdminAccess } from "@/lib/auth-utils";
 import { getAuthDb } from "../auth/db";
 import { type AppSummary, listAppsByOwner } from "./apps";
+import { MONTHLY_CREDIT_ALLOWANCE } from "./creditPolicy";
 import {
 	type CreditSummary,
 	getCreditSummary,
@@ -27,6 +31,29 @@ import {
 } from "./credits";
 import { getCurrentPeriod } from "./period";
 import { getAppDb } from "./pg";
+
+/**
+ * A layout may be reused while the dashboard or any of the four user sections
+ * renders again. Only hand out these private reads after the live role check.
+ * React shares that check across Suspense boundaries in this render request.
+ */
+export const adminPageQueries = cache(async () => {
+	const { user } = await requireAdminAccess();
+	return {
+		viewerId: user.id,
+		users: getAdminUsersWithStats,
+		profile: getAdminUserProfile,
+		credits: getAdminUserCredits,
+		usage: getAdminUserUsage,
+		apps: getAdminUserApps,
+	};
+});
+
+/** Route handlers have a separate request and return an HTTP denial. */
+export async function adminApiQueries(req: Request) {
+	await requireAdmin(req);
+	return { users: getAdminUsersWithStats, detail: getAdminUserDetail };
+}
 
 // ── Date helper ──────────────────────────────────────────────────────
 
@@ -53,7 +80,7 @@ function toISOString(val: Date): string {
  * O(users) per-user reads is accepted at current scale — the same shape as the
  * per-user app-count fan-out this function already ran.
  */
-export async function getAdminUsersWithStats(): Promise<AdminUsersResponse> {
+async function getAdminUsersWithStats(): Promise<AdminUsersResponse> {
 	const authDb = await getAuthDb();
 	const appDb = await getAppDb();
 	const allUsers = await authDb
@@ -142,7 +169,7 @@ export async function getAdminUsersWithStats(): Promise<AdminUsersResponse> {
  * Reads `auth_user` via Kysely — one row, no merge needed. Separated so
  * the profile card can stream independently via Suspense.
  */
-export async function getAdminUserProfile(
+async function getAdminUserProfile(
 	userId: string,
 ): Promise<AdminUserDetailResponse["user"] | null> {
 	const db = await getAuthDb();
@@ -174,7 +201,7 @@ export async function getAdminUserProfile(
  * the ordered audit rows. Grants are newest-first so the most recent
  * intervention is visible at the top of the list without scrolling.
  */
-export async function getAdminUserCredits(
+async function getAdminUserCredits(
 	userId: string,
 ): Promise<{ credits: CreditSummary; grants: CreditGrantAudit[] }> {
 	const [credits, grantRows] = await Promise.all([
@@ -208,9 +235,7 @@ export async function getAdminUserCredits(
  *
  * Separated so the usage table can stream independently via Suspense.
  */
-export async function getAdminUserUsage(
-	userId: string,
-): Promise<UsagePeriod[]> {
+async function getAdminUserUsage(userId: string): Promise<UsagePeriod[]> {
 	const appDb = await getAppDb();
 	const [usageMonths, creditMonths] = await Promise.all([
 		appDb
@@ -250,15 +275,22 @@ export async function getAdminUserUsage(
 		]),
 	);
 
+	// Credits began in June 2026 (#61). Since then a month with usage but
+	// no credit reservation has its full allowance, including after rollover.
+	// Standalone document reads never create or modify a credit row.
 	return usageMonths.map((month) => {
-		const creditEntry = creditByPeriod.get(month.period);
+		const creditEntry =
+			creditByPeriod.get(month.period) ??
+			(month.period >= "2026-06"
+				? { allowance: MONTHLY_CREDIT_ALLOWANCE, consumed: 0, bonus: 0 }
+				: undefined);
 		return {
 			period: month.period,
 			request_count: month.request_count,
 			input_tokens: Number(month.input_tokens),
 			output_tokens: Number(month.output_tokens),
 			cost_estimate: month.cost_estimate,
-			/* Only present when a credit row exists for this period. */
+			/* Omit these fields for usage from before credits were introduced. */
 			...(creditEntry !== undefined
 				? {
 						credits_allowance: creditEntry.allowance,
@@ -288,7 +320,7 @@ const ADMIN_LIST_PAGE_SIZE = 50;
  * the admin surface has no pagination UI and `AdminUserDetailResponse`
  * exposes apps as a plain array.
  */
-export async function getAdminUserApps(userId: string): Promise<AppSummary[]> {
+async function getAdminUserApps(userId: string): Promise<AppSummary[]> {
 	const { apps } = await listAppsByOwner(userId, {
 		limit: ADMIN_LIST_PAGE_SIZE,
 		sort: "updated_desc",
@@ -304,7 +336,7 @@ export async function getAdminUserApps(userId: string): Promise<AppSummary[]> {
  * Used by the admin API route; the RSC page uses the individual functions
  * directly for granular Suspense streaming.
  */
-export async function getAdminUserDetail(
+async function getAdminUserDetail(
 	userId: string,
 ): Promise<AdminUserDetailResponse | null> {
 	const [user, usage, apps, creditsData] = await Promise.all([

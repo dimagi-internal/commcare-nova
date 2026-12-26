@@ -33,6 +33,7 @@ it("loads a paused evaluator thread with its holder and admits an ordinary quest
 	};
 	expect(
 		await upsertThreadTurn({
+			actorUserId: actor,
 			target,
 			threadId: "trial-thread",
 			runId,
@@ -106,6 +107,7 @@ it("loads a paused evaluator thread with its holder and admits an ordinary quest
 	).toMatchObject({ outcome: "owned" });
 	expect(
 		await upsertThreadTurn({
+			actorUserId: actor,
 			target,
 			threadId: "trial-thread",
 			runId,

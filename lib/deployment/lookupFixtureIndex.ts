@@ -25,11 +25,7 @@ import {
 	workerFixtureAtoms,
 } from "@/lib/commcare/lookup/row";
 import type { AppDatabase } from "@/lib/db/pg";
-import {
-	getHqCredentials,
-	hqConnectionDigest,
-	lockedConnection,
-} from "@/lib/db/settings";
+import { getHqCredentials, lockedHqTarget } from "@/lib/db/settings";
 import type { LookupReferenceTargetSet } from "@/lib/doc/lookupReferences";
 import { collectLookupOptionsSourceCarriers } from "@/lib/doc/lookupReferences";
 import type { BlueprintDoc } from "@/lib/domain";
@@ -273,17 +269,13 @@ async function globalFixtureSource(
 	)
 		throw unavailable();
 	const check = async (tx: Transaction<AppDatabase>) => {
-		const current = await lockedConnection(tx, actorUserId);
 		if (
-			!current?.commcare_username ||
-			current.commcare_server !== origin.server ||
-			!current.approved_domains.some((d) => d.name === origin.domain) ||
-			hqConnectionDigest(
-				current.commcare_username,
-				current.connection_epoch,
-				current.commcare_server,
-				origin.domain,
-			) !== connection.connectionDigest
+			!(await lockedHqTarget(
+				tx,
+				actorUserId,
+				origin,
+				connection.connectionDigest,
+			))
 		)
 			throw unavailable();
 	};

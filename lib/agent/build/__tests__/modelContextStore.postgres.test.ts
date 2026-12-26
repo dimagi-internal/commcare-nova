@@ -16,7 +16,11 @@ import {
 import { durableModelValueDigest } from "@/lib/agent/modelMessagePersistence";
 import { productionModelStep } from "@/lib/agent/modelStep";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import { CommitReauthError, RunHolderLostError } from "@/lib/db/commitGuard";
+import {
+	AppUnavailableError,
+	CommitReauthError,
+	RunHolderLostError,
+} from "@/lib/db/commitGuard";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
 
 const h = setupAppStateTestDb("design_model_context_", { poolMax: 3 });
@@ -113,9 +117,34 @@ beforeEach(async () => {
 	});
 });
 
-it.each(["holder", "membership", "month", "aborted"])(
+it.each(["holder", "membership", "month", "aborted", "deletion", "app-expiry"])(
 	"accounts an admitted response exactly once after %s changes, without supplying stale actions",
 	async (change) => {
+		let appId: string | undefined;
+		if (change === "deletion" || change === "app-expiry") {
+			appId = await h.seedApp({
+				id: crypto.randomUUID(),
+				owner: ACTOR,
+				project_id: PROJECT,
+				status: "generating",
+				run_id: RUN_ID,
+				run_holder_nonce: NONCE,
+				reservation: {
+					period: "2026-08",
+					reserved: 1,
+					settled: false,
+					userId: ACTOR,
+					runId: RUN_ID,
+				},
+			});
+			designSessionId = await h.seedDesignSession({
+				owner_user_id: ACTOR,
+				project_id: PROJECT,
+				proposed_app_id: appId,
+				app_id: appId,
+				state: "materialized",
+			});
+		}
 		const { opened, completion } = await started();
 		const start = (await storedRows(opened.id)).steps[0];
 		const period = String(start.admission?.billingPeriod);
@@ -133,10 +162,17 @@ it.each(["holder", "membership", "month", "aborted"])(
 					.query("UPDATE auth_member SET role='viewer' WHERE \"userId\"=$1", [
 						ACTOR,
 					]);
-			if (change === "month") {
+			if (change === "month" || change === "app-expiry") {
 				vi.useFakeTimers({ toFake: ["Date"] });
 				vi.setSystemTime(new Date(Date.now() + 40 * 86400_000));
 			}
+			if (appId && change === "deletion")
+				await h
+					.db()
+					.updateTable("apps")
+					.set({ deleted_at: new Date() })
+					.where("id", "=", appId)
+					.execute();
 			const response =
 				change === "aborted"
 					? {
@@ -146,8 +182,16 @@ it.each(["holder", "membership", "month", "aborted"])(
 							accountingOnly: true,
 						}
 					: completion;
-			expect(await completeDesignModelStep(response)).toBeNull();
-			expect(await completeDesignModelStep(response)).toBeNull();
+			// The initial completion and replay give the same terminal verdict
+			// after the usage write. Neither can append expired response content.
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const completionResult = completeDesignModelStep(response);
+				if (change === "deletion" || change === "membership")
+					await expect(completionResult).rejects.toBeInstanceOf(
+						change === "deletion" ? AppUnavailableError : CommitReauthError,
+					);
+				else expect(await completionResult).toBeNull();
+			}
 			const rows = await storedRows(opened.id);
 			expect(rows.items).toEqual([]);
 			expect(rows.context.revision).toBe("0");
@@ -185,7 +229,7 @@ it.each(["holder", "membership", "month", "aborted"])(
 				{ user_id: ACTOR, period, input_tokens: "12", output_tokens: "4" },
 			]);
 		} finally {
-			if (change === "month") vi.useRealTimers();
+			if (change === "month" || change === "app-expiry") vi.useRealTimers();
 		}
 	},
 );

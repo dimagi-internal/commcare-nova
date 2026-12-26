@@ -141,7 +141,7 @@ const OTHER_NONCE = "00000000-0000-4000-8000-000000000002";
 async function writeThreadTurnWithSeededHolder(
 	args: Omit<
 		Parameters<typeof persistOwnedThreadTurn>[0],
-		"expectedProjectId" | "target"
+		"expectedProjectId" | "target" | "actorUserId"
 	> & {
 		appId: string;
 		expectedProjectId?: string;
@@ -149,6 +149,7 @@ async function writeThreadTurnWithSeededHolder(
 ): Promise<boolean> {
 	const { appId: _appId, ...targetless } = args;
 	const admittedArgs = {
+		actorUserId: "owner-test",
 		expectedProjectId: "project-test",
 		...targetless,
 		target: { kind: "app", appId: args.appId } as const,
@@ -866,6 +867,7 @@ describe("upsertThreadTurn", () => {
 
 		await expect(
 			persistOwnedThreadTurn({
+				actorUserId: "owner-test",
 				target: { kind: "app", appId: OTHER_APP },
 				threadId: T1,
 				runId: "run-stale",
@@ -1661,8 +1663,6 @@ describe("loaders", () => {
 		expect(await resolveThreadStream(T1)).toEqual({
 			target: { kind: "app", appId: APP },
 			activeStreamId: "stream-1",
-			runId: "run-1",
-			inputRound: null,
 		});
 		expect(await resolveThreadStream("nope")).toBeNull();
 	});
@@ -1924,6 +1924,7 @@ describe("loaders", () => {
 		});
 
 		await mergeThreadTurnMessages({
+			actorUserId: "owner-test",
 			target: { kind: "app", appId: app },
 			threadId: "t-bail",
 			messages: [
@@ -1970,6 +1971,7 @@ describe("loaders", () => {
 		/* Foreign app: writes nothing. */
 		const other = await h.seedApp({ id: "app-bail-2", status: "complete" });
 		await mergeThreadTurnMessages({
+			actorUserId: "owner-test",
 			target: { kind: "app", appId: other },
 			threadId: "t-bail",
 			messages: [userMsg("mx", "cross-app forge")],
@@ -1989,6 +1991,7 @@ describe("loaders", () => {
 		/* Unknown thread id: update-only, never an insert (nothing ran, so
 		 * there is nothing to continue). */
 		await mergeThreadTurnMessages({
+			actorUserId: "owner-test",
 			target: { kind: "app", appId: app },
 			threadId: "t-never-existed",
 			messages: [userMsg("m1", "hello")],

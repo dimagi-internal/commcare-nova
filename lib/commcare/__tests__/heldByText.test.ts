@@ -2,14 +2,13 @@
  * The process-wide answers held by their text.
  *
  * Contract: what is held weighs at most the budget, by the weight the cache
- * is given, so a cache of parsed documents is bounded by the nodes it holds
- * and never by the length of the texts, which an app's author controls the
- * ratio of. The oldest answers go first; an answer heavier than the whole
+ * is given, and stays within any separate cap on source characters. The oldest answers go first; an answer heavier than the whole
  * budget is answered and never held, so it evicts nothing.
  */
 
 import { describe, expect, it } from "vitest";
 import { HeldByText } from "../heldByText";
+import { createHeldXmlParser } from "../xmlParse";
 
 describe("answers held by their text", () => {
 	it("evicts the oldest answers once their weight passes the budget", () => {
@@ -59,5 +58,39 @@ describe("answers held by their text", () => {
 		held.of("f", answer);
 		held.of("abc", answer);
 		expect(asked).toBe(4);
+	});
+});
+
+describe("XML source and tree limits", () => {
+	it.each(["<f>one</f>", "<f>broken"])(
+		"counts a held parse of %s against the same text budget as other results",
+		(first) => {
+			const other = "<g/>";
+			const parse = createHeldXmlParser(100, first.length + other.length);
+			const original = parse(first);
+			expect("doc" in original).toBe(first.endsWith("</f>"));
+			const second = parse(other);
+			expect(parse(first)).toBe(original);
+			// A small malformed text evicts the oldest answer, not the last one read.
+			parse("<");
+			expect(parse(other)).toBe(second);
+			expect(parse(first)).not.toBe(original);
+		},
+	);
+	it("does not evict a small form to answer an oversized success or failure", () => {
+		const parse = createHeldXmlParser(100, 8);
+		const kept = parse("<f/>");
+		for (const source of ["<g>long</g>", "<g>broken"]) {
+			expect(parse(source)).not.toBe(parse(source));
+			expect(parse("<f/>")).toBe(kept);
+		}
+	});
+	it("still evicts dense trees when there is room for their source text", () => {
+		const parse = createHeldXmlParser(3, 1000);
+		const text = "<a><b/></a>";
+		const first = parse(text);
+		expect(parse(text)).toBe(first);
+		parse("<c><d/></c>");
+		expect(parse(text)).not.toBe(first);
 	});
 });

@@ -422,6 +422,7 @@ async function main() {
 							if (!prior) throw new Error("Trial continuation is unavailable.");
 							const started = await upsertThreadTurn(
 								{
+									actorUserId: actor.id,
 									target: {
 										kind: "design-session",
 										designSessionId: prior.designSessionId,
@@ -790,6 +791,7 @@ async function main() {
 			await save("library-assets.json", libraryAssets);
 			if (!threadStarted)
 				threadStarted = await upsertThreadTurn({
+					actorUserId: actor.id,
 					target: threadTarget,
 					threadId,
 					streamId,
@@ -802,6 +804,7 @@ async function main() {
 			if (!threadStarted)
 				throw new Error("The trial thread could not be opened.");
 			const outcome = await runBuildOrchestration({
+				threadTarget,
 				designSessionId: claim.designSessionId,
 				proposedAppId: claim.proposedAppId,
 				projectId: project.id,
@@ -876,12 +879,8 @@ async function main() {
 				const responseMessage = await foldTrialChunks(uiChunks, responseSeed);
 				if (!responseMessage)
 					throw new Error("The paused trial has no assistant response.");
-				const session = await loadDesignSession(claim.designSessionId);
 				const round = await commitThreadInputPause({
 					target: threadTarget,
-					holderTarget: session?.app_id
-						? { kind: "app", appId: session.app_id }
-						: threadTarget,
 					threadId,
 					streamId,
 					runId,

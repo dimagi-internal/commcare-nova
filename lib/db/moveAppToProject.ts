@@ -1,7 +1,7 @@
 // Cross-Project move orchestration.
 
 import { log } from "@/lib/logger";
-import { copyAssetsIntoProject } from "@/lib/media/moveMedia";
+import { withStagedProjectMedia } from "@/lib/media/moveMedia";
 import { appProjectMovePolicy } from "@/lib/projects/moveTargets";
 import {
 	commitAppProjectMove,
@@ -93,18 +93,20 @@ export async function runCrossProjectMove(
 			continue;
 		}
 
-		const assetIdMap = await copyAssetsIntoProject({
-			assetIds: preparation.assetIds,
-			fromProjectId: args.fromProjectId,
-			toProjectId: args.toProjectId,
-			actorUserId: args.actorUserId,
-		});
-		const committed = await commitAppProjectMove(args.appId, {
-			expectedFromProjectId: args.fromProjectId,
-			toProjectId: args.toProjectId,
-			actorUserId: args.actorUserId,
-			assetIdMap,
-		});
+		const committed = await withStagedProjectMedia(
+			{
+				assetIds: preparation.assetIds,
+				fromProjectId: args.fromProjectId,
+				toProjectId: args.toProjectId,
+			},
+			(media) =>
+				commitAppProjectMove(args.appId, {
+					expectedFromProjectId: args.fromProjectId,
+					toProjectId: args.toProjectId,
+					actorUserId: args.actorUserId,
+					...media,
+				}),
+		);
 		if (committed.kind === "moved")
 			return {
 				kind: "moved",

@@ -7,11 +7,7 @@ import {
 	type CommCareServer,
 } from "@/lib/commcare/servers";
 import { getAppDb, withAppTx } from "@/lib/db/pg";
-import {
-	getHqCredentials,
-	hqConnectionDigest,
-	lockedConnection,
-} from "@/lib/db/settings";
+import { getHqCredentials, lockedHqTarget } from "@/lib/db/settings";
 import type { LookupTableId } from "@/lib/domain/lookupIds";
 import { lockLookupTablesForPublishInTransaction } from "@/lib/lookup/managed";
 import type { LookupScope } from "@/lib/lookup/types";
@@ -129,18 +125,7 @@ export async function recoverLookupCreate(
 				!table.takenOver)
 		)
 			return unavailable;
-		const current = await lockedConnection(tx, scope.actorId);
-		if (
-			!current?.commcare_username ||
-			current.commcare_server !== server ||
-			!current.approved_domains.some(({ name }) => name === domain) ||
-			hqConnectionDigest(
-				current.commcare_username,
-				current.connection_epoch,
-				server,
-				domain,
-			) !== grant.connectionDigest
-		)
+		if (!(await lockedHqTarget(tx, scope.actorId, key, grant.connectionDigest)))
 			return unavailable;
 		const destination = await readLookupJsonDestination(tx, key, {
 			lock: true,

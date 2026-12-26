@@ -1393,12 +1393,15 @@ execute` command after a production scan.
    reads held rows — a child's form showing its parent's name is
    reference data, and blanking it would recreate the
    hole-in-a-form trap the hold exists to prevent.
-   **`conversionImpact` (on the schema slice) is the consent
+   **`conversionImpact` (on the Project-bound store) is the consent
    preview**: given `(appId, caseType, property, toType)` it runs
    the migration's OWN cast (`tryCastValue`, same blank-value drop)
    over the migration's OWN population — every row of the app's
-   case type carrying the property, held cases included, no tenant
-   filter — and reports `totalWithValue` / `uncastable` /
+   case type carrying the property in that Project, held cases and
+   all owners included. The read rechecks the active app, Project and
+   current membership under lock (view in the builder, edit in an authoring
+   tool). One statement reads the values, stored type and hold status.
+   The preview reports `totalWithValue` / `uncastable` /
    `alreadyHeld` / value samples, so the consent surfaces (the
    builder's convert dialog, the SA `editField`'s
    needs-confirmation round) show exactly what the migration would

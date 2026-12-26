@@ -1174,12 +1174,9 @@ export function editMediaInLanguage(
  *
  * `failed` is not a state — the confirm step deletes the Postgres
  * row and, when unshared, the pending GCS object on validation failure.
- * A `pending` row left dangling by a client that never confirms is
- * filtered out of the library list and rejected by the validator gate;
- * its abandoned GCS object is reaped by the bucket's `pending/` lifecycle
- * rule (1-day TTL), and the dangling Postgres row stays harmless (it
- * never surfaces in the library or a shipped app — there is no row reaper
- * today, only the object-side lifecycle rule).
+ * An abandoned browser attempt stays out of the library and is rejected
+ * by the validator gate. The bucket's `pending/` rule reaps the object.
+ * Later uploads in the Project retire expired rows in bounded batches.
  *
  * The stored-record shapes live with their respective boundaries:
  * `MediaAssetDoc` (the `media_assets` row shape, `Date`-typed) in

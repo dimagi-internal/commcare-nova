@@ -19,11 +19,7 @@ import {
 	type CommCareServer,
 } from "@/lib/commcare/servers";
 import { type AppDatabase, getAppDb, withAppTx } from "@/lib/db/pg";
-import {
-	getHqCredentials,
-	hqConnectionDigest,
-	lockedConnection,
-} from "@/lib/db/settings";
+import { getHqCredentials, lockedHqTarget } from "@/lib/db/settings";
 import type { LookupTableId } from "@/lib/domain/lookupIds";
 import { LookupError } from "@/lib/lookup/errors";
 import { lockLookupTablesForPublishInTransaction } from "@/lib/lookup/managed";
@@ -213,18 +209,7 @@ async function requireCurrentTarget(
 			!table.takenOver)
 	)
 		return null;
-	const key = await lockedConnection(tx, scope.actorId);
-	if (
-		!key?.commcare_username ||
-		key.commcare_server !== target.server ||
-		!key.approved_domains.some(({ name }) => name === target.domain) ||
-		hqConnectionDigest(
-			key.commcare_username,
-			key.connection_epoch,
-			target.server,
-			target.domain,
-		) !== connection
-	)
+	if (!(await lockedHqTarget(tx, scope.actorId, target, connection)))
 		return null;
 	const mapped = await tx
 		.selectFrom("app_deployment_resources as r")

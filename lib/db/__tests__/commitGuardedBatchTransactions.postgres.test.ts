@@ -1467,10 +1467,20 @@ describe("commitGuardedBatch (Postgres)", () => {
 			.where("id", "=", appId)
 			.execute();
 
+		const targetDoc = toPersistableDoc({ ...doc, appId, appName: "Repaired" });
+		await expect(
+			appendSyntheticBatch({
+				appId,
+				expectedBaseSeq: 0,
+				targetDoc,
+				authority: { kind: "user", actorUserId: OWNER },
+			}),
+		).rejects.toBeInstanceOf(CommitReauthError);
+		expect(await readSeq(appId)).toBe(0);
 		await appendSyntheticBatch({
 			appId,
 			expectedBaseSeq: 0,
-			targetDoc: toPersistableDoc({ ...doc, appId, appName: "Repaired" }),
+			targetDoc,
 			authority: {
 				kind: "system",
 				actorId: "system:test-migration",

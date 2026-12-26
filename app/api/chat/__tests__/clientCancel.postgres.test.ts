@@ -1,5 +1,8 @@
+import { admittedDocument } from "@/__tests__/helpers/admittedSource";
 import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
+import { testMediaAssetId } from "@/__tests__/helpers/uuid";
 import { readOrchestrationHead } from "@/lib/agent/build/orchestratorState";
+import { insertReadyAsset } from "@/lib/db/mediaAssets";
 import { threadMessagesSql } from "@/lib/db/threadTranscript";
 /**
  * The chat POST against a real Postgres testcontainer: pinning the one
@@ -576,7 +579,10 @@ async function seedSnapshotApp(args: {
 	return { app, snapshot };
 }
 
-async function seedSerializeWaitEdit() {
+const WAIT_HOLDER = "other-member-wait-holder";
+async function seedSerializeWaitEdit(
+	options: { holdThroughTimeout?: boolean } = {},
+) {
 	await seedCanonicalApp({ id: WAIT_APP, name: "Waited edit app" });
 
 	const actualApps =
@@ -591,7 +597,7 @@ async function seedSerializeWaitEdit() {
 		"edit",
 	);
 	resolveAuthorizedAppSnapshotMock.mockResolvedValueOnce(initialSnapshot);
-	const priorRun = "other-member-wait-holder";
+	const priorRun = WAIT_HOLDER;
 	await actualApps.claimAndReserveRun(
 		WAIT_APP,
 		"edit",
@@ -601,8 +607,9 @@ async function seedSerializeWaitEdit() {
 		PROJECT,
 		REPLACEMENT_NONCE,
 	);
-	// The route's first actual claim observes this live holder. The other
-	// member then completes, so the route's waiting poll can own the next claim.
+	// Normally the first actual claim observes this holder and the next poll
+	// wins. A timeout instead leaves the other member holding the app.
+	if (options.holdThroughTimeout) return initialSnapshot;
 	claimAndReserveRunMock.mockImplementationOnce(
 		async (...args: Parameters<typeof actualApps.claimAndReserveRun>) => {
 			try {
@@ -851,34 +858,152 @@ describe("mid-run client disconnect", () => {
 });
 
 describe("serialize-with-wait authorized snapshot admission", () => {
-	it("refunds and stops as access_revoked when membership disappears after the claim", async () => {
-		await seedSerializeWaitEdit();
-		resolveAuthorizedAppSnapshotMock.mockImplementationOnce(
-			async (
-				...args: Parameters<
-					typeof import("@/lib/db/appAccess").resolveAuthorizedAppSnapshot
-				>
-			) => {
-				const { getAuthDb } = await import("@/lib/auth/db");
-				const authDb = await getAuthDb();
-				await authDb
-					.deleteFrom("auth_member")
-					.where("userId", "=", USER)
-					.where("organizationId", "=", PROJECT)
-					.execute();
-				const actualAccess =
-					await vi.importActual<typeof import("@/lib/db/appAccess")>(
-						"@/lib/db/appAccess",
-					);
-				return actualAccess.resolveAuthorizedAppSnapshot(...args);
-			},
-		);
+	const waitingAssetId = testMediaAssetId(
+		"80000000-0000-4000-8000-000000000011",
+	);
+	async function seedWaitingThread() {
+		const admittedSources = admittedDocument(waitingAssetId, PROJECT);
+		const source = admittedSources.get(waitingAssetId);
+		if (!source) throw new Error("Missing source");
+		await insertReadyAsset({
+			...source.asset,
+			assetId: waitingAssetId,
+			owner: MEMBER,
+		});
+		const { upsertThreadTurn } = await import("@/lib/db/threads");
+		expect(
+			await upsertThreadTurn({
+				target: { kind: "app", appId: WAIT_APP },
+				expectedProjectId: PROJECT,
+				actorUserId: MEMBER,
+				threadId: WAIT_THREAD,
+				threadType: "edit",
+				runId: WAIT_HOLDER,
+				streamId: "stream-owner",
+				holderNonce: REPLACEMENT_NONCE,
+				admittedSources,
+				messages: [
+					{
+						id: "m-owner",
+						role: "user",
+						parts: [{ type: "text", text: "the owner's turn" }],
+						metadata: {
+							attachments: [
+								{
+									assetId: waitingAssetId,
+									kind: "pdf",
+									filename: "requirements.pdf",
+									mimeType: "application/pdf",
+								},
+							],
+						},
+					},
+				],
+			}),
+		).toBe(true);
+	}
 
-		await expectSerializeWaitSnapshotFailure("access_revoked");
-	}, 30_000);
+	const waitingThread = async () => ({
+		...(await appDb
+			.selectFrom("threads")
+			.selectAll()
+			.select(threadMessagesSql().as("messages"))
+			.where("thread_id", "=", WAIT_THREAD)
+			.executeTakeFirstOrThrow()),
+		references: await appDb
+			.selectFrom("thread_media_refs")
+			.selectAll()
+			.where("thread_id", "=", WAIT_THREAD)
+			.execute(),
+		links: await appDb
+			.selectFrom("thread_source_links")
+			.selectAll()
+			.where("thread_id", "=", WAIT_THREAD)
+			.execute(),
+	});
+
+	it("retains an authorized timed-out instruction exactly once without taking over the other editor's thread", async () => {
+		const actualApps =
+			await vi.importActual<typeof import("@/lib/db/apps")>("@/lib/db/apps");
+		await seedSerializeWaitEdit({ holdThroughTimeout: true });
+		const clock = vi.spyOn(Date, "now");
+		try {
+			await seedWaitingThread();
+			const before = await waitingThread();
+			// Advance just the wall-clock deadline after two real conflicting
+			// claims. Keep Postgres I/O and stream timers on the real clock.
+			claimAndReserveRunMock
+				.mockImplementationOnce(actualApps.claimAndReserveRun)
+				.mockImplementationOnce(
+					async (...args: Parameters<typeof actualApps.claimAndReserveRun>) => {
+						try {
+							return await actualApps.claimAndReserveRun(...args);
+						} finally {
+							clock.mockReturnValue(Date.now() + 121_000);
+						}
+					},
+				);
+			const response = await post(waitingEditRequest());
+			expect(response.status).toBe(200);
+			expect(await responseText(response)).toContain("Still busy");
+			expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+			expect(claimAndReserveRunMock).toHaveBeenCalledTimes(2);
+			expect(await waitingThread()).toMatchObject({
+				run_id: WAIT_HOLDER,
+				active_stream_id: "stream-owner",
+				active_holder_nonce: REPLACEMENT_NONCE,
+				messages: [{ id: "m-owner" }, { id: "waiting-edit-user" }],
+				references: before.references,
+				links: before.links,
+			});
+			const app = await appDb
+				.selectFrom("apps")
+				.select(["lock_run_id", "lock_actor_user_id"])
+				.where("id", "=", WAIT_APP)
+				.executeTakeFirstOrThrow();
+			expect(app).toEqual({
+				lock_run_id: WAIT_HOLDER,
+				lock_actor_user_id: MEMBER,
+			});
+		} finally {
+			clock.mockRestore();
+			await actualApps.clearRunLockAndSettle(
+				WAIT_APP,
+				WAIT_HOLDER,
+				REPLACEMENT_NONCE,
+			);
+		}
+	});
+
+	for (const loss of ["removed", "viewer"] as const) {
+		it(`refunds and preserves the owning run's entire thread when the editor is ${loss} after the claim`, async () => {
+			await seedSerializeWaitEdit();
+			await seedWaitingThread();
+			const before = await waitingThread();
+			expect(before.references).toHaveLength(1);
+			expect(before.links).toHaveLength(1);
+			const actualAccess =
+				await vi.importActual<typeof import("@/lib/db/appAccess")>(
+					"@/lib/db/appAccess",
+				);
+			resolveAuthorizedAppSnapshotMock.mockImplementationOnce(
+				async (
+					...args: Parameters<typeof actualAccess.resolveAuthorizedAppSnapshot>
+				) => {
+					if (loss === "removed") await h.removeProjectMember(USER, PROJECT);
+					else await h.seedProjectMember(USER, PROJECT, "viewer");
+					return actualAccess.resolveAuthorizedAppSnapshot(...args);
+				},
+			);
+			await expectSerializeWaitSnapshotFailure("access_revoked");
+			expect(await waitingThread()).toEqual(before);
+		}, 30_000);
+	}
 
 	it("refunds and stops as app_changed instead of seeding from a different Project", async () => {
 		const initial = await seedSerializeWaitEdit();
+		await seedWaitingThread();
+		const before = await waitingThread();
 		resolveAuthorizedAppSnapshotMock.mockResolvedValueOnce({
 			...initial,
 			app: { ...initial.app, project_id: MOVED_PROJECT },
@@ -886,15 +1011,26 @@ describe("serialize-with-wait authorized snapshot admission", () => {
 		});
 
 		await expectSerializeWaitSnapshotFailure("app_changed");
+		expect(await waitingThread()).toEqual(before);
 	}, 30_000);
 
 	it("refunds and stops as internal when the post-claim snapshot read faults", async () => {
 		await seedSerializeWaitEdit();
+		await seedWaitingThread();
 		resolveAuthorizedAppSnapshotMock.mockRejectedValueOnce(
 			new Error("authorized snapshot connection dropped"),
 		);
 
 		await expectSerializeWaitSnapshotFailure("internal");
+		// A transient failure still retains the authorized editor's instruction.
+		expect(await waitingThread()).toMatchObject({
+			active_stream_id: "stream-owner",
+			active_holder_nonce: REPLACEMENT_NONCE,
+			messages: [
+				{ id: "m-owner", role: "user" },
+				{ id: "waiting-edit-user", role: "user" },
+			],
+		});
 	}, 30_000);
 });
 
@@ -976,6 +1112,57 @@ describe("pause-stamp ownership admission", () => {
 		expect(app.res_settled).toBe(true);
 		expect(app.lock_run_id).toBeNull();
 	}, 30_000);
+
+	for (const loss of ["deleted", "downgraded"] as const) {
+		it(`stops on the first pause denial and refunds the holder when ${loss}`, async () => {
+			await seedFeedEditApp();
+			configurePausedAgent();
+			const actualApps =
+				await vi.importActual<typeof import("@/lib/db/apps")>("@/lib/db/apps");
+			await h.seedProjectMember(MEMBER, PROJECT, "admin");
+			setAwaitingInputMock.mockImplementationOnce(
+				async (...args: Parameters<typeof actualApps.setAwaitingInput>) => {
+					if (loss === "deleted")
+						await actualApps.softDeleteApp(args[0], MEMBER);
+					else await h.seedProjectMember(USER, PROJECT, "viewer");
+					return actualApps.setAwaitingInput(...args);
+				},
+			);
+			const response = await post(editTurnRequest());
+			expect(response.status).toBe(200);
+			const wire = await responseText(response);
+			const denial = wire
+				.split("\n")
+				.find((line) => line.includes('"type":"access_revoked"'));
+			expect(denial).toContain('"fatal":true');
+			expect(wire).not.toContain('"type":"data-input-round"');
+			expect(wire).toContain('"type":"data-credit-refund"');
+			expect(setAwaitingInputMock).toHaveBeenCalledTimes(1);
+			expect(
+				await appDb
+					.selectFrom("threads")
+					.select(["active_stream_id", "active_holder_nonce", "input_round"])
+					.where("thread_id", "=", THREAD)
+					.executeTakeFirstOrThrow(),
+			).toEqual({
+				active_stream_id: null,
+				active_holder_nonce: null,
+				input_round: null,
+			});
+			expect(
+				await appDb
+					.selectFrom("apps")
+					.select(["awaiting_input", "lock_run_id", "res_settled"])
+					.where("id", "=", FEED_APP)
+					.executeTakeFirstOrThrow(),
+			).toEqual({
+				awaiting_input: false,
+				lock_run_id: null,
+				res_settled: true,
+			});
+			expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
+		});
+	}
 
 	it("takes the failure funnel when pause persistence faults instead of claiming a resumable pause", async () => {
 		await seedFeedEditApp();
@@ -1662,6 +1849,8 @@ describe("server-derived build-vs-edit mode", () => {
 		const wire = await responseText(response);
 		expect(wire).not.toContain('"fatal":true');
 
+		expect(wire).toContain('"type":"data-build-session"');
+		expect(wire).not.toContain('"type":"data-design-session"');
 		/* The stale EDIT claim rejected against the locked build-shaped row and
 		 * the retry adopted BUILD at the build rate. */
 		const firstClaim = claimAndReserveRunMock.mock.calls[0];
@@ -1681,6 +1870,7 @@ describe("server-derived build-vs-edit mode", () => {
 		expect(runBuildOrchestrationMock.mock.calls[0]?.[0]).toMatchObject({
 			designSessionId: DIRECT_ADOPT_SESSION,
 			proposedAppId: DIRECT_ADOPT_APP,
+			threadTarget: { kind: "app", appId: DIRECT_ADOPT_APP },
 			materializedAppId: DIRECT_ADOPT_APP,
 		});
 
@@ -1958,66 +2148,6 @@ describe("barrier persistence", () => {
 			error_type: null,
 			lock_run_id: null,
 		});
-	}, 30_000);
-
-	it("a bailed POST leaves the owning run's marker and transcript alone (merge-only)", async () => {
-		/* Another run owns this thread; this POST wins the serialize wait and
-		 * then bails on the snapshot read. Its fold directive is `skip`
-		 * (it never persisted the turn), so the owner's marker and message
-		 * survive, and no empty assistant shell appears — only the bailed
-		 * history merge the bail path has always done. */
-		await seedSerializeWaitEdit();
-		await insertThreadFixture(appDb, {
-			thread_id: WAIT_THREAD,
-			app_id: WAIT_APP,
-			created_at: new Date().toISOString(),
-			updated_at: new Date().toISOString(),
-			thread_type: "edit",
-			summary: "Owned by another run",
-			run_id: "run-owner",
-			active_stream_id: "stream-owner",
-			active_holder_nonce: REPLACEMENT_NONCE,
-			messages: JSON.stringify([
-				{
-					id: "m-owner",
-					role: "user",
-					parts: [{ type: "text", text: "the owner's turn" }],
-				},
-			]),
-		});
-		resolveAuthorizedAppSnapshotMock.mockImplementationOnce(
-			async (
-				...args: Parameters<
-					typeof import("@/lib/db/appAccess").resolveAuthorizedAppSnapshot
-				>
-			) => {
-				const { getAuthDb } = await import("@/lib/auth/db");
-				const authDb = await getAuthDb();
-				await authDb
-					.deleteFrom("auth_member")
-					.where("userId", "=", USER)
-					.where("organizationId", "=", PROJECT)
-					.execute();
-				const actualAccess =
-					await vi.importActual<typeof import("@/lib/db/appAccess")>(
-						"@/lib/db/appAccess",
-					);
-				return actualAccess.resolveAuthorizedAppSnapshot(...args);
-			},
-		);
-
-		const response = await post(waitingEditRequest());
-		expect(response.status).toBe(200);
-		await responseText(response);
-
-		const thread = await threadRow(WAIT_THREAD);
-		expect(thread.active_stream_id).toBe("stream-owner");
-		expect(thread.active_holder_nonce).toBe(REPLACEMENT_NONCE);
-		expect(thread.messages.map((m) => m.id)).toEqual([
-			"m-owner",
-			"waiting-edit-user",
-		]);
-		expect(thread.messages.every((m) => m.role === "user")).toBe(true);
 	}, 30_000);
 
 	it("a completed run whose marker retirement cannot land projects RETIRED, not interrupted — no phantom re-drive", async () => {

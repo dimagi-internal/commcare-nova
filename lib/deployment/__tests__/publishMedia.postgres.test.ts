@@ -35,6 +35,7 @@ import {
 	isSaveCounterPath,
 	withHqPeer,
 } from "@/__tests__/helpers/hqSaveCounter";
+import { withHttpPeer } from "@/__tests__/helpers/httpPeer";
 import {
 	type RetainedPublishRead,
 	replyRetained,
@@ -48,7 +49,9 @@ import { mediaUploadBatches } from "@/lib/commcare/multimedia/uploadBatches";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { restoreApp, softDeleteApp } from "@/lib/db/apps";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
+import { deleteCommCareSettings } from "@/lib/db/settings";
 import type { BlueprintDoc, MediaAssetId } from "@/lib/domain";
+import { log } from "@/lib/logger";
 import { createLookupTable, replaceLookupRows } from "@/lib/lookup/service";
 import { PLAN_FEATURE_IDS } from "@/lib/publish/planFeatures";
 import { streamAsset } from "@/lib/storage/media";
@@ -56,10 +59,12 @@ import {
 	APP_READ_BACK_FAILED_WARNING,
 	HQ_CHANGED_DURING_PUSH_MESSAGE,
 	MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+	MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
 	MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING,
 } from "../remoteChanges";
 import type { PublishOutcome } from "../service";
 import {
+	type HqManagementGrant,
 	readAppBaseline,
 	readDeployment,
 	readTargetIdentity,
@@ -210,10 +215,11 @@ async function seed(doc: BlueprintDoc) {
 function publish(
 	doc: BlueprintDoc,
 	discardRemoteChanges?: readonly RemoteChangeDiscard[],
+	requireOperation?: HqManagementGrant,
 ): Promise<PublishOutcome> {
 	return publishAppToHq({
 		requireHqImport: null,
-		scope: SCOPE,
+		scope: { ...SCOPE, requireOperation },
 		...TARGET,
 		doc,
 		compiledAtSeq: 0,
@@ -569,6 +575,166 @@ it.each(["refresh", "take"] as const)(
 				[WIRE]: "acknowledged-image",
 				[other]: "hq-sign",
 			});
+		});
+	},
+);
+
+it("retries a transient media grant read before opening a single hold", async () => {
+	const doc = await seed(withImage(clinicVisitsDocument()));
+	await withPeer(async (peer) => {
+		accepted(peer, 201);
+		serve(peer, "source-shell");
+		accepted(peer, 200);
+		serve(peer, "source-live");
+		mediaTaken(peer, "after-retry");
+		let failed = false;
+		const outcome = await publish(doc, undefined, async (tx) => {
+			if (!tx || failed || saves.at(HQ_APP) !== 2) return;
+			failed = true;
+			throw Object.assign(new Error("serialization failure"), {
+				code: "40001",
+			});
+		});
+		expect(failed).toBe(true);
+		expect(outcome.landed).toBe(true);
+		expect(await record()).toEqual({ [WIRE]: "after-retry" });
+		expect(await openMediaWrites()).toEqual([]);
+		expect(
+			requests(peer).filter((line) => line.startsWith("POST ")),
+		).toHaveLength(3);
+	});
+});
+
+it.each(["final receipt", "media admission", "media recheck"] as const)(
+	"keeps an accepted import and withholds the deployment when the %s grant read faults",
+	async (stage) => {
+		const media = stage !== "final receipt";
+		const doc = await seed(
+			media ? withImage(clinicVisitsDocument()) : clinicVisitsDocument(),
+		);
+		const fault = Object.assign(new Error("unavailable private grant detail"), {
+			code: "57P01",
+		});
+		await withPeer(async (peer) => {
+			accepted(peer, 201);
+			serve(peer, "source-shell");
+			accepted(peer, 200);
+			serve(peer, "source-live");
+			const outcome = await publish(doc, undefined, async (tx) => {
+				if (saves.at(HQ_APP) !== 2) return;
+				if (media) {
+					const held = await tx
+						?.selectFrom("hq_remote_writes")
+						.select("id")
+						.where("write_kind", "=", "media")
+						.where(openRemoteWrite)
+						.executeTakeFirst();
+					if (tx && (stage === "media admission" ? !held : held)) throw fault;
+				} else if (!tx) throw fault;
+			});
+			expect(outcome).toMatchObject({
+				landed: true,
+				deployment: null,
+				sent: [expect.objectContaining({ kind: "app", remoteId: HQ_APP })],
+				artifact: { hqAppId: HQ_APP },
+				warnings: media
+					? [expect.stringContaining("couldn't confirm access")]
+					: [],
+			});
+			expect((await readAppBaseline(SCOPE, TARGET))?.origin).toBe("push");
+			expect((await readDeployment(SCOPE, TARGET))?.deployment.state).toBe(
+				"uploaded",
+			);
+			expect(await openMediaWrites()).toEqual([]);
+			expect(requests(peer).filter((line) => line.startsWith("POST "))).toEqual(
+				[`POST ${IMPORT}`, `POST ${IMPORT}`],
+			);
+			expect(log.error).toHaveBeenCalledWith(
+				"[deployment] deployment details unavailable after an import landed",
+				undefined,
+				{
+					appId: APP,
+					domain: "clinic",
+					after: "publish",
+					errorName: "Error",
+					errorCode: "57P01",
+				},
+			);
+			expect(
+				JSON.stringify([outcome, vi.mocked(log.error).mock.calls]),
+			).not.toContain(fault.message);
+		});
+	},
+);
+
+it.each(["import", "media"] as const)(
+	"releases an unsent %s when the publisher disconnects during its final destination check",
+	async (stage) => {
+		const doc = await seed(withImage(clinicVisitsDocument()));
+		await withHttpPeer(async (peer) => {
+			let disconnected = false;
+			let retry = false;
+			request(peer, `/a/clinic/apps/view/${HQ_APP}/current_version/`)
+				.reply(async () => {
+					const pending = await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where("write_kind", "=", stage)
+						.where(openRemoteWrite)
+						.executeTakeFirst();
+					if (disconnected) retry = true;
+					if (pending && !disconnected) {
+						await deleteCommCareSettings(ACTOR);
+						disconnected = true;
+						if (stage === "import")
+							return {
+								statusCode: 429,
+								data: "",
+								responseOptions: { headers: { "retry-after": "0" } },
+							};
+					}
+					return {
+						statusCode: 200,
+						data: JSON.stringify({
+							currentVersion: saves.at(HQ_APP),
+							latestBuild: null,
+							latestReleasedBuild: null,
+						}),
+					};
+				})
+				.persist();
+			accepted(peer, 201);
+			serve(peer, "source-shell");
+			if (stage === "import") {
+				await expect(publish(doc)).rejects.toMatchObject({
+					code: "not_permitted",
+					message: expect.stringContaining("CommCare HQ connection changed"),
+				});
+				expect(requests(peer)).toEqual([`POST ${IMPORT}`, `GET ${SOURCE}`]);
+			} else {
+				accepted(peer, 200);
+				serve(peer, "source-live");
+				const outcome = await publish(doc);
+				expect(outcome).toMatchObject({
+					landed: true,
+					warnings: expect.arrayContaining([
+						MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
+					]),
+				});
+				expect(requests(peer)).not.toContain(`POST ${MEDIA}`);
+				expect((await readAppBaseline(SCOPE, TARGET))?.origin).toBe("push");
+			}
+			expect(disconnected).toBe(true);
+			expect(retry).toBe(false);
+			expect(
+				await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where(openRemoteWrite)
+					.execute(),
+			).toEqual([]);
 		});
 	},
 );
@@ -1264,6 +1430,11 @@ describe("the record after an upload", () => {
 	 * record that names the Project's other members. */
 	const COLLEAGUE = "colleague-who-confirmed";
 	it.each([
+		[
+			"left on a disconnected HQ account",
+			() => deleteCommCareSettings(ACTOR),
+			true,
+		],
 		["deleted", () => softDeleteApp(APP, "creator"), false],
 		[
 			"left to a publisher who can only view it",
@@ -1306,7 +1477,11 @@ describe("the record after an upload", () => {
 				serve(peer, "source-live");
 				const outcome = await publish(doc);
 				if (!outcome.landed) throw new Error("Expected the publish to land");
-				expect(outcome.warnings).toContain(MEDIA_NOT_SENT_AFTER_ACCESS_WARNING);
+				expect(outcome.warnings).toContain(
+					loss === "left on a disconnected HQ account"
+						? MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING
+						: MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+				);
 				expect(requests(peer, sent)).not.toContain(`POST ${MEDIA}`);
 				expect(outcome.sent).toEqual([
 					expect.objectContaining({

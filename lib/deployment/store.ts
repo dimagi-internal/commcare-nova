@@ -76,6 +76,7 @@ import {
 	DeploymentEndedError,
 	DeploymentError,
 	deploymentNotFound,
+	MediaGrantReadError,
 } from "./errors";
 import {
 	type HqMediaObservation,
@@ -94,6 +95,7 @@ import {
 	journalLookupJsonOperation,
 	type LookupJsonDestinationKey,
 	type LookupJsonDispatch,
+	type LookupJsonDispatchGrant,
 	type LookupJsonJournalEntry,
 	type LookupJsonRewriteRequest,
 	type LookupJsonSettlement,
@@ -1790,7 +1792,10 @@ export async function readHqAppClaims(input: {
 				FROM auth_member AS owner_member
 				LEFT JOIN auth_user AS owner_user ON owner_user.id = owner_member."userId"
 				WHERE owner_member."organizationId" = app.project_id
-					AND 'owner' = ANY(string_to_array(owner_member.role, ','))
+					AND EXISTS (
+						SELECT FROM string_to_table(owner_member.role, ',') AS part(value)
+						WHERE part.value ~ '^[[:space:]]*owner[[:space:]]*$'
+					)
 				ORDER BY owner_user.name COLLATE "C", owner_member."userId" COLLATE "C"
 			) AS owner_names
 		FROM app_deployment_resources AS mapping
@@ -3576,7 +3581,7 @@ const REMOTE_WRITE_HOLD_SECONDS = {
 	"lookup-json": HQ_LOOKUP_JSON_WRITE_DEADLINE_MS / 1_000 + 5 * 60,
 	/** One batch of places: its 30-second deadline, then five minutes. */
 	places: 30 + 5 * 60,
-	/** A worker's create and its places' update, 30 seconds each, then five minutes. */
+	/** Keep the create open through a possible place assignment and the grace period. */
 	worker: 2 * 30 + 5 * 60,
 } as const;
 
@@ -3744,6 +3749,19 @@ export async function admitAppWrite(
 			| { readonly writeKind: "media"; readonly compiledAtSeq?: number }
 		),
 ): Promise<AppWriteAdmission> {
+	async function checkGrant(read: () => void | Promise<void>) {
+		try {
+			await read();
+		} catch (error) {
+			if (
+				input.writeKind !== "media" ||
+				error instanceof DeploymentError ||
+				error instanceof DeploymentEndedError
+			)
+				throw error;
+			throw new MediaGrantReadError(error);
+		}
+	}
 	return withAppTx(async (tx) => {
 		await lockHqApp(tx, {
 			server: target.server,
@@ -3754,11 +3772,13 @@ export async function admitAppWrite(
 		if (input.reviewedRole !== undefined && role !== input.reviewedRole)
 			return { kind: "mapping-moved" };
 		const row = await lockDeploymentRow(tx, scope, target);
-		await authorizePublishDecision(
-			tx,
-			scope,
-			row.id,
-			input.requireHqImport ?? input.manageInstallations,
+		await checkGrant(() =>
+			authorizePublishDecision(
+				tx,
+				scope,
+				row.id,
+				input.requireHqImport ?? input.manageInstallations,
+			),
 		);
 		if (row.endings !== input.expectedEndings) {
 			throw new DeploymentEndedError(
@@ -3859,7 +3879,7 @@ export async function admitAppWrite(
 					targetIdentityReceiptDigest(identity)
 				: sameTargetIdentity(input.compiledIdentity, identity);
 		if (!identityAgrees) return { kind: "mapping-moved" };
-		await scope.requireOperation?.(tx);
+		await checkGrant(() => scope.requireOperation?.(tx));
 		// A profile review can appear or be cleared during preflight. An attempt
 		// that saw protection retains its original grant and claim.
 		const candidate = input.emptyInstallations;
@@ -3930,6 +3950,30 @@ export async function admitAppWrite(
 				}),
 		};
 	});
+}
+
+/** A send may wait on a throttle window, a save-counter read or media checks.
+ * Recheck the grant and deployment under the original fence, without
+ * opening another write or consuming the publish's confirmations again. */
+export async function recheckPublishAuthority(
+	scope: DeploymentScope,
+	target: DeploymentTargetKey,
+	fence: DeploymentFence,
+): Promise<void> {
+	await withDeploymentRow(
+		scope,
+		target,
+		{ ensure: false, ...fence },
+		async (tx, row) => {
+			await scope.requireOperation?.(tx);
+			await authorizePublishDecision(
+				tx,
+				scope,
+				row.id,
+				fence.manageInstallations,
+			);
+		},
+	);
 }
 
 /** The last read stopped an admitted import before a byte was sent. Settle
@@ -4471,8 +4515,10 @@ export function dispatchLookupJsonWrite(
 	key: LookupJsonDestinationKey,
 	operationId: string,
 	writeIds: readonly string[],
+	authorize?: LookupJsonDispatchGrant,
 ): Promise<LookupJsonDispatch> {
 	return withAppTx(async (tx) => {
+		await authorize?.(tx);
 		const dispatch = await dispatchLookupJsonOperation(
 			tx,
 			key,
@@ -4483,13 +4529,16 @@ export function dispatchLookupJsonWrite(
 			await tx
 				.updateTable("hq_remote_writes")
 				.set({
-					held_until: sql<Date>`greatest(held_until, now() + make_interval(secs => ${REMOTE_WRITE_HOLD_SECONDS["lookup-json"]}))`,
+					held_until: sql<Date>`greatest(held_until, clock_timestamp() + make_interval(secs => ${REMOTE_WRITE_HOLD_SECONDS["lookup-json"]}))`,
 				})
 				.where(sql<SqlBool>`id = ANY(${sql.val(writeIds)}::uuid[])`)
 				.where("settled_at", "is", null)
 				.execute();
 		if (dispatch === "expired")
 			await settleRemoteWritesIn(tx, writeIds, { kind: "settled" });
+		// Take the grant locks before the destination, then check expiry
+		// again once the destination and remote writes can no longer block.
+		if (dispatch === "sending") await authorize?.(tx);
 		return dispatch;
 	});
 }
@@ -7136,7 +7185,8 @@ export async function recordPushedResources(
 
 /**
  * Record the levels a person confirmed take workers in the project space,
- * immediately before provisioning writes the first account there. Under the
+ * immediately before the username search. Even a search without new
+ * confirmations needs current permission and the original HQ connection. Under the
  * fence: an ending since throws `DeploymentEndedError` and records nothing.
  * One already in force is kept as it is, so its first confirmer stays on
  * record.
@@ -7147,13 +7197,13 @@ export async function recordWorkerLevelConfirmations(
 	levelCodes: readonly string[],
 	fence: DeploymentFence,
 ): Promise<void> {
-	if (levelCodes.length === 0) return;
 	await withDeploymentRow(
 		scope,
 		target,
 		{ ensure: false, expectedEndings: fence.expectedEndings },
 		async (tx, row) => {
 			await scope.requireOperation?.(tx);
+			if (levelCodes.length === 0) return;
 			await insertDeploymentConfirmationsInTransaction(
 				tx,
 				row.id,

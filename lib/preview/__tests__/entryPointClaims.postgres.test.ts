@@ -173,7 +173,7 @@ function storeAs(ownerId: string): CaseStore {
 		ownerId,
 		db: dbHandle.db as unknown as Kysely<Database>,
 		sampleGenerator: new HeuristicCaseGenerator(),
-		authorizeMutation: async () => ({ appMutationSeq: 4 }),
+		authorizeAccess: async () => ({ appMutationSeq: 4 }),
 	});
 }
 

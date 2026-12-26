@@ -1610,9 +1610,9 @@ elements nested 256 deep and 512 namespace declarations a document), since a tex
 none of them: `<a/>` is a node in four characters and each declaring element copies its scope.
 `tryParseXml` names which of the four a failure is (`doctype`, `xml-version`, `malformed`,
 `over-limit`), answers the nodes a parse built, and no caller reads a message to tell. Every form
-text CommCare HQ holds is parsed through `heldXmlParse`, whose process-wide cache is weighed by
-those nodes (`PARSED_FORM_NODES_HELD`, about 64 MiB of trees), and a bring-in counts its forms'
-nodes before anything reads them, refusing an app past `HQ_BRING_IN_READING_MAX_XML_NODES` as
+text CommCare HQ holds is parsed through `heldXmlParse`. Its process-wide cache caps both the
+nodes it holds (`PARSED_FORM_NODES_HELD`) and the source keys of successes and failures together
+(`FORM_TEXTS_HELD_CHARACTERS`). A bring-in counts its forms' nodes before anything reads them, refusing an app past `HQ_BRING_IN_READING_MAX_XML_NODES` as
 `too-large` (`lib/deployment/reading/gather.ts::formsWithinReading`). Every JSON text CommCare HQ
 wrote becomes values through one function, `hq/jsonText.ts::parseHqJsonText` (an answer's body, a
 write's acknowledgement, a stored baseline, the JSON a form's source holds): each object of it has
@@ -2834,6 +2834,12 @@ Per-surface visibility lives on the column. The `MISSING_CASE_LIST_COLUMNS` comp
 The `interval` kind covers both relative-interval and threshold-flag UX through one `display` discriminator. `display: "always"` always shows the relative interval (the runtime label decorates the cell when the threshold is exceeded); `display: "flag"` only shows the `text` slot when the threshold is exceeded (otherwise empty cell). Both arms share the same `(threshold, unit)` mechanics; the dispatcher in `columns.ts` switches on `column.display` to pick the per-arm wire emission.
 
 ## CommCare HQ upload
+
+`importApp` rechecks the publisher's grant before every final counter read
+and after a successful one, before sending the app. The username search
+and lookup write permission check use the same `readHqJson` authorization
+hook. A retry after a 429 or a lost connection checks again. If that grant
+ends, the publisher settles an unsent hold.
 
 `importApp` creates an app, or — given the optional HQ app id — updates that
 app in place: HQ's import endpoint takes an `app_id` multipart field

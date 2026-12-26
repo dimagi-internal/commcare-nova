@@ -36,6 +36,7 @@
  * the event log is not.
  */
 
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import {
 	readToolLookupCatalog,
 	readToolLookupDefinitions,
@@ -47,7 +48,6 @@ import type {
 } from "@/lib/agent/toolExecutionContext";
 import { type SavedDataReview, savedDataReview } from "@/lib/agent/toolResults";
 import type { CanonicalMutationHost } from "@/lib/agent/workspace/canonicalHost";
-import { withSchemaContext } from "@/lib/case-store";
 import { applyBlueprintChange } from "@/lib/db/applyBlueprintChange";
 import type { PreparedMutationCandidate } from "@/lib/doc/commitVerdicts";
 import {
@@ -92,8 +92,7 @@ export interface McpContextOptions {
 	/** MCP progress-notification emitter. No-op if the client didn't opt in. */
 	progress: ProgressEmitter;
 	/** The retype-impact lookup behind `ToolInvocationContext.conversionImpact`
-	 * — `initMcpCall` binds the schema store's `conversionImpact` to this
-	 * app. */
+	 * bound to this app, Project and actor by `initMcpCall`. */
 	conversionImpact: ConversionImpactFn;
 }
 
@@ -417,8 +416,11 @@ export function initMcpCall(
 		runId,
 		logWriter,
 		progress,
-		conversionImpact: async (args) =>
-			(await withSchemaContext()).conversionImpact({ appId, ...args }),
+		conversionImpact: (args) =>
+			readToolConversionImpact(
+				{ appId, projectId, actorUserId: ctx.userId },
+				args,
+			),
 	});
 	return { mcpCtx, logWriter, runId, progress };
 }

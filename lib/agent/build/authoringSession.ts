@@ -26,6 +26,7 @@ import {
 	ChangeSetMutationWorkspace,
 	type ChangeSetWorkspaceHost,
 } from "@/lib/agent/change-set/workspace";
+import { readToolConversionImpact } from "@/lib/agent/conversionImpact";
 import { readToolLookupDefinitions } from "@/lib/agent/lookupContext";
 import { PlanConflictError } from "@/lib/agent/planning/plan";
 import {
@@ -42,7 +43,6 @@ import type {
 	ToolInvocationContext,
 	WorkspaceSnapshot,
 } from "@/lib/agent/workspace/types";
-import { withSchemaContext } from "@/lib/case-store";
 import type { AppMaterializationReceipt } from "@/lib/db/appGenesis";
 import { loadApp } from "@/lib/db/apps";
 import {
@@ -134,13 +134,15 @@ export class AuthoringSession {
 					chatRunHolder: this.holder,
 					requestId: "catalog",
 				}),
-			conversionImpact: async (args) =>
-				this.appId
-					? (await withSchemaContext()).conversionImpact({
-							...args,
-							appId: this.appId,
-						})
-					: { totalWithValue: 0, uncastable: 0, alreadyHeld: 0, samples: [] },
+			conversionImpact: (input) =>
+				readToolConversionImpact(
+					{
+						appId: this.appId,
+						projectId: this.authority.projectId,
+						actorUserId: this.authority.actorUserId,
+					},
+					input,
+				),
 		};
 	}
 	async ensureWorkspace() {

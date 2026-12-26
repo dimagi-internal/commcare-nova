@@ -39,6 +39,7 @@
 // `lib/case-store/migrations/`. No harness-only schema shape that could mask a
 // migration bug.
 
+import { randomUUID } from "node:crypto";
 import {
 	PostgreSqlContainer,
 	type StartedPostgreSqlContainer,
@@ -96,6 +97,19 @@ const NON_DURABLE_SETTINGS = [
  */
 let runningContainer: StartedPostgreSqlContainer | null = null;
 
+/** The test image creates a superuser. Keep the ephemeral host port local
+ * as well as using a fresh password per run. Testcontainers' ordinary
+ * withExposedPorts sets the host port but leaves HostIp to Docker. */
+class LocalPostgresContainer extends PostgreSqlContainer {
+	constructor(image: string) {
+		super(image);
+		this.withPassword(randomUUID());
+		this.hostConfig.PortBindings = {
+			"5432/tcp": [{ HostIp: "127.0.0.1", HostPort: "0" }],
+		};
+	}
+}
+
 /**
  * Boot the container, retrying past a registry that answered badly.
  *
@@ -120,7 +134,7 @@ async function startContainer(): Promise<StartedPostgreSqlContainer> {
 
 	for (let attempt = 1; attempt <= attempts; attempt++) {
 		try {
-			return await new PostgreSqlContainer(IMAGE_TAG)
+			return await new LocalPostgresContainer(IMAGE_TAG)
 				.withDatabase(DATABASE_NAME)
 				.withCommand([
 					"postgres",

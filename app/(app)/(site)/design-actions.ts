@@ -8,8 +8,8 @@
  * state down mid-flight.
  *
  * The caller sends only the design-session id. Its Project is resolved
- * server-side through the shared generation-target resolver, so a forged or
- * stale Project id cannot be presented, and every denial — unknown id, another
+ * on the locked row by the discard transaction, so a forged or stale
+ * Project id cannot be presented, and every denial — unknown id, another
  * tenant's id, an under-privileged member — collapses to the same not-found
  * message.
  */
@@ -18,17 +18,13 @@
 
 import { revalidatePath } from "next/cache";
 import { getSession } from "@/lib/auth-utils";
-import { AppAccessError } from "@/lib/db/appAccess";
-import {
-	AppProjectChangedError,
-	CommitReauthError,
-} from "@/lib/db/commitGuard";
+import { CommitReauthError } from "@/lib/db/commitGuard";
 import {
 	DesignSessionBusyError,
 	DesignSessionStateError,
 	discardDesignSession,
 } from "@/lib/db/designSessions";
-import { resolveGenerationTargetScope } from "@/lib/db/generationTargetScope";
+import { designSessionIdSchema } from "@/lib/db/generationTargets";
 import { log } from "@/lib/logger";
 
 export type DiscardDesignResult =
@@ -51,16 +47,9 @@ export async function discardDesign(
 			return { success: false, error: "Missing design identifier." };
 		}
 
-		const scope = await resolveGenerationTargetScope(
-			{ kind: "design-session", designSessionId },
-			session.user.id,
-			"edit",
-		);
-		await discardDesignSession(
-			designSessionId,
-			session.user.id,
-			scope.projectId,
-		);
+		const parsed = designSessionIdSchema.safeParse(designSessionId);
+		if (!parsed.success) return { success: false, error: NOT_FOUND };
+		await discardDesignSession(parsed.data, session.user.id);
 		revalidatePath("/");
 		return { success: true };
 	} catch (err) {
@@ -69,16 +58,9 @@ export async function discardDesign(
 			 * message already names what to do about it. */
 			return { success: false, error: err.message };
 		}
-		if (err instanceof DesignSessionStateError) {
-			return {
-				success: false,
-				error: err.reason === "not_found" ? NOT_FOUND : err.message,
-			};
-		}
 		if (
-			err instanceof AppAccessError ||
-			err instanceof CommitReauthError ||
-			err instanceof AppProjectChangedError
+			err instanceof DesignSessionStateError ||
+			err instanceof CommitReauthError
 		) {
 			return { success: false, error: NOT_FOUND };
 		}

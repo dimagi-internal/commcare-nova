@@ -264,6 +264,9 @@ export async function streamObjectWith<T>(opts: {
 	/** Called per streamed chunk (reasoning OR output) with its character count —
 	 *  real token flow a caller maps to a progress signal (e.g. signal-grid energy). */
 	onProgress?: (deltaChars: number) => void;
+	/** Await one usage receipt per call, including a failed stream that
+	 *  reported tokens. Independent of output parsing and publication. */
+	onUsage?: (usage: LanguageModelUsage) => void | Promise<void>;
 	/** Cancels the provider call; the AI SDK rejects with its abort error,
 	 *  which propagates like any other non-object failure. */
 	abortSignal?: AbortSignal;
@@ -276,6 +279,7 @@ export async function streamObjectWith<T>(opts: {
 	// can observe any it didn't await (a stream-stopping error jumps to the catch
 	// before they're awaited — see below). PromiseLike, so wrap to attach a handler.
 	let pending: PromiseLike<unknown>[] = [];
+	let receipt: LanguageModelUsage | undefined;
 	try {
 		// Two branches: a native `file` block,
 		// or ONE messages-form call for text-with-optional-images (a bare string
@@ -321,7 +325,12 @@ export async function streamObjectWith<T>(opts: {
 				});
 
 		const outputPromise = result.output;
-		const usagePromise = result.usage;
+		// The SDK can report a billable response.failed after the stream
+		// iterator has thrown. Keep that receipt on both drain paths.
+		const usagePromise = result.usage.then((usage) => {
+			receipt = usage;
+			return usage;
+		});
 		const warningsPromise = result.warnings;
 		const finishReasonPromise = result.finishReason;
 		pending = [
@@ -412,14 +421,23 @@ export async function streamObjectWith<T>(opts: {
 		// Do not detach them with catch-and-ignore callbacks.
 		await Promise.allSettled(pending);
 		if (NoObjectGeneratedError.isInstance(err)) {
+			receipt ??= err.usage;
 			await logUnparseableStructuredOutput(err);
 			return {
 				object: null,
-				usage: err.usage,
+				usage: receipt,
 				warnings: undefined,
 				finishReason: err.finishReason,
 			};
 		}
 		throw err;
+	} finally {
+		// Both paths joined the SDK promises. An interrupted stream with no
+		// reported tokens can still have an empty usage object.
+		if (
+			receipt &&
+			(receipt.inputTokens !== undefined || receipt.outputTokens !== undefined)
+		)
+			await opts.onUsage?.(receipt);
 	}
 }

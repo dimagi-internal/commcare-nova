@@ -1695,6 +1695,12 @@ Web Apps grids omit spoken labels. Android grids play a label on hold and
 Preview also offers a keyboard-accessible player. A list offers the player
 beside its choice on either platform.
 
+`MenuPlaybackScope` in `PreviewShell` owns each browser player started by a
+hold. The recording continues when release opens the choice and hides the
+menu. Playback ends with the recording, on error, on leaving the Preview run
+or page, or synchronously when Project access resets. The reset also stops
+the browser reading a question aloud, since its text may hold case values.
+
 An item off the menu (`hiddenFromMenu`) is `hidden` before its condition is
 read, and a module off the menu takes its forms off with it, and its child
 modules too unless it shows its forms in the menu above, where a child that
@@ -2587,8 +2593,9 @@ Case-data authoring is builder chrome, never simulated-app UI. `BreadcrumbStrip`
 
 The Case data manager's app-wide property-rename review uses
 `engine/casePropertyRenamePreflight.ts`, not an optimistic client row count.
-The action authorizes current Project view access, loads the authoritative
-Blueprint and mutation sequence, admits the exact exclusive rename, evaluates
+The action returns the same unavailable result for a missing app, a deleted
+app and a caller without access. With current Project view access it loads
+the authoritative Blueprint and mutation sequence, admits the exact exclusive rename, evaluates
 the complete candidate with the current lookup-definition snapshot, and reads
 all live and parked storage counts in that same transaction. Its result is
 explanatory only: no write token exists. A scope change makes

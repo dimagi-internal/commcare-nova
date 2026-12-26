@@ -142,14 +142,7 @@ describe("mintApiKey", () => {
 		expect(mocks.createApiKey).not.toHaveBeenCalled();
 	});
 
-	it("refuses when the session user is banned (defends against the cookie-cache TOCTOU)", async () => {
-		/* Better Auth's cookie cache (5-minute maxAge) means
-		 * `getSession()` can return a still-truthy session for a banned
-		 * user during the cache window. The action's secondary
-		 * `isUserActive` check is the live-revocation lock that closes
-		 * that gap: same pattern as `requireAdminAccess`'s direct
-		 * Postgres read. Mirrors the MCP route's `isUserActive`
-		 * lookup so the two surfaces agree on "user can act." */
+	it("refuses when the key owner is disabled after the session check", async () => {
 		mocks.getSession.mockResolvedValue({ user: sessionUser });
 		mocks.isUserActive.mockResolvedValue(false);
 		const result = await mintApiKey({

@@ -6,7 +6,7 @@
  * independently of the profile card and app list.
  */
 import type { UsagePeriod } from "@/lib/admin/types";
-import { getAdminUserUsage } from "@/lib/db/admin";
+import { adminPageQueries } from "@/lib/db/admin";
 import {
 	formatCurrency,
 	formatPeriodLabel,
@@ -18,12 +18,13 @@ interface UserUsageSectionProps {
 }
 
 export async function UserUsageSection({ userId }: UserUsageSectionProps) {
-	const usage = await getAdminUserUsage(userId);
+	const queries = await adminPageQueries();
+	const usage = await queries.usage(userId);
 
 	// Lifetime totals are summed straight off the rows we already fetched, no
 	// second query. Only the two figures that carry a meaningful all-time sum
 	// are totalled: credits used (lifetime credit consumption) and cost
-	// (lifetime dollar spend). Generations / tokens / bonus are per-period
+	// (lifetime dollar spend). Requests / tokens / bonus are per-period
 	// detail with no useful lifetime aggregate, so their total cells stay blank.
 	// `?? 0` coalesces the optional credit fields for periods that predate the
 	// credit system, exactly as the per-row cells below do.
@@ -60,7 +61,7 @@ export async function UserUsageSection({ userId }: UserUsageSectionProps) {
 									scope="col"
 									className="px-4 py-3 text-left text-xs font-medium text-nova-text-secondary"
 								>
-									Generations
+									Requests
 								</th>
 								<th
 									scope="col"

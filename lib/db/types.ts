@@ -136,15 +136,15 @@ export const approvedDomainSchema = z.object({
  * User settings (`user_settings`) — CommCare HQ credentials. Separate from
  * `auth_users` because API keys must not enter session cookies, and settings
  * grow independently of auth concerns. `commcare_api_key` stores a Cloud
- * KMS-encrypted ciphertext (base64); decryption happens server-side only.
+ * KMS-encrypted ciphertext (base64). Decryption happens server-side only.
+ * Disconnect clears every HQ field and keeps the empty connection version.
  */
 export interface UserSettingsDoc {
 	commcare_username: string;
-	/** Cloud KMS-encrypted CommCare HQ API key (base64). Never sent to the client. */
+	/** Cloud KMS-encrypted API key (base64), empty on disconnect. Never sent to the client. */
 	commcare_api_key: string;
 	/** Which CommCare HQ deployment the credentials live on (US / India / EU).
-	 *  Null on a row a legacy backfill never stamped; readers collapse it to
-	 *  "not configured". */
+	 *  Null on disconnect or a row a legacy backfill never stamped. */
 	commcare_server: (typeof COMMCARE_SERVER_IDS)[number] | null;
 	/** Every project space the API key can actually upload to. */
 	approved_domains: z.infer<typeof approvedDomainSchema>[];

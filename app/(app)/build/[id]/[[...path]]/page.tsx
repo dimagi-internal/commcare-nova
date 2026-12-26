@@ -51,7 +51,7 @@ import {
 	deriveDesignBuildStage,
 	deriveInterruptedMaterializedBuildStage,
 } from "@/lib/agent/build/progress";
-import { readAppPlan } from "@/lib/agent/planning/store";
+import { readAuthorizedPlan } from "@/lib/agent/planning/store";
 import { getAndroidPreviewSession } from "@/lib/auth/androidPreviewSession";
 import { roleAllowsApp } from "@/lib/auth/projectRoles";
 import { getSession, resolveActiveProjectId } from "@/lib/auth-utils";
@@ -274,6 +274,11 @@ export default async function BuilderPage({
 	 * apps keep the existing redirect. */
 	const buildInterrupted =
 		app.status === "error" && initialThread?.resume_interrupted === true;
+	if (
+		materializedDesign &&
+		materializedDesign.project_id !== initialAccess.projectId
+	)
+		notFound();
 	const materializedHead =
 		materializedDesign === null
 			? null
@@ -281,9 +286,13 @@ export default async function BuilderPage({
 	const materializedStage =
 		materializedDesign === null
 			? null
-			: (app.status === "error"
-					? deriveInterruptedMaterializedBuildStage
-					: deriveDesignBuildStage)(materializedDesign, materializedHead);
+			: app.status === "error" || initialThread?.expired_build_pause
+				? deriveInterruptedMaterializedBuildStage(
+						materializedDesign,
+						materializedHead,
+						initialThread?.expired_build_pause?.kind,
+					)
+				: deriveDesignBuildStage(materializedDesign, materializedHead);
 	if (
 		app.status === "error" &&
 		!buildInterrupted &&
@@ -296,6 +305,15 @@ export default async function BuilderPage({
 		buildInterrupted ||
 		(materializedDesign !== null && materializedStage !== "ready");
 
+	// The initial snapshot and the conversation are read separately. Discard
+	// the combined page if either membership or the Project changed meanwhile.
+	const { plan, scope: latest } = await finishConversationRead(
+		session.user.id,
+		initialAccess.projectId,
+		materializedDesign?.id,
+		id,
+	);
+	if (latest.appId !== id || latest.role !== initialAccess.role) notFound();
 	const initialDoc = toRscSerializableDoc(app.blueprint);
 
 	return (
@@ -328,11 +346,7 @@ export default async function BuilderPage({
 								materializedAppId: id,
 								stage: materializedStage,
 								revision: materializedHead?.revision ?? 0,
-								plan: await readAppPlan({
-									sessionId: materializedDesign.id,
-									actorUserId: session.user.id,
-									projectId: initialAccess.projectId,
-								}),
+								plan,
 							}
 						: undefined
 				}
@@ -443,6 +457,35 @@ function bringInInitialSearch(
 	return new URL(bringInHref(location), "http://nova.invalid").search;
 }
 
+/** Close the page read on one current authorization. Where a plan is
+ * present its read holds the same locks as the authority check. */
+async function finishConversationRead(
+	userId: string,
+	projectId: string,
+	designSessionId: string | undefined,
+	appId?: string,
+) {
+	try {
+		if (designSessionId !== undefined)
+			return await readAuthorizedPlan({
+				sessionId: designSessionId,
+				actorUserId: userId,
+				projectId,
+			});
+		if (appId === undefined) notFound();
+		const scope = await resolveGenerationTargetScope(
+			{ kind: "app", appId },
+			userId,
+			"view",
+		);
+		if (scope.projectId !== projectId) notFound();
+		return { scope, plan: null };
+	} catch (err) {
+		if (err instanceof AppAccessError) notFound();
+		throw err;
+	}
+}
+
 /**
  * `/build/new?design=<id>` — Resume from the Designs-in-progress section
  * (§15.9). Still the app-less builder: the conversation is primary, there is
@@ -456,14 +499,14 @@ function bringInInitialSearch(
  * offering a second surface onto it.
  */
 async function resumedDesignPage(
-	designSessionId: string,
+	requestedId: string,
 	userId: string,
 	commcareSettings: CommCareSettingsPublic,
 ) {
 	let scope: Awaited<ReturnType<typeof resolveGenerationTargetScope>>;
 	try {
 		scope = await resolveGenerationTargetScope(
-			{ kind: "design-session", designSessionId },
+			{ kind: "design-session", designSessionId: requestedId },
 			userId,
 			"view",
 		);
@@ -475,8 +518,10 @@ async function resumedDesignPage(
 	if (scope.state !== "active") notFound();
 
 	/* Cold loads receive the current authoring stage and the actual saved plan. */
-	const designSession = await loadDesignSession(designSessionId);
+	const designSession = await loadDesignSession(requestedId);
 	if (designSession?.mode !== "build") notFound();
+	// Keep the database UUID spelling on the page and in subsequent sends.
+	const designSessionId = designSession.id;
 	const orchestrationHead = await readOrchestrationHead(designSessionId);
 	const stage = deriveDesignBuildStage(designSession, orchestrationHead);
 
@@ -498,6 +543,14 @@ async function resumedDesignPage(
 		});
 		redirect("/");
 	}
+
+	const { scope: latest, plan } = await finishConversationRead(
+		userId,
+		scope.projectId,
+		designSessionId,
+	);
+	if (latest.appId !== null) redirect(`/build/${latest.appId}`);
+	if (latest.state !== "active" || latest.role !== scope.role) notFound();
 
 	return (
 		<BuilderProvider
@@ -523,11 +576,7 @@ async function resumedDesignPage(
 					materializedAppId: null,
 					stage,
 					revision: orchestrationHead?.revision ?? 0,
-					plan: await readAppPlan({
-						sessionId: designSessionId,
-						actorUserId: userId,
-						projectId: scope.projectId,
-					}),
+					plan,
 				}}
 			/>
 		</BuilderProvider>

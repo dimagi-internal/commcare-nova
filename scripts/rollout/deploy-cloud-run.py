@@ -685,6 +685,12 @@ def _assert_task_template(
             f"{label} args do not match the effective execution contract: "
             f"expected={tuple(expected_args)!r}, actual={container.get('args')!r}."
         )
+    # The checked-in commands load relative paths from the image. A directory
+    # override or mount could change what runs under an otherwise exact digest.
+    if container.get("workingDir", "") != "":
+        fail(f"{label} must use the image's working directory.")
+    if container.get("volumeMounts", []) != [] or task_template.get("volumes", []) != []:
+        fail(f"{label} must have no volumes or volume mounts.")
     if task_template.get("serviceAccount") != contract.service_account:
         fail(
             f"{label} service account does not match the checked-in authority: "

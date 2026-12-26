@@ -176,7 +176,7 @@ interface GenerationContextOptions {
 	 */
 	editLease: boolean;
 	/** The retype-impact lookup behind `ToolInvocationContext.conversionImpact`
-	 * — the route binds the schema store's `conversionImpact` to this app;
+	 * — the route binds `conversionImpact` to this app, Project and actor;
 	 * tests stub it so no tool test touches Postgres. */
 	conversionImpact: ConversionImpactFn;
 }
@@ -1282,8 +1282,8 @@ export class GenerationContext
 				providerOptions: opts.providerOptions,
 				abortSignal: opts.signal,
 				onProgress: opts.onProgress,
+				onUsage: (usage) => this.trackSubGeneration(usage, opts.model),
 			});
-			if (result.usage) this.trackSubGeneration(result.usage, opts.model);
 			return {
 				object: result.object,
 				truncated: result.finishReason === "length",

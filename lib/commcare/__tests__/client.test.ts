@@ -174,6 +174,41 @@ describe("importApp under HQ's rate limit", () => {
 		});
 	});
 
+	it("withholds the POST when the publisher loses access during the final save-counter read", async () => {
+		await withHttpPeer(async (peer) => {
+			let authorized = true;
+			const inactive = new Error("The connection ended");
+			peer
+				.get(HOST)
+				.intercept({
+					path: "/a/clinic/apps/view/app/current_version/",
+					method: "GET",
+				})
+				.reply(() => {
+					authorized = false;
+					return {
+						statusCode: 200,
+						data: JSON.stringify({
+							currentVersion: 1,
+							latestBuild: null,
+							latestReleasedBuild: null,
+						}),
+					};
+				});
+			await expect(
+				importApp(CREDS, "clinic", "Clinic", {}, "app", 1, async () => {
+					if (!authorized) throw inactive;
+				}),
+			).rejects.toBe(inactive);
+			expect(
+				peer
+					.getCallHistory()
+					?.calls()
+					.map((r) => r.method),
+			).toEqual(["GET"]);
+		});
+	});
+
 	it("keeps a throttled update out of the view when its retry cannot read the working save", async () => {
 		await withHttpPeer(async (peer) => {
 			const version = () =>

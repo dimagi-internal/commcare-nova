@@ -1,5 +1,21 @@
 import { expect, it } from "vitest";
-import { mediaObjectLockIdentity } from "../mediaObjectIdentity";
+import {
+	mediaObjectLockIdentity,
+	mediaObjectProjectId,
+	mediaProjectLockIdentity,
+} from "../mediaObjectIdentity";
+
+it("preserves the complete Project id and orders its gate before its content keys", () => {
+	const id = "team/a";
+	const hash = "a".repeat(64);
+	const key = `projects/${id}/${hash}.extract.v2.md`;
+	expect(mediaObjectProjectId(key)).toBe(id);
+	expect(mediaObjectLockIdentity(key)).toBe(`projects/${id}/${hash}`);
+	expect(mediaProjectLockIdentity(id) < mediaObjectLockIdentity(key)).toBe(
+		true,
+	);
+	expect(mediaObjectProjectId(`pending/${id}/attempt`)).toBeUndefined();
+});
 
 it("uses one identity for final objects and extracts of the same Project and content", () => {
 	const hash = "a".repeat(64);

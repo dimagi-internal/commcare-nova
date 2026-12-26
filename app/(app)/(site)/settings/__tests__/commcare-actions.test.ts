@@ -21,6 +21,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
 	getSession: vi.fn(),
 	discoverAccessibleDomains: vi.fn(),
+	readCommCareConnectionEpoch: vi.fn(),
 	saveCommCareSettings: vi.fn(),
 	getCommCareSettings: vi.fn(),
 	refreshApprovedDomains: vi.fn(),
@@ -34,6 +35,7 @@ vi.mock("@/lib/commcare/client", () => ({
 	discoverAccessibleDomains: mocks.discoverAccessibleDomains,
 }));
 vi.mock("@/lib/db/settings", () => ({
+	readCommCareConnectionEpoch: mocks.readCommCareConnectionEpoch,
 	saveCommCareSettings: mocks.saveCommCareSettings,
 	getCommCareSettings: mocks.getCommCareSettings,
 	refreshApprovedDomains: mocks.refreshApprovedDomains,
@@ -49,6 +51,8 @@ const CRISPR = { name: "ace-crispr-connect", displayName: "CRISPR" };
 beforeEach(() => {
 	for (const fn of Object.values(mocks)) fn.mockReset();
 	mocks.getSession.mockResolvedValue(SESSION);
+	mocks.readCommCareConnectionEpoch.mockResolvedValue(null);
+	mocks.saveCommCareSettings.mockResolvedValue(true);
 });
 
 describe("verifyAndSaveCredentials", () => {
@@ -72,6 +76,7 @@ describe("verifyAndSaveCredentials", () => {
 		/* The fix for the silent-wrong-target bug: the full reachable set is
 		 * persisted, not just the first space that passed. */
 		expect(mocks.saveCommCareSettings).toHaveBeenCalledWith("u1", {
+			expectedEpoch: null,
 			username: "alice@example.com",
 			apiKey: "key-xyz",
 			server: "production",
@@ -102,10 +107,29 @@ describe("verifyAndSaveCredentials", () => {
 			server: "eu",
 		});
 		expect(mocks.saveCommCareSettings).toHaveBeenCalledWith("u1", {
+			expectedEpoch: null,
 			username: "alice@example.com",
 			apiKey: "key-eu",
 			server: "eu",
 			approvedDomains: [PROD],
+		});
+	});
+
+	it("does not report a successful save when another tab changes the connection during verification", async () => {
+		mocks.readCommCareConnectionEpoch.mockResolvedValue("old");
+		mocks.discoverAccessibleDomains.mockImplementation(async () => {
+			mocks.readCommCareConnectionEpoch.mockResolvedValue("new");
+			return [PROD];
+		});
+		mocks.saveCommCareSettings.mockResolvedValue(false);
+		const result = await verifyAndSaveCredentials("alice", "key", "production");
+		expect(mocks.saveCommCareSettings).toHaveBeenCalledWith(
+			"u1",
+			expect.objectContaining({ expectedEpoch: "old" }),
+		);
+		expect(result).toEqual({
+			success: false,
+			error: expect.stringContaining("connection changed"),
 		});
 	});
 

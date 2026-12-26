@@ -1,4 +1,3 @@
-import { loadThreadRetainedSources } from "@/lib/db/threadSources";
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type { UIMessage, UIMessageChunk } from "ai";
@@ -40,8 +39,6 @@ import {
 	buildArchitectPrompt,
 } from "@/lib/agent/prompts";
 import {
-	includeSelectedSource,
-	loadSourceMaterial,
 	type SourceMaterialDeps,
 	SourceMaterialError,
 	sourceAttachmentsMessage,
@@ -49,7 +46,6 @@ import {
 import { productionSourceMaterialDeps } from "@/lib/agent/sources.server";
 import { askQuestionsInputSchema } from "@/lib/agent/tools/askQuestions";
 import { translateLanguage } from "@/lib/agent/translation/translateLanguage";
-import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
 import { resolveAppScopeInTransaction } from "@/lib/db/appAccess";
 import {
 	loadApp,
@@ -61,11 +57,8 @@ import {
 	loadDesignSession,
 	refreshDesignSessionLiveness,
 } from "@/lib/db/designSessions";
+import type { GenerationTarget } from "@/lib/db/generationTargets";
 import { withAppTx } from "@/lib/db/pg";
-import {
-	loadThreadSelectedSources,
-	selectThreadSource,
-} from "@/lib/db/threads";
 import type { PersistableDoc } from "@/lib/domain";
 import { log } from "@/lib/logger";
 import { MODEL_CONTEXT_VERSION, MODEL_ROLES } from "@/lib/models";
@@ -86,6 +79,7 @@ import {
 	translateLanguageInputSchema,
 	writePlanInputSchema,
 } from "./authoringTools";
+import { openBuildConversationSources } from "./conversationSources";
 import {
 	appendOrchestrationEvent,
 	type BuildOrchestratorState,
@@ -163,6 +157,9 @@ export interface BuildOrchestrationDeps {
 	) => void | Promise<void>;
 }
 export interface RunBuildOrchestrationArgs {
+	/** The conversation keeps its original owner even when an app thread
+	 * continues a materialized design's build. */
+	readonly threadTarget: GenerationTarget;
 	readonly designSessionId: string;
 	readonly proposedAppId: string;
 	readonly projectId: string;
@@ -280,9 +277,24 @@ export async function runBuildOrchestration(
 				transient: true,
 			});
 	};
+	let messageStarted = false;
 	let stepOpen = false;
 	const startStep = () => {
 		if (stepOpen) throw new Error("An architect stream step is already open.");
+		// Cold resume starts with an empty SDK response. A start frame alone
+		// would replace the hydrated assistant message by id. An invitation
+		// renewal needs only transient receipts, so wait for a real step.
+		if (!messageStarted) {
+			args.writer.write({
+				type: "start",
+				messageId: args.responseMessageId,
+				messageMetadata: {
+					model: MODEL_ROLES.architect.modelId,
+					contextVersion: MODEL_CONTEXT_VERSION,
+				},
+			});
+			messageStarted = true;
+		}
 		args.writer.write({ type: "start-step" });
 		stepOpen = true;
 	};
@@ -344,14 +356,6 @@ export async function runBuildOrchestration(
 		}
 		await runtime.initialize();
 		await emitPlan();
-		args.writer.write({
-			type: "start",
-			messageId: args.responseMessageId,
-			messageMetadata: {
-				model: MODEL_ROLES.architect.modelId,
-				contextVersion: MODEL_CONTEXT_VERSION,
-			},
-		});
 		const condenser: AttachmentCondenser = {
 			extractDocumentStructured: async (options) => {
 				const result = await context.runStructured({
@@ -375,53 +379,18 @@ export async function runBuildOrchestration(
 				authorize: () => runtime.authorize(),
 				signal: args.signal,
 			});
-		const threadTarget = {
-			kind: "design-session" as const,
-			designSessionId: args.designSessionId,
-		};
-		let source = await loadSourceMaterial({
-			retainedSources: await loadThreadRetainedSources(
-				threadTarget,
-				args.threadId,
-				args.projectId,
-			),
-			projectId: args.projectId,
-			messages: args.messages as NovaUIMessage[],
-			selectedSources: await loadThreadSelectedSources(
-				threadTarget,
-				args.threadId,
-			),
-		});
-		runtime.sourceDocuments = {
-			signal: args.signal,
-			prepare: sourceDeps.prepareDocument,
-			retained: () =>
-				loadThreadRetainedSources(threadTarget, args.threadId, args.projectId),
-			selected: async (selected, _requestId, retainedContent) => {
-				const snapshot = includeSelectedSource({
-					material: source,
-					selected,
-					retainedContent,
-				});
-				await selectThreadSource({
-					target: threadTarget,
-					expectedProjectId: args.projectId,
-					actorUserId: args.actorUserId,
-					threadId: args.threadId,
-					threadType: "build",
-					runId: args.runId,
-					holderNonce: args.holderNonce,
-					streamId: args.streamId ?? args.responseMessageId,
-					source: selected,
-					retainedContent,
-				});
-				source = snapshot;
-			},
-		};
+		const conversationSources = await openBuildConversationSources(
+			args,
+			runtime.appId,
+			sourceDeps.prepareDocument,
+		);
+		runtime.sourceDocuments = conversationSources.documents;
 		const sourceMessages = () => {
-			const attachmentMessage = sourceAttachmentsMessage(source);
+			const attachmentMessage = sourceAttachmentsMessage(
+				conversationSources.material,
+			);
 			return [
-				...source.requests,
+				...conversationSources.material.requests,
 				...(attachmentMessage
 					? [
 							{
@@ -432,7 +401,9 @@ export async function runBuildOrchestration(
 					: []),
 			];
 		};
-		const turnId = source.requests.at(-1)?.key ?? args.responseMessageId;
+		const turnId =
+			conversationSources.material.requests.at(-1)?.key ??
+			args.responseMessageId;
 		const roleConfig = {
 			architect: MODEL_ROLES.architect,
 			peer: MODEL_ROLES.peer,
@@ -467,9 +438,46 @@ export async function runBuildOrchestration(
 				: role === "peer"
 					? "design-review"
 					: "translation";
+		// A deliberate re-drive seeds both SDK folds with the trailing assistant
+		// message. The SDK only updates tools in the current step. Re-emitting
+		// the same outstanding question in a new step would duplicate its card.
+		// Recover the durable call through normal authorization and dispatch,
+		// renewing only its invitation when the original card is still present.
+		const questionInSeed = (call: ArchitectToolCall) => {
+			const seed = args.messages.at(-1);
+			if (
+				call.toolName !== "askQuestions" ||
+				seed?.role !== "assistant" ||
+				seed.id !== args.responseMessageId
+			)
+				return false;
+			const matches = seed.parts.filter(
+				(part) =>
+					part.type === "tool-askQuestions" &&
+					part.toolCallId === call.toolCallId,
+			);
+			const card = matches[0];
+			if (
+				card?.type !== "tool-askQuestions" ||
+				card.state !== "input-available"
+			)
+				return false;
+			if (
+				matches.length !== 1 ||
+				canonicalJsonDigest(card.input) !==
+					canonicalJsonDigest(askQuestionsInputSchema.parse(call.input))
+			)
+				throw new PlanConflictError(
+					"The saved question card no longer matches this question.",
+				);
+			return true;
+		};
 		const commonLoop = (role: "architect" | "peer" | "translator") => ({
 			...(role === "architect" && {
-				onStepStart: startStep,
+				onStepStart: (firstRecoveredCall?: ArchitectToolCall) => {
+					if (!firstRecoveredCall || !questionInSeed(firstRecoveredCall))
+						startStep();
+				},
 				onStepEnd: finishStep,
 				onStepAbort: (error?: unknown) => {
 					if (error instanceof ReviewPaused) finishStep();
@@ -617,12 +625,13 @@ export async function runBuildOrchestration(
 						return { kind: "result" as const, output: answers };
 					}
 				}
-			args.writer.write({
-				type: "tool-input-available",
-				toolCallId: call.toolCallId,
-				toolName: "askQuestions",
-				input,
-			});
+			if (!questionInSeed(call))
+				args.writer.write({
+					type: "tool-input-available",
+					toolCallId: call.toolCallId,
+					toolName: "askQuestions",
+					input,
+				});
 			pendingQuestion = call;
 			return { kind: "awaiting-input" as const };
 		};
@@ -669,7 +678,7 @@ export async function runBuildOrchestration(
 				);
 			const current = await runtime.snapshot(true);
 			const review = await beginPlanReview(authority, requestId, {
-				sourceDigest: source.digest,
+				sourceDigest: conversationSources.material.digest,
 				issuingTurnId: turnId,
 				appSeq: app ? current.canonicalSeq : null,
 				focus,
@@ -720,7 +729,7 @@ export async function runBuildOrchestration(
 							]
 						: []),
 					{
-						key: `review-context:${review.reviewId}:${source.digest}`,
+						key: `review-context:${review.reviewId}:${conversationSources.material.digest}`,
 						message: {
 							role: "user",
 							content: JSON.stringify({
@@ -728,7 +737,7 @@ export async function runBuildOrchestration(
 								predecessorReviewId: review.review.predecessor_review_id,
 								planRevision: review.plan.revision,
 								appRevision: current.canonicalSeq,
-								sourceDigest: source.digest,
+								sourceDigest: conversationSources.material.digest,
 								plan: review.plan.markdown,
 								app: await runtime.overview(true),
 								focus: review.review.focus,
@@ -781,13 +790,16 @@ export async function runBuildOrchestration(
 			const plan = await finishPlanReview(authority, review.reviewId, {
 				contextId: peer.contextId,
 				summary: peer.text,
-				sourceDigest: source.digest,
+				sourceDigest: conversationSources.material.digest,
 			});
 			await emitPlan();
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: source.digest },
+					: {
+							kind: "planning",
+							sourceDigest: conversationSources.material.digest,
+						},
 			);
 			return {
 				revision: plan.revision,
@@ -830,7 +842,7 @@ export async function runBuildOrchestration(
 				else if (call.toolName === "startBuilding") {
 					const currentReview = await latestPlanReview(
 						authority,
-						source.digest,
+						conversationSources.material.digest,
 						null,
 					);
 					const review = !currentReview
@@ -889,7 +901,10 @@ export async function runBuildOrchestration(
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: source.digest },
+					: {
+							kind: "planning",
+							sourceDigest: conversationSources.material.digest,
+						},
 			);
 		const system = buildArchitectPrompt();
 		const result = await runArchitectLoop({
@@ -925,18 +940,18 @@ export async function runBuildOrchestration(
 					const snapshot = await runtime.snapshot(true);
 					let review = await latestPlanReview(
 						authority,
-						source.digest,
+						conversationSources.material.digest,
 						app ? snapshot.canonicalSeq : null,
 					);
 					if (!review) {
 						const planRevision = (await readAppPlan(authority))?.revision ?? 0;
 						await peerReview(
-							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${source.digest}`,
+							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${conversationSources.material.digest}`,
 							app,
 						);
 						review = await latestPlanReview(
 							authority,
-							source.digest,
+							conversationSources.material.digest,
 							app ? snapshot.canonicalSeq : null,
 						);
 					}

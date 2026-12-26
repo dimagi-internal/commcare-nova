@@ -37,7 +37,12 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/shadcn/select";
-import { roleIsOwner } from "@/lib/auth/projectRoles";
+import {
+	ASSIGNABLE_PROJECT_ROLES as ASSIGNABLE_ROLES,
+	type AssignableProjectRole as AssignableRole,
+	highestProjectRole,
+	roleIsOwner,
+} from "@/lib/auth/projectRoles";
 import { authClient } from "@/lib/auth-client";
 import { INVITE_ALLOWED_DOMAINS } from "@/lib/projects/invitePolicy";
 import type {
@@ -46,11 +51,6 @@ import type {
 } from "@/lib/projects/membership";
 import { useExternalNavigate } from "@/lib/routing/hooks";
 import { showToast } from "@/lib/ui/toastStore";
-
-/** Roles an invite or role-change may assign. Owner is the creator's role and
- *  isn't reassignable here (ownership transfer is out of scope). */
-const ASSIGNABLE_ROLES = ["viewer", "editor", "admin"] as const;
-type AssignableRole = (typeof ASSIGNABLE_ROLES)[number];
 
 /** Plain-language summary of what each role can do, shown in the header's
  *  role-info popover so whoever assigns a role knows what they're granting.
@@ -431,7 +431,7 @@ export function ProjectMembers({
 								{canEditThis ? (
 									<Select
 										items={roleItems}
-										value={normalizeRole(m.role)}
+										value={highestProjectRole(m.role)}
 										disabled={busy}
 										onValueChange={(next) =>
 											changeRole(m.memberId, next as AssignableRole)
@@ -518,16 +518,5 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
 /** Human label for a role string (handles the comma-joined multi-role case by
  *  showing the most-privileged). */
 function roleLabel(role: string): string {
-	return ROLE_LABELS[normalizeRole(role)] ?? ROLE_LABELS.viewer;
-}
-
-/** Collapse a (possibly comma-joined) role to the single role the UI shows,
- *  preferring the most privileged. `member` is the plugin default aliased to
- *  read-only, so it presents as `viewer`. */
-function normalizeRole(role: string): string {
-	const parts = role.split(",");
-	for (const candidate of ["owner", "admin", "editor", "viewer"]) {
-		if (parts.includes(candidate)) return candidate;
-	}
-	return "viewer";
+	return ROLE_LABELS[highestProjectRole(role)] ?? ROLE_LABELS.viewer;
 }

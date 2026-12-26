@@ -72,6 +72,18 @@ async function build() {
 			},
 			absWorkingDir: scratch,
 			bundle: true,
+			// Archiver's require("glob") would bring Glob 14's own bundled
+			// Minimatch. Its raw export uses the versions in our lock instead.
+			plugins: [
+				{
+					name: "unbundled-glob",
+					setup(context) {
+						context.onResolve({ filter: /^glob$/ }, ({ importer }) => ({
+							path: createRequire(importer).resolve("glob/raw"),
+						}));
+					},
+				},
+			],
 			platform: "node",
 			format: "esm",
 			target: "node20",

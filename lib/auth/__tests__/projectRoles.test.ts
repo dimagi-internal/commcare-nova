@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+	highestProjectRole,
 	roleAllowsApp,
 	roleCanManageProject,
 	roleIsOwner,
@@ -41,11 +42,15 @@ describe("roleAllowsApp", () => {
 
 	it("an unknown role grants nothing", () => {
 		expect(roleAllowsApp("bogus", "view")).toBe(false);
+		expect(roleAllowsApp("constructor", "view")).toBe(false);
+		expect(roleAllowsApp("__proto__,toString", "delete")).toBe(false);
 		expect(roleAllowsApp("", "view")).toBe(false);
 	});
 
 	it("comma-joined roles take the most-permissive grant", () => {
 		expect(roleAllowsApp("viewer,editor", "edit")).toBe(true);
+		expect(roleAllowsApp("viewer, editor ", "edit")).toBe(true);
+		expect(roleAllowsApp("viewer, owner ", "delete")).toBe(true);
 		expect(roleAllowsApp("viewer,bogus", "edit")).toBe(false);
 	});
 });
@@ -59,6 +64,9 @@ it.each([
 	["", false, false],
 	["bogus", false, false],
 	["viewer,owner", true, true],
+	["viewer, owner ", true, true],
+	["viewer, owner-extra", false, false],
+	["admin, owner", true, true],
 	["editor,admin", true, false],
 ] as const)(
 	"membership role %s preserves management and ownership distinctions",
@@ -67,3 +75,13 @@ it.each([
 		expect(roleIsOwner(role)).toBe(ownership);
 	},
 );
+
+it.each([
+	["viewer, admin", "admin"],
+	["admin, owner ", "owner"],
+	[" editor ,viewer", "editor"],
+	["member", "viewer"],
+	["viewer, owner-extra", "viewer"],
+] as const)("shows the highest recognized role for %s", (stored, visible) => {
+	expect(highestProjectRole(stored)).toBe(visible);
+});

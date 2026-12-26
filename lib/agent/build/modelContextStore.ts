@@ -718,7 +718,11 @@ export async function completeDesignModelStep(args: {
 		...(args.usage !== undefined && { usage: args.usage }),
 	};
 	const eventDigest = canonicalJsonDigest({ stepKey: args.stepKey, ...event });
-	return withAppTx(async (tx) => {
+	// A refusal during the provider call cannot roll back the cost of
+	// that call. Return it from the transaction and propagate it only after
+	// the accounting evidence has committed, without storing the response.
+	const result = await withAppTx(async (tx) => {
+		let denied: CommitReauthError | null = null;
 		let live = !args.accountingOnly;
 		try {
 			await authorize(tx, args.designSessionId, args.authority);
@@ -731,6 +735,10 @@ export async function completeDesignModelStep(args: {
 			)
 				throw error;
 			live = false;
+			// An expired lease can still have this exact holder. Keep the
+			// non-live result so the route's nonce-checked failure settlement
+			// can distinguish expiry from an actual successor.
+			if (error instanceof CommitReauthError) denied = error;
 		}
 		const context = await tx
 			.selectFrom("design_model_contexts")
@@ -813,6 +821,7 @@ export async function completeDesignModelStep(args: {
 					`Completed model step ${args.stepKey} was replayed with different response evidence.`,
 				);
 			}
+			if (denied) return denied;
 			return live && replayItems.length > 0
 				? safePersistedSequence(context.revision, "model context revision")
 				: null;
@@ -909,8 +918,10 @@ export async function completeDesignModelStep(args: {
 				{ userId: admission.actorUserId, period: admission.billingPeriod },
 			);
 		}
-		return live ? revision + durableMessages.length : null;
+		return live ? revision + durableMessages.length : denied;
 	});
+	if (result instanceof Error) throw result;
+	return result;
 }
 
 /** Append payload-free evidence immediately before and after a provider call.

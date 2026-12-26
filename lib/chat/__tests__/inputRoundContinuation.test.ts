@@ -6,6 +6,7 @@ import {
 	createInputRoundContinuation,
 } from "../inputRoundContinuation";
 
+const actor = { runId: "run-a", holderNonce: "private" };
 const round: InputRound = {
 	id: "round-a",
 	kind: "questions",
@@ -26,8 +27,131 @@ const transcript: UIMessage[] = [
 ];
 
 describe("server-owned input invitation", () => {
+	it.each(["redrive", "reconnect"] as const)(
+		"checks a clean %s once and distinguishes a fresh invitation from a replay",
+		(source) => {
+			const continuation = createInputRoundContinuation({});
+			const begin = () =>
+				source === "redrive"
+					? continuation.markSubmitted(true)
+					: continuation.markResuming();
+			begin();
+			expect(continuation.takeResumeHeal("ready")).toBe(true);
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			const readIsCurrent = continuation.guardTranscriptRead();
+			expect(readIsCurrent()).toBe(true);
+			continuation.markSubmitted();
+			expect(readIsCurrent()).toBe(false);
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			begin();
+			expect(continuation.takeResumeHeal("error")).toBe(false);
+			begin();
+			continuation.cancelResumeHeal();
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			begin();
+			continuation.beginRun(actor.runId);
+			continuation.receiveHolder(actor.holderNonce);
+			continuation.adopt(round);
+			expect(continuation.takeResumeHeal("ready")).toBe(source === "reconnect");
+			expect(continuation.acceptsAnswer("ask-a")).toBe(true);
+			begin();
+			continuation.suspend();
+			expect(continuation.takeResumeHeal("ready")).toBe(false);
+			expect(continuation.requiresReconciliation).toBe(true);
+		},
+	);
+
+	it("preserves a partial answer only under the same pending invitation and holder", () => {
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
+		const stored = {
+			run_id: actor.runId,
+			holder_nonce: actor.holderNonce,
+			input_round: round,
+			messages: [
+				{
+					...transcript[0],
+					parts: [
+						{ type: "step-start" as const },
+						{ ...answer, state: "input-available" as const, output: undefined },
+					],
+				},
+			],
+		};
+		expect(
+			continuation.reconcileReplay<UIMessage>(stored, transcript)?.[0]?.parts,
+		).toEqual([{ type: "step-start" }, answer]);
+		for (const update of [
+			{ run_id: "other" },
+			{ holder_nonce: "other" },
+			{ input_round: null },
+			{ input_round: { ...round, id: "new" } },
+			{
+				input_round: {
+					...round,
+					state: "consumed" as const,
+					acceptedStreamId: "next",
+				},
+			},
+		]) {
+			expect(
+				continuation.reconcileReplay<UIMessage>(
+					{ ...stored, ...update },
+					transcript,
+				),
+			).toBeNull();
+		}
+	});
+
+	it.each(["questions", "message", "review"] as const)(
+		"shares a %s pause without granting a teammate control on load, switch or replay",
+		(kind) => {
+			const pending = { ...round, kind };
+			const observer = createInputRoundContinuation({
+				runId: actor.runId,
+				inputRound: pending,
+			});
+			const stream = createInputRoundContinuation({
+				...actor,
+				inputRound: pending,
+			});
+			expect(stream.actionableRound).toEqual(pending);
+			expect(stream.requestIdentity).toEqual({
+				...actor,
+				inputRoundId: pending.id,
+			});
+			// The observer's replay gets the shared run and round, with no private nonce.
+			stream.beginRun(actor.runId);
+			stream.adopt(pending);
+			for (const continuation of [observer, stream]) {
+				expect(continuation.round).toEqual(pending);
+				expect(continuation.observingPause).toBe(true);
+				expect(continuation.actionableRound).toBeNull();
+				expect(continuation.requestIdentity.inputRoundId).toBeUndefined();
+				expect(continuation.awaitsTypedMessage).toBe(false);
+				expect(continuation.canContinueReview).toBe(false);
+				expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+				continuation.retryAnswer("ask-a");
+				expect(continuation.claimAutomatic(transcript)).toBe(false);
+			}
+			stream.beginRun("new");
+			stream.receiveHolder("new-private");
+			stream.adopt(pending);
+			expect(stream.observingPause).toBe(false);
+			expect(stream.awaitsTypedMessage).toBe(kind === "message");
+			expect(stream.canContinueReview).toBe(kind === "review");
+			expect(stream.acceptsAnswer("ask-a")).toBe(kind === "questions");
+			expect(stream.claimAutomatic(transcript)).toBe(kind === "questions");
+			stream.suspend();
+			expect(stream.actionableRound).toBeNull();
+			expect(stream.canContinueReview).toBe(false);
+		},
+	);
+
 	it("never grants an automatic send from answered transcript shape alone", () => {
-		const continuation = createInputRoundContinuation(null);
+		const continuation = createInputRoundContinuation(actor);
 		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		continuation.adopt(round);
@@ -80,7 +204,10 @@ describe("server-owned input invitation", () => {
 	});
 
 	it("a text or review pause cannot resubmit an earlier answered card even without steps", () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
 		for (const kind of ["message", "review"] as const) {
 			continuation.adopt({
@@ -106,9 +233,12 @@ describe("server-owned input invitation", () => {
 
 	it("consumption survives replay and only a new question round enables a new automatic send", () => {
 		const continuation = createInputRoundContinuation({
-			...round,
-			state: "consumed",
-			acceptedStreamId: "stream-a",
+			...actor,
+			inputRound: {
+				...round,
+				state: "consumed",
+				acceptedStreamId: "stream-a",
+			},
 		});
 		continuation.adopt(round);
 		continuation.retryAnswer("ask-a");
@@ -122,7 +252,10 @@ describe("server-owned input invitation", () => {
 	});
 
 	it("manual and attachment-bearing submissions consume the same automatic attempt", () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
 		continuation.markSubmitted();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		expect(continuation.round).toEqual(round);
@@ -131,7 +264,10 @@ describe("server-owned input invitation", () => {
 	});
 
 	it("permits deliberate answer retries only while the same question is pending", () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
 		continuation.retryAnswer("different");
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
@@ -144,7 +280,16 @@ describe("server-owned input invitation", () => {
 	});
 
 	it("a verified legacy pause allows deliberate text but grants no card or automatic authority", () => {
-		const continuation = createInputRoundContinuation(null, true);
+		const observer = createInputRoundContinuation({
+			runId: actor.runId,
+			legacyInputPause: true,
+		});
+		expect(observer.observingPause).toBe(true);
+		expect(observer.awaitsTypedMessage).toBe(false);
+		const continuation = createInputRoundContinuation({
+			...actor,
+			legacyInputPause: true,
+		});
 		expect(continuation.awaitsTypedMessage).toBe(true);
 		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
 		expect(continuation.claimAutomatic(transcript)).toBe(false);

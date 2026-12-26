@@ -325,7 +325,7 @@ export async function probeCaptureStorageAuthority(): Promise<void> {
  * boundary; what still accumulates is the WITHIN-cap object whose client
  * never calls confirm (confirm promotes validated bytes out of `pending/`).
  * This rule is the backstop for those abandoned attempts: GCS itself deletes
- * any `pending/` object older than `PENDING_OBJECT_TTL_DAYS` with no
+ * any `pending/` object past the configured lifecycle age with no
  * server-side cron. Ready objects are never touched — confirm promotes
  * validated bytes OUT of `pending/` to the content-hash key before flipping
  * the row to ready.
@@ -736,23 +736,6 @@ export function stagedObjectBytes(
 			return bytes;
 		},
 	});
-}
-
-/**
- * Copy an already-validated immutable object to another storage key.
- *
- * Cross-Project asset moves use this for ready objects and ready document
- * extracts. Browser confirm deliberately does not: its signed pending key
- * remains mutable after validation, so confirm uploads the exact validated
- * buffer to the content-addressed final key instead.
- */
-export async function copyAssetObject(
-	sourceGcsObjectKey: string,
-	destinationGcsObjectKey: string,
-): Promise<void> {
-	await getBucket()
-		.file(sourceGcsObjectKey)
-		.copy(getBucket().file(destinationGcsObjectKey));
 }
 
 /**

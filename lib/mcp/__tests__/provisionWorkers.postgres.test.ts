@@ -12,11 +12,16 @@ import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import { buildDoc } from "@/lib/__tests__/docHelpers";
 import { getSession } from "@/lib/auth-utils";
-import { decrypt } from "@/lib/commcare/encryption";
+import { decrypt, encrypt } from "@/lib/commcare/encryption";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { commitGuardedBatch, restoreApp, softDeleteApp } from "@/lib/db/apps";
 import { revokeAuthorizedClient } from "@/lib/db/oauth-consents";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
+import {
+	deleteCommCareSettings,
+	readCommCareConnectionEpoch,
+	saveCommCareSettings,
+} from "@/lib/db/settings";
 import { stopHere } from "@/lib/deployment/__tests__/stopHere";
 import { provisionWorkersAction } from "@/lib/deployment/actions";
 import { deploymentNotFound } from "@/lib/deployment/errors";
@@ -44,7 +49,10 @@ import { registerProvisionWorkers } from "../tools/provisionWorkers";
 import { withMcpClient } from "./client";
 import { resultText } from "./resultText";
 
-vi.mock("@/lib/commcare/encryption", () => ({ decrypt: vi.fn() }));
+vi.mock("@/lib/commcare/encryption", () => ({
+	decrypt: vi.fn(),
+	encrypt: vi.fn(),
+}));
 vi.mock("@/lib/auth-utils", () => ({ getSession: vi.fn() }));
 const h = setupAppStateTestDb("provision_workers_", { authSchema: "migrated" });
 const APP = "worker-app",
@@ -1102,6 +1110,193 @@ it("answers the browser the account made before the app was deleted mid-call, wi
 		expect(vi.mocked(log.error)).not.toHaveBeenCalled();
 	});
 });
+
+it("does not retry a throttled username search after disconnect", async () => {
+	await seed();
+	await withHttpPeer(async (peer) => {
+		peer
+			.get(HOST)
+			.intercept({
+				path: (path) => path.startsWith(SEARCH),
+				method: "GET",
+			})
+			.reply(async () => {
+				await deleteCommCareSettings(ACTOR);
+				return {
+					statusCode: 429,
+					data: "",
+					responseOptions: { headers: { "retry-after": "0" } },
+				};
+			});
+		await asUser(async (client) => {
+			expect(body(await call(client), true)).toMatchObject({
+				error_type: "permission_denied",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+		});
+		expect(
+			peer
+				.getCallHistory()
+				?.calls()
+				.map((call) => call.method),
+		).toEqual(["GET"]);
+	});
+	await expectSettledAccounts([]);
+});
+
+it("stops before sending usernames if the HQ connection ends during key decryption", async () => {
+	await seed();
+	vi.mocked(decrypt).mockImplementationOnce(async () => {
+		await deleteCommCareSettings(ACTOR);
+		return "fixture-key";
+	});
+	await withHttpPeer(async (peer) => {
+		await asUser(async (client) => {
+			expect(body(await call(client), true)).toMatchObject({
+				error_type: "permission_denied",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+		});
+		expect(peer.getCallHistory()?.calls()).toHaveLength(0);
+	});
+});
+
+async function expectSettledAccounts(accounts: readonly string[]) {
+	const deployment = await readDeployment(SCOPE, TARGET);
+	expect(
+		deployment?.active
+			.filter((mapping) => mapping.kind === "worker")
+			.map((mapping) => mapping.remoteId)
+			.sort(),
+	).toEqual(accounts);
+	expect(
+		await h
+			.db()
+			.selectFrom("hq_remote_writes")
+			.select("id")
+			.where(openRemoteWrite)
+			.execute(),
+	).toEqual([]);
+}
+
+it.each([
+	"disconnect",
+	"replacement",
+	"space removal",
+	"same space refreshed",
+] as const)(
+	"keeps a created worker and admits the next only on the same connection after %s",
+	async (change) => {
+		await seed();
+		const mayContinue = change === "same space refreshed";
+		await withHttpPeer(async (peer) => {
+			search(peer);
+			let password: unknown;
+			wire(peer).reply(async (request) => {
+				password = JSON.parse(
+					(await readHttpRequestBody(request)).toString(),
+				).password;
+				if (change === "disconnect") await deleteCommCareSettings(ACTOR);
+				else if (change === "replacement") {
+					vi.mocked(encrypt).mockResolvedValueOnce("other-ciphertext");
+					await saveCommCareSettings(ACTOR, {
+						expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
+						username: "account",
+						server: TARGET.server,
+						apiKey: "new-key",
+						approvedDomains: [{ name: TARGET.domain, displayName: "Clinic" }],
+					});
+				} else {
+					await h
+						.db()
+						.updateTable("user_settings")
+						.set({
+							approved_domains: JSON.stringify([
+								{
+									name: mayContinue ? TARGET.domain : "other",
+									displayName: "Updated",
+								},
+							]),
+						})
+						.where("user_id", "=", ACTOR)
+						.execute();
+				}
+				return { statusCode: 201, data: '{"id":"hq-amina"}' };
+			});
+			if (mayContinue) wire(peer).reply(201, { id: "hq-joseph" });
+			await asUser(async (client) => {
+				const result = body(await call(client), !mayContinue);
+				expect(password).toEqual(expect.any(String));
+				expect(result.workers).toHaveLength(mayContinue ? 2 : 1);
+				expect(result.workers[0]).toMatchObject({
+					password,
+					persona_uuid: AMINA,
+					hq_user_id: "hq-amina",
+				});
+				if (!mayContinue)
+					expect(result).toMatchObject({
+						error_type: "permission_denied",
+						message: expect.stringContaining("CommCare HQ connection changed"),
+					});
+			});
+			expect(
+				peer
+					.getCallHistory()
+					?.calls()
+					.map((call) => call.method),
+			).toEqual(mayContinue ? ["GET", "POST", "POST"] : ["GET", "POST"]);
+		});
+		await expectSettledAccounts(
+			mayContinue ? ["hq-amina", "hq-joseph"] : ["hq-amina"],
+		);
+	},
+);
+
+it.each(["HQ connection", "browser session"] as const)(
+	"keeps a created account without assigning its places when the %s ends during creation",
+	async (grant) => {
+		await seed({ organization: true });
+		await session();
+		await mapPlace(await place());
+		await withHttpPeer(async (peer) => {
+			search(peer);
+			let password: unknown;
+			wire(peer).reply(async (request) => {
+				password = JSON.parse(
+					(await readHttpRequestBody(request)).toString(),
+				).password;
+				if (grant === "HQ connection") await deleteCommCareSettings(ACTOR);
+				else await revokeBrowserSession();
+				return { statusCode: 201, data: '{"id":"hq-amina"}' };
+			});
+			const result = await provisionWorkersAction({
+				appId: APP,
+				...TARGET,
+				workers: [{ personaUuid: AMINA, username: "amina" }],
+			});
+			if (!result.success) throw new Error(result.message);
+			expect(result.data.refusal).toMatchObject({
+				code:
+					grant === "HQ connection"
+						? "credential_inactive"
+						: "app_not_available",
+				message: expect.stringContaining("couldn't assign its places"),
+			});
+			expect(password).toEqual(expect.any(String));
+			expect(result.data.workers.map((worker) => worker.password)).toEqual([
+				password,
+			]);
+			expect(result.data.view).toBeNull();
+			expect(
+				peer
+					.getCallHistory()
+					?.calls()
+					.map((call) => call.method),
+			).toEqual(["GET", "POST"]);
+		});
+		await expectSettledAccounts(["hq-amina"]);
+	},
+);
 
 it("refuses a revoked browser session before contacting CommCare HQ", async () => {
 	await seed();

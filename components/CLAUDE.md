@@ -137,7 +137,7 @@ Animate with `motion/react` (never `framer-motion`). Time-bounded animations cle
 
 ## RSC + auth
 
-Pages are Server Components; the server layout is the auth gate (`requireAuth` / `requireAdminAccess` in an RSC parent, props down). Client code must NEVER re-gate on session state, push `'use client'` down to small leaves. The Better Auth client disables refetch-on-focus (the default briefly nulls session data on tab switch, which a re-gating client would misread as signed-out).
+Pages are Server Components. The layout checks entry, and every protected read authorizes on the server even when navigation reuses that layout. Admin sections use `adminPageQueries` in `lib/db/admin.ts` to share the fresh role check for one render request. Client code must NEVER re-gate on session state, push `'use client'` down to small leaves. The Better Auth client disables refetch-on-focus (the default briefly nulls session data on tab switch, which a re-gating client would misread as signed-out).
 
 Build recovery is URL-backed. The first `data-design-session` scope on
 `/build/new` immediately replaces the URL with `/build/new?design=<id>`; a
@@ -152,6 +152,24 @@ reads the query through `useBuilderSearchFrom`, seeded by the server so the
 first paint agrees. One key in the tab's session storage lets a reload during a
 create send that create again.
 
+On refresh and every thread switch, a loaded conversation keeps its stored
+design-session id, including a null id for an app thread. An app thread can
+continue a build and show its progress while still addressing the app. Only a
+page without a loaded conversation can seed its id from the design itself.
+An app thread receives `data-build-session` for progress only. A reload or
+reconnect restores its own progress without changing the target of a send.
+The private run nonce enables the response controls. Other Project editors
+can read the shared status, reopen the conversation to refresh it, or start
+a new chat. After a timeout the old
+invitation can no longer accept an answer. Continue starts another review
+turn. Resume build renews an unanswered card in place or starts a new turn
+after the architect reaches its work limit. The live session app id decides
+whether a workflow has been saved, including a tab still mounted on its
+original new-app page.
+An explicit restart carries the current expired checkpoint fingerprint.
+Once a renewed invitation arrives, its answers carry only the new live
+identity, even if the SDK reused the recovery request options.
+
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
 question tool part alone grants no interaction: cards and the typed-answer
@@ -163,6 +181,12 @@ the exact authoritative transcript, and reconnect to its active stream without
 re-driving or retaining a richer local copy. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may
 accept a deliberate fresh text turn, never automatic question replay.
+
+A clean reconnect or re-drive without an actionable receipt refetches the
+thread once. A committed invitation keeps its card and staged files in place.
+Terminal failures keep their error state. A later send or conversation change
+invalidates outstanding transcript reads. Refreshing the same conversation
+retains its plan only within the same Project epoch, design session and app.
 
 A client leaf that branches its render on `useAuth().isPending` will hydration-mismatch: the auth client resolves the session synchronously client-side (`isPending` false on first paint) while SSR has none (`isPending` true), so server and client first-render differ. Gate the first render on a `mounted` flag (see `AccountMenu`).
 
@@ -233,7 +257,9 @@ review status without finding counts or severity language. Its cards scroll
 with the transcript, while the one live design stage line is the final status
 directly above the composer. A terminal design-build error replaces any stale
 working stage; automatic recovery never invents a user-authored retry message
-in the transcript.
+in the transcript. A sealed failure whose lease is still live shows a reload
+action instead of activity or a retry. A teammate observing someone else's
+pause sees who can reply without an active work indicator.
 
 The design-only `waitForInput` terminal is also protocol-internal. It renders
 no mutation row or interactive card. Its completed durable tool part still
@@ -259,7 +285,13 @@ the sole owner of transcript following.
 
 Question-card answer handlers belong to the currently committed card identity.
 A final answer retires that handler synchronously, so repeated activation or a
-callback from an unmounted card cannot publish twice. Thread recovery keeps a
+callback from an unmounted card cannot publish twice. Local answers belong to
+one Chat activation. If the server restores the same question after an expired
+invitation, the new activation starts it unanswered. Temporarily disabling the
+card within one activation preserves partial answers. A cold reconnect reads
+the current thread after replay. A matching pending invitation restores the
+saved steps on the same Chat, preserving selections and staged files. A changed
+holder or consumed invitation requires a fresh activation. Thread recovery keeps a
 longer local text or reasoning part only when the server part is its strict
 prefix and the remaining part metadata agrees; equal part counts alone do not
 prove equal transcript progress.

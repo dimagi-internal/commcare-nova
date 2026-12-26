@@ -3,6 +3,7 @@ import type { UIMessage } from "ai";
 import { setAwaitingInput } from "@/lib/db/apps";
 import { RunHolderLostError } from "@/lib/db/commitGuard";
 import { setDesignSessionAwaitingInput } from "@/lib/db/designSessions";
+import { currentGenerationHolderTarget } from "@/lib/db/generationTargetScope";
 import type { GenerationTarget } from "@/lib/db/generationTargets";
 import { persistResponseSnapshot } from "@/lib/db/threads";
 import { type InputRound, inputRoundSchema } from "./inputRound";
@@ -16,7 +17,6 @@ export type InputPause = {
 /** The one terminal pause commit shared by HTTP and evaluation callers. */
 export async function commitThreadInputPause(args: {
 	target: GenerationTarget;
-	holderTarget: GenerationTarget;
 	threadId: string;
 	streamId: string;
 	runId: string;
@@ -53,6 +53,7 @@ export async function commitThreadInputPause(args: {
 			.select([
 				"input_round",
 				"active_stream_id",
+				"run_id",
 				"active_holder_nonce",
 				"app_id",
 				"design_session_id",
@@ -64,15 +65,24 @@ export async function commitThreadInputPause(args: {
 				? existing?.app_id === args.target.appId
 				: existing?.design_session_id === args.target.designSessionId;
 		if (
-			sameTarget &&
-			existing?.active_stream_id === null &&
-			existing.active_holder_nonce === args.holderNonce &&
+			!sameTarget ||
+			existing?.run_id !== args.runId ||
+			existing.active_holder_nonce !== args.holderNonce
+		)
+			throw new RunHolderLostError("superseded");
+		if (
+			existing.active_stream_id === null &&
 			existing.input_round?.id === round.id &&
 			existing.input_round.state === "pending"
 		) {
 			committedRound = inputRoundSchema.parse(existing.input_round);
 			return false as const;
 		}
+		// The target writer already holds the authority lock. A free answer
+		// renews that same holder, so reject an older stream before its
+		// orchestration callback can append a second pause.
+		if (existing.active_stream_id !== args.streamId)
+			throw new RunHolderLostError("superseded");
 		await args.commitState?.(tx);
 		await persistResponseSnapshot(
 			{
@@ -89,10 +99,14 @@ export async function commitThreadInputPause(args: {
 		);
 		return true;
 	};
+	// The original target still owns the transcript. Resolve its holder after
+	// the orchestrator finishes, including on an ambiguous commit retry.
+	const holderTarget = await currentGenerationHolderTarget(args.target);
+	if (!holderTarget) throw new RunHolderLostError("released");
 	const outcome =
-		args.holderTarget.kind === "design-session"
+		holderTarget.kind === "design-session"
 			? await setDesignSessionAwaitingInput(
-					args.holderTarget.designSessionId,
+					holderTarget.designSessionId,
 					args.runId,
 					args.holderNonce,
 					true,
@@ -101,7 +115,7 @@ export async function commitThreadInputPause(args: {
 					persist,
 				)
 			: await setAwaitingInput(
-					args.holderTarget.appId,
+					holderTarget.appId,
 					args.runId,
 					args.holderNonce,
 					args.mode,

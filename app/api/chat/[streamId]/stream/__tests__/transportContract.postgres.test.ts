@@ -199,6 +199,7 @@ describe("WorkflowChatTransport against the real resume route", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-1",
 			runId: "run-1",
@@ -259,6 +260,7 @@ describe("WorkflowChatTransport against the real resume route", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-3",
 			runId: "run-3",
@@ -391,6 +393,7 @@ describe("WorkflowChatTransport against the real resume route", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-2",
 			runId: "run-2",

@@ -26,6 +26,7 @@ interface ChatMessageProps {
 	}) => void;
 	pendingAnswerRef?: React.RefObject<((text: string) => void) | null>;
 	toolInteractionsDisabled?: boolean;
+	questionActivationId: string | undefined;
 	pendingQuestionToolCallIds?: readonly string[];
 	/** Set by ChatSidebar for the last message while the SSE stream is open.
 	 *  Drives the reasoning panel's "Thinking…" shimmer: narrowed below to "the
@@ -39,6 +40,7 @@ export function ChatMessage({
 	addToolOutput,
 	pendingAnswerRef,
 	toolInteractionsDisabled,
+	questionActivationId,
 	pendingQuestionToolCallIds = [],
 	isStreaming,
 }: ChatMessageProps) {
@@ -189,6 +191,8 @@ export function ChatMessage({
 		}
 
 		if (part.type === "tool-askQuestions") {
+			// A stale answer may be reconciled to the same unanswered tool call.
+			// Keep drafts during this activation and retire them with its Chat.
 			items.push(
 				<AskQuestionsCard
 					addToolOutput={addToolOutput}
@@ -201,7 +205,7 @@ export function ChatMessage({
 							}[];
 						}
 					}
-					key={part.toolCallId}
+					key={`${questionActivationId}:${part.toolCallId}`}
 					output={
 						part.state === "output-available"
 							? (part.output as Record<string, string>)

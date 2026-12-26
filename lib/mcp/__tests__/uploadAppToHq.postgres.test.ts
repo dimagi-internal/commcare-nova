@@ -20,6 +20,7 @@ import { isSaveCounterPath } from "@/__tests__/helpers/hqSaveCounter";
 import {
 	readHttpRequestBody,
 	readMultipartRequest,
+	withHttpPeer,
 } from "@/__tests__/helpers/httpPeer";
 import { installationCredential } from "@/__tests__/helpers/installationCredential";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
@@ -713,6 +714,10 @@ function shellCreated(peer: MockAgent, appId = "working-app") {
  * the next publish compares its own read with.
  */
 function imported(peer: MockAgent, appId = "working-app") {
+	acceptUpdate(peer, appId);
+	source(peer, undefined, appId);
+}
+function acceptUpdate(peer: MockAgent, appId = "working-app") {
 	request(peer, IMPORT, "POST").reply(() => ({
 		statusCode: 200,
 		data: JSON.stringify({
@@ -721,7 +726,6 @@ function imported(peer: MockAgent, appId = "working-app") {
 			version: hqSaves.save(appId),
 		}),
 	}));
-	source(peer, undefined, appId);
 }
 /**
  * Every request the upload sent, in order, but the save counter's reads,
@@ -1784,6 +1788,62 @@ it("records lookup data that survived a partial upload, refuses the app, and ret
 	});
 });
 
+it("keeps the confirmed practice app ID in the MCP receipt, progress and event when a resume sent nothing", async () => {
+	await seed();
+	const hqAppId = "prepared-app";
+	vi.mocked(publishThroughService).mockImplementationOnce(
+		async ({ onUploadStarted }) => {
+			onUploadStarted?.();
+			return {
+				landed: true,
+				refusal: null,
+				hqAppAction: "updated",
+				appPreviewNote: null,
+				logoStep: null,
+				deployment: null,
+				sent: [],
+				checks: [],
+				artifact: { ...TARGET, hqAppId, sections: [] },
+				warnings: [],
+				projectSpaceCompatibility: null,
+				hqAppUrl: `${HOST}/a/clinic/apps/view/${hqAppId}/`,
+				placements: { recorded: 0, moved: 0 },
+			};
+		},
+	);
+	const updates: { message?: string }[] = [];
+	const result = await asUser(async (client) =>
+		client.callTool(
+			{ name: "upload_app_to_hq", arguments: { app_id: APP, ...CONFIRM_ALL } },
+			{ onprogress: (update) => updates.push(update) },
+		),
+	);
+	expect(body(result)).toMatchObject({
+		stage: "upload_complete",
+		hq_app_id: hqAppId,
+		deployment: null,
+		sent: [],
+		setup_artifact: { hqAppId },
+	});
+	expect(updates.at(-1)?.message).toBe(
+		`[upload_complete] Uploaded. HQ app id ${hqAppId} | app_id=${APP} hq_app_id=${hqAppId}`,
+	);
+	const { event } = await h
+		.db()
+		.selectFrom("events")
+		.select("event")
+		.where("app_id", "=", APP)
+		.executeTakeFirstOrThrow();
+	expect(event).toMatchObject({
+		payload: {
+			type: "tool-result",
+			toolName: "upload_app_to_hq",
+			output: { hq_app_id: hqAppId },
+		},
+	});
+	expect(readDeploymentNovaRevisions).not.toHaveBeenCalled();
+});
+
 it("keeps the MCP response pending until the actual upload conversation event is stored", async () => {
 	await seed();
 	await withManagedPeer(async (peer) => {
@@ -1841,6 +1901,119 @@ it.each(
 	},
 );
 
+async function seedPublishImage() {
+	const image = testMediaAssetId("publish-image");
+	const png = readFileSync("public/nova-icons/household.png");
+	const hash = createHash("sha256").update(png).digest("hex");
+	const key = `projects/${PROJECT}/${hash}.png`;
+	const wire = `commcare/${hash}.png`;
+	const doc = editDoc(document(), (doc) => {
+		const field = Object.values(doc.fields)[0];
+		if (field.kind !== "text") throw new Error("Expected text field");
+		field.label_media = { image };
+	});
+	await seed(doc);
+	await h
+		.db()
+		.insertInto("media_assets")
+		.values({
+			id: image,
+			project_id: PROJECT,
+			owner: "creator",
+			kind: "image",
+			content_hash: hash,
+			mime_type: "image/png",
+			extension: ".png",
+			size_bytes: png.length,
+			gcs_object_key: key,
+			original_filename: "household.png",
+			display_name: "Household",
+			status: "ready",
+			media_format: "png",
+		})
+		.execute();
+	storeBytes(png, key);
+	return { png, wire };
+}
+
+it.each(["needs upload", "already verified"] as const)(
+	"reports the landed app without projecting its deployment when the client loses access during media preparation (%s)",
+	async (media) => {
+		const { png, wire } = await seedPublishImage();
+		await withHttpPeer(async (peer) => {
+			shellCreated(peer);
+			acceptUpdate(peer);
+			if (media === "already verified")
+				servePublishedImage(peer, {
+					source: SOURCE,
+					read: "source-live",
+					wirePath: wire,
+					id: "existing-image",
+					bytes: png,
+				});
+			else source(peer);
+			let revoked = false;
+			request(peer, "/a/clinic/apps/view/working-app/current_version/")
+				.reply(async () => {
+					const pending = await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where("write_kind", "=", "media")
+						.where(openRemoteWrite)
+						.executeTakeFirst();
+					if (pending && !revoked) {
+						await sql`DELETE FROM auth_oauth_consent WHERE "userId"=${ACTOR}`.execute(
+							h.db(),
+						);
+						revoked = true;
+					}
+					return {
+						statusCode: 200,
+						data: JSON.stringify({
+							currentVersion: hqSaves.at("working-app"),
+							latestBuild: null,
+							latestReleasedBuild: null,
+						}),
+					};
+				})
+				.persist();
+
+			const result = await asUser(async (client) => body(await call(client)));
+			expect(revoked).toBe(true);
+			expect(result).toMatchObject({
+				stage: "upload_complete",
+				hq_app_id: "working-app",
+				deployment: null,
+				sent: expect.arrayContaining([
+					expect.objectContaining({ kind: "app", hq_id: "working-app" }),
+				]),
+				warnings:
+					media === "already verified"
+						? []
+						: [
+								expect.stringContaining(
+									"lost access before Nova could send all its pictures and sounds",
+								),
+							],
+			});
+			expect(result).not.toHaveProperty("deployment_state");
+			expect((await state())?.deployment.state).toBe("uploaded");
+			expect(requests(peer).filter((line) => line.startsWith("POST "))).toEqual(
+				[`POST ${HOST}${IMPORT}`, `POST ${HOST}${IMPORT}`],
+			);
+			expect(
+				await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where(openRemoteWrite)
+					.execute(),
+			).toEqual([]);
+		});
+	},
+);
+
 it.each([
 	"complete",
 	"upload-disconnect",
@@ -1849,37 +2022,7 @@ it.each([
 ])(
 	"keeps the imported app and reports actual media attachment outcome: %s",
 	async (outcome) => {
-		const image = testMediaAssetId("publish-image");
-		const png = readFileSync("public/nova-icons/household.png");
-		const hash = createHash("sha256").update(png).digest("hex");
-		const key = `projects/${PROJECT}/${hash}.png`;
-		const wire = `commcare/${hash}.png`;
-		const doc = editDoc(document(), (doc) => {
-			const field = Object.values(doc.fields)[0];
-			if (field.kind !== "text") throw new Error("Expected text field");
-			field.label_media = { image };
-		});
-		await seed(doc);
-		await h
-			.db()
-			.insertInto("media_assets")
-			.values({
-				id: image,
-				project_id: PROJECT,
-				owner: "creator",
-				kind: "image",
-				content_hash: hash,
-				mime_type: "image/png",
-				extension: ".png",
-				size_bytes: png.length,
-				gcs_object_key: key,
-				original_filename: "household.png",
-				display_name: "Household",
-				status: "ready",
-				media_format: "png",
-			})
-			.execute();
-		storeBytes(png, key);
+		const { png, wire } = await seedPublishImage();
 		await withManagedPeer(async (peer) => {
 			shellCreated(peer);
 			imported(peer);
@@ -3904,9 +4047,10 @@ describe("an app that stops being the publisher's to publish while a publish run
 	it.each([
 		["made a viewer", true],
 		["removed from the Project", false],
+		["using a revoked OAuth credential", false],
 	] as const)(
 		"lands an update whose publisher was %s while CommCare HQ took it, answering the record only where they may still read it",
-		async (_loss, mayRead) => {
+		async (loss, mayRead) => {
 			await seed();
 			const colleague = "colleague-who-confirmed";
 			await h.seedProjectMember(colleague, PROJECT, "editor");
@@ -3925,7 +4069,12 @@ describe("an app that stops being the publisher's to publish while a publish run
 				source(peer);
 				request(peer, IMPORT, "POST").reply(async () => {
 					if (mayRead) await h.seedProjectMember(ACTOR, PROJECT, "viewer");
-					else await h.removeProjectMember(ACTOR, PROJECT);
+					else if (loss === "removed from the Project")
+						await h.removeProjectMember(ACTOR, PROJECT);
+					else
+						await sql`DELETE FROM auth_oauth_consent WHERE "userId"=${ACTOR}`.execute(
+							h.db(),
+						);
 					return {
 						statusCode: 200,
 						data: JSON.stringify({

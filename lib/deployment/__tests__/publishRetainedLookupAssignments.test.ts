@@ -13,6 +13,7 @@ import {
 	type HqLookupTable,
 	uploadLookupTableWorkbook,
 } from "@/lib/commcare/hq/lookupTables";
+import { withAppTx } from "@/lib/db/pg";
 import type { LookupTableId } from "@/lib/domain/lookupIds";
 import type { LookupJsonJournal } from "../lookupJsonExecutor";
 import type {
@@ -85,9 +86,11 @@ function journalOf(
 			operationId: "operation",
 			writeIds: ["remote-write"],
 		}),
-		dispatch: async () => {
+		dispatch: async (_operationId, _writeIds, authorize) => {
 			recorded.push("dispatch");
-			return answers(++calls);
+			const answer = answers(++calls);
+			if (authorize) await withAppTx(authorize);
+			return answer;
 		},
 		settle: async (_operationId, settlement) => {
 			recorded.push(`settle:${settlement.kind}`);
@@ -96,7 +99,11 @@ function journalOf(
 	};
 }
 
-function writerOver(journal: LookupJsonJournal) {
+function writerOver(
+	journal: LookupJsonJournal,
+	authorize: () => Promise<void> = async () => {},
+	cancel?: AbortSignal,
+) {
 	return retainedLookupAssignmentWriter({
 		creds: { username: "publisher", apiKey: "key" } as CommCareCredentials,
 		key: {
@@ -106,7 +113,8 @@ function writerOver(journal: LookupJsonJournal) {
 			tableId: "table" as LookupTableId,
 		},
 		desired: { definition: {} as never, rows: [] },
-		authorize: async () => {},
+		authorize,
+		cancel,
 		change: {
 			directoryDigest: "directory",
 			rows: [],
@@ -149,6 +157,43 @@ function ownershipReads(times: number) {
 				),
 		);
 }
+
+it("settles a workbook as unsent when the connection ended before the ownership read released it", async () => {
+	ownershipReads(0);
+	const recorded: Recorded = [];
+	const lost = new Error("Connection changed");
+	let active = true;
+	const journal = journalOf(recorded, () => {
+		active = false;
+		return "sending";
+	});
+	const writer = writerOver(journal, async () => {
+		if (!active) throw lost;
+	});
+	await expect(
+		writer.updateAssignments(NATIVE, DESTINATION, async () => null, {}),
+	).rejects.toBe(lost);
+	expect(uploadLookupTableWorkbook).not.toHaveBeenCalled();
+	expect(recorded).toEqual(["dispatch", "settle:not-applied"]);
+});
+
+it("settles the unsent workbook if the wave ends during its dispatch grant", async () => {
+	ownershipReads(0);
+	const recorded: Recorded = [];
+	const cancel = new AbortController();
+	const writer = writerOver(
+		journalOf(recorded, () => "sending"),
+		async () => {
+			if (recorded.includes("dispatch")) cancel.abort();
+		},
+		cancel.signal,
+	);
+	await expect(
+		writer.updateAssignments(NATIVE, DESTINATION, async () => null, {}),
+	).resolves.toEqual({ writes: 0, stop: { kind: "checkpoint" } });
+	expect(uploadLookupTableWorkbook).not.toHaveBeenCalled();
+	expect(recorded).toEqual(["dispatch", "settle:not-applied"]);
+});
 
 it("keeps the workbook's hold through a long ownership read and sends it once the hold starts again", async () => {
 	ownershipReads(3);

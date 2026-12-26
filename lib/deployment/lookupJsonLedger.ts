@@ -1066,6 +1066,11 @@ export async function reviseLookupJsonBaselineForDiscard(
 	return true;
 }
 
+/** The publisher's current authority, checked while dispatching a workbook. */
+export type LookupJsonDispatchGrant = (
+	tx: Transaction<AppDatabase>,
+) => Promise<void>;
+
 /** What an admitted operation found just before its request was sent. */
 export type LookupJsonDispatch =
 	/** Still this publisher's to send; its hold now counts from this moment. */
@@ -1104,10 +1109,12 @@ export async function dispatchLookupJsonOperation(
 		destination.open.state !== "admitted"
 	)
 		return "settled";
+	// The grant and destination locks can block past the end of the hold.
+	// The transaction's start time would revive an expired operation.
 	const held = await tx
 		.selectFrom("lookup_json_operations")
 		.select(
-			sql<boolean>`admitted_at + make_interval(secs => ${holdMs / 1000}) > now()`.as(
+			sql<boolean>`admitted_at + make_interval(secs => ${holdMs / 1000}) > clock_timestamp()`.as(
 				"open",
 			),
 		)
@@ -1121,7 +1128,7 @@ export async function dispatchLookupJsonOperation(
 	}
 	await tx
 		.updateTable("lookup_json_operations")
-		.set({ admitted_at: sql`now()` })
+		.set({ admitted_at: sql`clock_timestamp()` })
 		.where("id", "=", operationId)
 		.execute();
 	return "sending";

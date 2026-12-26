@@ -28,7 +28,7 @@ import { threadMessagesSql } from "@/lib/db/threadTranscript";
 import type { MediaAssetId } from "@/lib/domain";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
-import { RunHolderLostError } from "../commitGuard";
+import { CommitReauthError, RunHolderLostError } from "../commitGuard";
 import { generationTargetHeldLive } from "../generationTargetScope";
 import type { GenerationTarget } from "../generationTargets";
 import { deleteMediaAssetForActor } from "../mediaDeletion";
@@ -136,9 +136,56 @@ async function seedHeldSession(
 }
 
 describe("upsertThreadTurn on a design-session target", () => {
+	it("checks owner and current edit access under lock for every deferred history write", async () => {
+		const { target, runId } = await seedHeldSession("deferred");
+		const turn = {
+			actorUserId: ACTOR,
+			target,
+			threadId: "deferred",
+			runId,
+			streamId: "original",
+			holderNonce: NONCE,
+			threadType: "build" as const,
+			messages: [userMsg("first", "Start here")],
+			expectedProjectId: PROJECT,
+		};
+		await upsertThreadTurn(turn);
+		const read = () =>
+			h
+				.db()
+				.selectFrom("threads")
+				.selectAll()
+				.select(threadMessagesSql().as("messages"))
+				.where("thread_id", "=", turn.threadId)
+				.executeTakeFirstOrThrow();
+		const before = await read();
+		const asset = testMediaAssetId("80000000-0000-4000-8000-000000000008");
+		await seedReadyDocument(asset);
+		await h.seedProjectMember("peer", PROJECT);
+		for (const loss of ["private", "viewer", "removed"] as const) {
+			if (loss === "viewer")
+				await h.seedProjectMember(ACTOR, PROJECT, "viewer");
+			if (loss === "removed") await h.removeProjectMember(ACTOR, PROJECT);
+			const deferred = {
+				...turn,
+				actorUserId: loss === "private" ? "peer" : ACTOR,
+				streamId: "late",
+				holderNonce: OTHER_NONCE,
+				messages: [...turn.messages, attachmentMsg("late", asset)],
+				admittedSources: admittedDocument(asset),
+			};
+			expect(await mergeThreadTurnMessages(deferred)).toBe(false);
+			await expect(upsertThreadTurn(deferred)).rejects.toBeInstanceOf(
+				CommitReauthError,
+			);
+			expect(await read()).toEqual(before);
+		}
+	});
+
 	it("inserts a new thread live under the session's exact holder (initial thread write)", async () => {
 		const { target, runId } = await seedHeldSession("insert");
 		const written = await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-1",
 			runId,
@@ -170,6 +217,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 	it("proves the session holder: a stale nonce merges real history but never installs its marker", async () => {
 		const { target, runId } = await seedHeldSession("holder");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-h",
 			runId,
@@ -181,6 +229,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 		});
 		await expect(
 			upsertThreadTurn({
+				actorUserId: ACTOR,
 				target,
 				threadId: "ds-thread-h",
 				runId,
@@ -210,6 +259,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 		const { target, runId } = await seedHeldSession("project");
 		await expect(
 			upsertThreadTurn({
+				actorUserId: ACTOR,
 				target,
 				threadId: "ds-thread-p",
 				runId,
@@ -226,6 +276,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 		const { target, runId } = await seedHeldSession("guard-a");
 		const other = await seedHeldSession("guard-b");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-g",
 			runId,
@@ -244,6 +295,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 			.executeTakeFirstOrThrow();
 		expect(
 			await upsertThreadTurn({
+				actorUserId: ACTOR,
 				target: other.target,
 				threadId: "ds-thread-g",
 				runId: other.runId,
@@ -267,6 +319,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 	it("a FRESH session thread admits no assistant history; a stale client's copy merges without erasing (stale-client merge)", async () => {
 		const { target, runId } = await seedHeldSession("merge");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-m",
 			runId,
@@ -294,6 +347,7 @@ describe("upsertThreadTurn on a design-session target", () => {
 			clearMarker: false,
 		});
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-m",
 			runId,
@@ -323,6 +377,7 @@ describe("persistResponseSnapshot / clawBackThreadResponse on a design-session t
 		const threadId = `ds-thread-${suffix}`;
 		const streamId = `stream-${suffix}`;
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target: seeded.target,
 			threadId,
 			runId: seeded.runId,
@@ -439,6 +494,7 @@ describe("persistResponseSnapshot / clawBackThreadResponse on a design-session t
 		/* The tombstone refuses a client copy of the partial riding the next
 		 * send: the stored copy stays exactly as the barriers left it. */
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId,
 			runId,
@@ -481,6 +537,7 @@ describe("persistResponseSnapshot / clawBackThreadResponse on a design-session t
 			clearMarker: false,
 		});
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId,
 			runId,
@@ -510,6 +567,7 @@ describe("persistResponseSnapshot / clawBackThreadResponse on a design-session t
 		const { target, threadId, streamId } = await seedThread("bail");
 		expect(
 			await mergeThreadTurnMessages({
+				actorUserId: ACTOR,
 				target,
 				threadId,
 				messages: [userMsg("m1", "question"), userMsg("m2", "answered round")],
@@ -534,6 +592,7 @@ describe("loaders on a design-session target", () => {
 	it("lists metas, resolves the thread stream to the session target, and projects the holder off the session lease", async () => {
 		const { sessionId, target, runId } = await seedHeldSession("load");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-l",
 			runId,
@@ -552,8 +611,6 @@ describe("loaders on a design-session target", () => {
 		expect(await resolveThreadStream("ds-thread-l")).toEqual({
 			target: { kind: "design-session", designSessionId: sessionId },
 			activeStreamId: "stream-l",
-			runId,
-			inputRound: null,
 		});
 		/* A LIVE run's nonce projects to its owning actor only. */
 		const ownerView = await loadThread(target, "ds-thread-l", ACTOR);
@@ -580,6 +637,7 @@ describe("loaders on a design-session target", () => {
 		 * instance-death signature. */
 		const held = await seedHeldSession("dead");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target: held.target,
 			threadId: "ds-thread-dead",
 			runId: held.runId,
@@ -697,6 +755,7 @@ describe("loaders on a design-session target", () => {
 		/* The thread stays design-session-targeted; the APP row's holder is
 		 * what admits the write. */
 		const written = await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-mat",
 			runId: "run-mat",
@@ -718,6 +777,7 @@ describe("loaders on a design-session target", () => {
 		 * holder is refused. */
 		await expect(
 			upsertThreadTurn({
+				actorUserId: ACTOR,
 				target,
 				threadId: "ds-thread-mat",
 				runId: "run-mat",
@@ -740,6 +800,7 @@ describe("pre-app thread media references (§20.12)", () => {
 		await seedReadyDocument(assetId);
 		const { target, runId } = await seedHeldSession("media");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-media",
 			runId,
@@ -781,6 +842,7 @@ describe("pre-app thread media references (§20.12)", () => {
 		await seedReadyDocument(assetId);
 		const { target, runId } = await seedHeldSession("backstop");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target,
 			threadId: "ds-thread-backstop",
 			runId,
@@ -814,6 +876,7 @@ describe("pre-app thread media references (§20.12)", () => {
 		const a = await seedHeldSession("edges-a");
 		const b = await seedHeldSession("edges-b");
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target: a.target,
 			threadId: "ds-thread-ea",
 			runId: a.runId,
@@ -825,6 +888,7 @@ describe("pre-app thread media references (§20.12)", () => {
 			expectedProjectId: PROJECT,
 		});
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			target: b.target,
 			threadId: "ds-thread-eb",
 			runId: b.runId,
@@ -851,6 +915,7 @@ describe("pre-app thread media references (§20.12)", () => {
 		const c = await seedHeldSession("edges-c");
 		await expect(
 			upsertThreadTurn({
+				actorUserId: ACTOR,
 				target: c.target,
 				threadId: "ds-thread-ec",
 				runId: c.runId,
@@ -907,6 +972,7 @@ describe("server-selected library sources", () => {
 			expectedProjectId: PROJECT,
 		};
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			...args,
 			messages: [userMsg("source-request", "Read the library requirements")],
 		});
@@ -940,6 +1006,7 @@ describe("server-selected library sources", () => {
 			.execute();
 		await expect(
 			upsertThreadTurn({
+				actorUserId: ACTOR,
 				...args,
 				admittedSources: admittedDocument(source.assetId),
 				messages: [attachmentMsg("new-attachment", source.assetId)],
@@ -962,6 +1029,7 @@ describe("server-selected library sources", () => {
 			retainedContent,
 		});
 		await upsertThreadTurn({
+			actorUserId: ACTOR,
 			...args,
 			messages: [userMsg("source-request", "Read the library requirements")],
 		});

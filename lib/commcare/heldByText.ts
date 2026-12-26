@@ -17,11 +17,13 @@
  * within a bound whatever reads pass through. An answer's weight is
  * `weigh(answer, text)`, by default its text's length; a cache whose answers
  * can be large beside their text (a parsed document) weighs them by what they
- * hold. An answer heavier than the whole budget is answered and not held.
+ * hold. Such a cache can also cap the total length of the retained keys.
+ * An entry that exceeds either budget is answered without evicting anything.
  */
 export class HeldByText<T> {
 	private readonly held = new Map<string, { answer: T; weight: number }>();
 	private weight = 0;
+	private characters = 0;
 
 	constructor(
 		private readonly budget: number,
@@ -29,6 +31,7 @@ export class HeldByText<T> {
 			_answer,
 			text,
 		) => text.length,
+		private readonly characterBudget = Infinity,
 	) {}
 
 	/** `answer(text)`, or the answer it gave this text before. */
@@ -37,13 +40,17 @@ export class HeldByText<T> {
 		if (known !== undefined) return known.answer;
 		const found = answer(text);
 		const weight = this.weigh(found, text);
-		if (weight > this.budget) return found;
+		if (weight > this.budget || text.length > this.characterBudget)
+			return found;
 		this.held.set(text, { answer: found, weight });
 		this.weight += weight;
+		this.characters += text.length;
 		for (const [oldest, entry] of this.held) {
-			if (this.weight <= this.budget) break;
+			if (this.weight <= this.budget && this.characters <= this.characterBudget)
+				break;
 			this.held.delete(oldest);
 			this.weight -= entry.weight;
+			this.characters -= oldest.length;
 		}
 		return found;
 	}

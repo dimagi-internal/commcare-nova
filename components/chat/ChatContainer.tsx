@@ -51,13 +51,13 @@ import {
 	type NovaUIMessage,
 } from "@/lib/chat/attachmentRefs";
 import {
-	type InputRound,
 	inputRoundReconciliationSchema,
 	inputRoundSchema,
 } from "@/lib/chat/inputRound";
 import {
 	answeredInputRound,
 	createInputRoundContinuation,
+	type InputRoundActivation,
 	type InputRoundContinuation,
 } from "@/lib/chat/inputRoundContinuation";
 import {
@@ -128,26 +128,27 @@ type ProjectToastEmitter = (
 import {
 	type AppMaterializationActivation,
 	adoptTranscriptKeepingRicherLocal,
+	applyThreadActivationProgress,
 	authoritativeThreadActivationOptions,
+	buildContinuationAction,
 	chatCallbackCanPublish,
 	chatGenerationCanWrite,
 	chatRequestIsRedrive,
 	claimDesignAgentPath,
-	designBuildCanResume,
 	designProgressLocksInitialBuild,
 	designProgressOwnsActivityStatus,
 	designProgressTracksBuildFailure,
-	designReviewCanContinue,
 	designSessionScopeTracksProgress,
 	expectedProjectIdForChatRequest,
 	hydrateCreatedApp,
+	initialThreadDesignSessionId,
 	type LoadedThreadDoc,
 	mergeRetainedUserTextSuffix,
 	parseAppMaterializationReceipt,
 	rememberDesignBuildResumeEligibility,
 	retireProjectAttachmentRefs,
 	shouldAutoRedrive,
-	threadActivationNeedsIncompleteSeed,
+	threadActivationProgress,
 	threadResumeHealPath,
 	threadResumeHealTarget,
 	trailingTypedDesignWaitContinuation,
@@ -262,19 +263,17 @@ function installCreatedApp(
  *  store references: safe across re-renders within the same app session. */
 function createChatInstance(
 	init: ActiveThreadInit,
-	initialInputRound: InputRound | null,
-	legacyInputPause: boolean,
+	activation: InputRoundActivation,
 	activeChatRef: { current: Chat<NovaUIMessage> | null },
 	ownerMountedRef: { current: boolean },
 	docStoreRef: { current: BlueprintDocStore | null },
 	sessionStoreRef: { current: BuilderSessionStoreApi | null },
-	runIdRef: { current: string | undefined },
-	holderNonceRef: { current: string | undefined },
 	designSessionIdRef: { current: string | undefined },
 	designProgressStore: DesignProgressStoreApi,
 	reconcilerCtxRef: { current: ReconcilerContextValue | null },
 	ownUserIdRef: { current: string | undefined },
 	pendingAnswerAttachmentsRef: { current: AttachmentRef[] },
+	threadSelectionRef: { current: number },
 	threadHydrationStateRef: {
 		current: "ready" | "pending" | "failed";
 	},
@@ -285,10 +284,7 @@ function createChatInstance(
 ): Chat<NovaUIMessage> {
 	// Staged answer files belong to this conversation alone.
 	pendingAnswerAttachmentsRef.current = [];
-	const continuation = createInputRoundContinuation(
-		initialInputRound,
-		legacyInputPause,
-	);
+	const continuation = createInputRoundContinuation(activation);
 	/* The per-send request fields (beyond `messages`). The blueprint is NEVER
 	 * sent: the route loads the persisted doc server-side off the
 	 * authorization read. We send only the `appId`.
@@ -309,12 +305,7 @@ function createChatInstance(
 		const hasData = (doc?.moduleOrder.length ?? 0) > 0;
 		return {
 			threadId: init.threadId,
-			runId: runIdRef.current,
-			holderNonce: holderNonceRef.current,
-			inputRoundId:
-				continuation.round?.state === "pending"
-					? continuation.round.id
-					: undefined,
+			...continuation.requestIdentity,
 			appId: sessionState.appId,
 			/* The thread's design lineage, when it has one: a build thread is
 			 * session-targeted for its whole life, so the route needs the id on
@@ -346,11 +337,16 @@ function createChatInstance(
 				if (
 					!ownerMountedRef.current ||
 					activeChatRef.current !== instance ||
+					continuation.observingPause ||
 					continuation.requiresReconciliation
 				) {
 					throw new Error("This conversation is no longer open.");
 				}
-				continuation.markSubmitted();
+				const redrive = chatRequestIsRedrive(trigger, body, continuation);
+				// A new send takes priority over a pending History selection,
+				// even across a same-thread background refresh.
+				if (trigger === "submit-message") threadSelectionRef.current++;
+				continuation.markSubmitted(redrive);
 				return {
 					api,
 					headers: { "content-type": "application/json" },
@@ -363,7 +359,7 @@ function createChatInstance(
 						 * treats a re-drive's claim conflict as "someone else already
 						 * re-drove this" and closes clean instead of queueing a
 						 * duplicate run. */
-						...(chatRequestIsRedrive(trigger, body) ? { redrive: true } : {}),
+						...(redrive ? { redrive: true } : {}),
 					},
 				};
 			},
@@ -409,6 +405,15 @@ function createChatInstance(
 		 * broken-POST recovery is deliberately untouched: that client built
 		 * its message from the wire and needs exact-index replay. */
 		transport,
+		onFinish: ({ isAbort, isError, finishReason }) => {
+			if (
+				isAbort ||
+				isError ||
+				finishReason === "interrupted" ||
+				finishReason === "error"
+			)
+				continuation.cancelResumeHeal();
+		},
 		sendAutomaticallyWhen: (args) => {
 			if (!ownerMountedRef.current || activeChatRef.current !== instance)
 				return false;
@@ -470,6 +475,8 @@ function createChatInstance(
 			}
 			if (type === "data-conversation-event") {
 				const error = conversationEventError(data);
+				if (error && (error.fatal || !error.runContinues))
+					continuation.cancelResumeHeal();
 				if (error?.fatal === true) {
 					/* A design build's progress region has to say the run stopped:
 					 * the transcript's error toast is the only other signal, and a
@@ -508,7 +515,8 @@ function createChatInstance(
 				}
 			}
 			if (type === "data-run-id") {
-				runIdRef.current = data.runId as string;
+				continuation.beginRun(data.runId as string);
+				onInputRoundChange();
 				/* Set the reconciler's active run id BEFORE any frame can arrive,
 				 * so a chat frame carrying this user's actorId + this runId is
 				 * classified as a self-echo (and a runId-less peer-tab frame stays
@@ -519,7 +527,8 @@ function createChatInstance(
 				return;
 			}
 			if (type === "data-holder-nonce") {
-				holderNonceRef.current = data.holderNonce as string;
+				continuation.receiveHolder(data.holderNonce as string);
+				onInputRoundChange();
 				return;
 			}
 			if (type === "data-credit-refund") {
@@ -546,6 +555,20 @@ function createChatInstance(
 			const docApi = docStoreRef.current;
 			const sessionApi = sessionStoreRef.current;
 			if (!docApi || !sessionApi) return;
+
+			// An app thread continuing an unfinished build needs the design's
+			// progress frames, while its subsequent sends still address the app.
+			if (type === "data-build-session") {
+				const scope = parseDesignSessionScope(data);
+				if (
+					scope?.materializedAppId &&
+					scope.materializedAppId === sessionApi.getState().appId
+				) {
+					sessionApi.getState().markBuildUnfinished();
+					designProgressStore.getState().beginSession(scope);
+				}
+				return;
+			}
 
 			/* The turn's design-session scope always refreshes durable thread
 			 * lineage. It activates design progress only while the accepted build is
@@ -667,7 +690,7 @@ function createChatInstance(
 				docApi,
 				sessionApi,
 				reconcilerCtxRef.current?.reconciler ?? null,
-				runIdRef.current,
+				continuation.runId,
 				projectToast,
 			);
 		},
@@ -774,21 +797,16 @@ export function ChatContainer({
 		[],
 	);
 	const activeChatRef = useRef<Chat<NovaUIMessage> | null>(null);
-	const runIdRef = useRef<string | undefined>(initialThread?.run_id);
-	const holderNonceRef = useRef<string | undefined>(
-		initialThread?.holder_nonce,
-	);
 	/** The active thread's design lineage: seeded from the loaded thread row,
 	 *  re-stamped on every thread activation, and updated by the stream's
 	 *  `data-design-session` frame. Undefined for app-born edit threads and
 	 *  for a fresh `/build/new` conversation until its first turn's frame
-	 *  arrives. A RESUMED design also seeds it from the page's own session, so
-	 *  a send continues that design even if its transcript came back empty
-	 *  rather than quietly starting a second one. */
+	 *  arrives. A resumed design without a thread uses the page's session. */
 	const designSessionIdRef = useRef<string | undefined>(
-		initialThread?.design_session_id ??
-			initialDesignSession?.designSessionId ??
-			undefined,
+		initialThreadDesignSessionId(
+			initialThread,
+			initialDesignSession?.designSessionId,
+		),
 	);
 	/** This conversation's design-build progress: the stage, the reviewed
 	 *  design outline, and which planned workflows have committed. One store
@@ -833,6 +851,7 @@ export function ChatContainer({
 	const pendingResumeRef = useRef<string | null>(
 		initialThread?.active_stream_id ? initialThread.thread_id : null,
 	);
+	const threadSelectionRef = useRef(0);
 	/** One-shot: the next `beginRun` belongs to a reconnected (live resume) or
 	 *  RE-DRIVEN (instance death) BUILD run, so its build-vs-edit capture must
 	 *  preserve "started as a build" even though canonical genesis means
@@ -850,10 +869,6 @@ export function ChatContainer({
 			initialThread?.resume_interrupted === true) &&
 			!!appGenerating,
 	);
-	/** Set to the resuming Chat's id when `resumeStream()` fires; consumed on
-	 *  stream close to heal the refresh-races-finalize gap (see the status
-	 *  effect below). */
-	const resumeHealRef = useRef<string | null>(null);
 	/** The open thread's chat id awaiting an instance-death RE-DRIVE, set
 	 *  when a loader detected the thread's dead stream marker
 	 *  (`resume_interrupted`) and the transcript's ask posture allows an
@@ -902,19 +917,14 @@ export function ChatContainer({
 
 	// ── Chat instance: recreated on session change or thread switch ──────
 
-	/** The ONE thread-activation path: stamp the per-thread refs (run id for
-	 *  free-continuation resumes, the pending resume + build-capture
+	/** Stamp the per-thread refs (the pending resume + build-capture
 	 *  one-shots) and build the Chat instance those refs feed. Every way a
 	 *  conversation becomes active: mount, session change, thread switch,
 	 *  New chat: goes through here so the refs can't drift out of step. */
 	const activateThread = useCallback(
 		(
 			init: ActiveThreadInit,
-			opts?: {
-				runId?: string;
-				holderNonce?: string;
-				inputRound?: InputRound | null;
-				legacyInputPause?: boolean;
+			opts?: InputRoundActivation & {
 				resume?: boolean;
 				buildResume?: boolean;
 				buildUnfinished?: boolean;
@@ -922,8 +932,6 @@ export function ChatContainer({
 				designSessionId?: string | null;
 			},
 		): Chat<NovaUIMessage> => {
-			runIdRef.current = opts?.runId;
-			holderNonceRef.current = opts?.holderNonce;
 			designSessionIdRef.current = opts?.designSessionId ?? undefined;
 			pendingResumeRef.current = opts?.resume ? init.threadId : null;
 			pendingRedriveRef.current = opts?.redrive ? init.threadId : null;
@@ -941,55 +949,42 @@ export function ChatContainer({
 				resumableDesignSessionIdsRef.current,
 				priorProgress,
 			);
-			designProgressStore.getState().reset();
-			if (opts?.designSessionId) {
-				const materializedAppId =
-					sessionStoreRef.current?.getState().appId ?? null;
-				if (
-					threadActivationNeedsIncompleteSeed({
-						designSessionId: opts.designSessionId,
-						buildUnfinished: opts.buildUnfinished === true,
-						resume: opts.resume === true,
-						redrive: opts.redrive === true,
-						resumableDesignSessionIds: resumableDesignSessionIdsRef.current,
-					})
-				) {
-					designProgressStore.getState().seedSession({
-						designSessionId: opts.designSessionId,
-						materializedAppId,
-						stage: "incomplete",
-						revision: 0,
-					});
-				} else if (
-					designSessionScopeTracksProgress(
-						{
-							designSessionId: opts.designSessionId,
-							materializedAppId,
-						},
-						opts.buildUnfinished === true,
-					)
-				) {
-					designProgressStore.getState().beginSession({
-						designSessionId: opts.designSessionId,
-						materializedAppId,
-					});
-				}
-			}
+			const progress = threadActivationProgress({
+				designSessionId: opts?.designSessionId,
+				materializedAppId: sessionStoreRef.current?.getState().appId ?? null,
+				known:
+					activeChatRef.current?.id === init.threadId
+						? priorProgress
+						: initialThread?.thread_id === init.threadId
+							? initialDesignSession
+							: undefined,
+				buildUnfinished: opts?.buildUnfinished === true,
+				resume: opts?.resume === true,
+				redrive: opts?.redrive === true,
+				inputRound: opts?.inputRound,
+				expiredBuildPause: opts?.expiredBuildPause,
+				resumableDesignSessionIds: resumableDesignSessionIdsRef.current,
+			});
+			const previous = activeChatRef.current;
+			applyThreadActivationProgress(
+				priorProgress,
+				progress,
+				previous?.id === init.threadId &&
+					chatOwnerEpochs.get(previous) === scopeEpoch,
+			);
 			return createChatInstance(
 				init,
-				opts?.inputRound ?? null,
-				opts?.legacyInputPause === true,
+				opts ?? {},
 				activeChatRef,
 				mountedRef,
 				docStoreRef,
 				sessionStoreRef,
-				runIdRef,
-				holderNonceRef,
 				designSessionIdRef,
 				designProgressStore,
 				reconcilerCtxRef,
 				ownUserIdRef,
 				pendingAnswerAttachmentsRef,
+				threadSelectionRef,
 				threadHydrationStateRef,
 				projectToast,
 				scopeEpoch,
@@ -997,7 +992,14 @@ export function ChatContainer({
 				refreshInputRound,
 			);
 		},
-		[designProgressStore, projectToast, refreshInputRound, scopeEpoch],
+		[
+			designProgressStore,
+			initialThread?.thread_id,
+			initialDesignSession,
+			projectToast,
+			refreshInputRound,
+			scopeEpoch,
+		],
 	);
 
 	/* The session store is recreated inside `BuilderSessionProvider` on every
@@ -1023,19 +1025,19 @@ export function ChatContainer({
 				threadId: initialThread?.thread_id ?? uuidv4(),
 				messages: (initialThread?.messages ?? []) as NovaUIMessage[],
 			},
-			initialThread?.input_round ?? null,
-			initialThread?.input_round == null && initialThread?.run_paused === true,
+			initialThread
+				? authoritativeThreadActivationOptions(initialThread, buildUnfinished)
+				: {},
 			activeChatRef,
 			mountedRef,
 			docStoreRef,
 			sessionStoreRef,
-			runIdRef,
-			holderNonceRef,
 			designSessionIdRef,
 			designProgressStore,
 			reconcilerCtxRef,
 			ownUserIdRef,
 			pendingAnswerAttachmentsRef,
+			threadSelectionRef,
 			threadHydrationStateRef,
 			projectToast,
 			scopeEpoch,
@@ -1082,9 +1084,13 @@ export function ChatContainer({
 	messagesRef.current = messages;
 	const designStreamOpenRef = useRef(false);
 
-	const inputRound = chatInputRounds.get(chat)?.round ?? null;
-	const continuationNeedsReload =
-		chatInputRounds.get(chat)?.requiresReconciliation === true;
+	const continuation = chatInputRounds.get(chat);
+	const sharedRound = continuation?.round;
+	const inputRound = continuation?.actionableRound ?? null;
+	const continuationNeedsReload = continuation?.requiresReconciliation === true;
+	const recoveryPending = continuation?.recoveryPending === true;
+	const hideActiveStatus =
+		recoveryPending || continuation?.observingPause === true;
 	const sourceRejection =
 		status === "error" && chatError instanceof SourceAdmissionRejectionError
 			? chatError
@@ -1103,10 +1109,10 @@ export function ChatContainer({
 		designStreamOpenRef.current = streamOpen;
 		store.setAwaitingInput(
 			!streamOpen &&
-				inputRound?.state === "pending" &&
-				(inputRound.kind === "questions" || inputRound.kind === "message"),
+				sharedRound?.state === "pending" &&
+				(sharedRound.kind === "questions" || sharedRound.kind === "message"),
 		);
-	}, [designProgressStore, inputRound, status]);
+	}, [designProgressStore, sharedRound, status]);
 	const chatRef = useRef(chat);
 	chatRef.current = chat;
 	const activeThreadReadsRef = useRef(new Set<AbortController>());
@@ -1159,7 +1165,7 @@ export function ChatContainer({
 			prevStreamOpenRef.current = false;
 			pendingResumeRef.current = null;
 			pendingRedriveRef.current = null;
-			resumeHealRef.current = null;
+			chatInputRounds.get(chatRef.current)?.cancelResumeHeal();
 			pendingProjectThreadReloadRef.current = {
 				epoch: nextEpoch,
 				threadId: chatRef.current.id,
@@ -1326,7 +1332,7 @@ export function ChatContainer({
 	useEffect(() => {
 		if (pendingResumeRef.current !== chat.id) return;
 		pendingResumeRef.current = null;
-		resumeHealRef.current = chat.id;
+		chatInputRounds.get(chat)?.markResuming();
 		resumeStream();
 	}, [chat, resumeStream]);
 
@@ -1346,18 +1352,17 @@ export function ChatContainer({
 	 * build uses the same regenerate path: the auto-redrive gate above
 	 * has already excluded any message carrying answered design questions, so
 	 * trimming the dead assistant suffix preserves all valid evidence while
-	 * preventing failed output from becoming the next run's fold seed. The heal
-	 * ref covers the lost-race close (another session's re-drive won the
+	 * preventing failed output from becoming the next run's fold seed. The
+	 * continuation covers a lost-race close (another session's re-drive won the
 	 * claim): this send bails clean, the refetch attaches to the winner. */
 	useEffect(() => {
 		if (pendingRedriveRef.current !== chat.id) return;
 		pendingRedriveRef.current = null;
-		resumeHealRef.current = chat.id;
 		void regenerate();
 	}, [chat, regenerate]);
 
-	/* The post-resume heal: ONE authoritative refetch per activation, fired
-	 * whenever a resume or re-drive closes. Under barrier persistence the
+	/* The post-resume heal: one authoritative refetch after a clean replay
+	 * or a restart without an actionable receipt. Under barrier persistence the
 	 * transcript's shape can't decide whether healing is needed (every
 	 * persisted part is in a closed state, so a dead run's partial answer is
 	 * indistinguishable from a finished one by looking), so the close itself
@@ -1369,6 +1374,10 @@ export function ChatContainer({
 	const healAfterResume = useCallback(
 		async (authoritativeOnly = false) => {
 			if (!mountedRef.current || activeChatRef.current !== chat) return;
+			const roundState = chatInputRounds.get(chat);
+			if (!roundState) return;
+			const currentRead = roundState.guardTranscriptRead();
+			const selection = threadSelectionRef.current;
 			const start = sessionStoreRef.current?.getState();
 			if (start?.accessPhase !== "authorized") return;
 			const target = threadResumeHealTarget(
@@ -1385,6 +1394,10 @@ export function ChatContainer({
 					!controller.signal.aborted &&
 					mountedRef.current &&
 					activeChatRef.current === chat &&
+					selection === threadSelectionRef.current &&
+					currentRead() &&
+					chat.status !== "submitted" &&
+					chat.status !== "streaming" &&
 					current?.accessPhase === "authorized" &&
 					current.scopeEpoch === readEpoch &&
 					(target.kind === "app"
@@ -1412,6 +1425,20 @@ export function ChatContainer({
 				if (target.kind === "design-session" && materializedAppId) {
 					window.location.replace(`/build/${materializedAppId}`);
 					return;
+				}
+				if (
+					!authoritativeOnly &&
+					thread.run_paused &&
+					!thread.active_stream_id
+				) {
+					const restored = roundState.reconcileReplay(
+						{ ...thread, messages: thread.messages as NovaUIMessage[] },
+						chat.messages,
+					);
+					if (restored) {
+						chat.messages = restored;
+						return;
+					}
 				}
 				/* A LIVE marker here means another session's run owns this thread
 				 * right now: the shape a lost re-drive race leaves behind (this
@@ -1524,7 +1551,11 @@ export function ChatContainer({
 	const openThread = useCallback(
 		async (threadId: string): Promise<boolean> => {
 			if (threadHydrationStateRef.current !== "ready") return false;
-			if (threadId === chat.id) return true;
+			const source = chatInputRounds.get(chat);
+			if (!source) return false;
+			if (threadId === chat.id && !source.observingPause) return true;
+			const selection = ++threadSelectionRef.current;
+			const currentRead = source.guardTranscriptRead();
 			const start = sessionStoreRef.current?.getState();
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;
@@ -1535,6 +1566,14 @@ export function ChatContainer({
 				const current = sessionStoreRef.current?.getState();
 				return (
 					!controller.signal.aborted &&
+					// An automatic refresh may replace this Chat without changing
+					// the conversation the user is navigating away from.
+					// A refresh of that same conversation must still own its Chat.
+					(threadId === chat.id
+						? activeChatRef.current === chat
+						: activeChatRef.current?.id === chat.id) &&
+					selection === threadSelectionRef.current &&
+					currentRead() &&
 					current?.accessPhase === "authorized" &&
 					current.scopeEpoch === readEpoch &&
 					current.appId === appId
@@ -1648,14 +1687,10 @@ export function ChatContainer({
 			// page reload. Idempotent: a no-op once tracking is already live, so
 			// calling it on every run-end is safe.
 			docStoreRef.current?.getState().startTracking();
-			/* A closed resume/re-drive always refetches the thread once: the
-			 * transcript's shape can't say whether this close delivered
-			 * everything (see `healAfterResume`), so the server's stamps
-			 * decide. */
-			if (resumeHealRef.current === chat.id) {
-				resumeHealRef.current = null;
+			/* Keep an actionable invitation and any files already staged on it.
+			 * A rejected answer always takes the authoritative path below. */
+			if (chatInputRounds.get(chat)?.takeResumeHeal(chat.status))
 				void healAfterResume();
-			}
 		}
 	}, [status, sessionApi, chat, healAfterResume, scopeEpoch]);
 
@@ -1694,7 +1729,7 @@ export function ChatContainer({
 			)
 		)
 			return;
-		const runId = runIdRef.current ?? "client-error";
+		const runId = chatInputRounds.get(chat)?.runId ?? "client-error";
 		if (chatError instanceof SourceAdmissionRejectionError) {
 			if (!session.appId) {
 				agentEngagedRef.current = false;
@@ -1802,7 +1837,7 @@ export function ChatContainer({
 	const handleAnswerAttachments = useCallback(
 		(refs: AttachmentRef[]) => {
 			if (activeChatRef.current !== chat) return;
-			const round = chatInputRounds.get(chat)?.round;
+			const round = chatInputRounds.get(chat)?.actionableRound;
 			if (round?.state !== "pending" || round.kind !== "questions") return;
 			const seen = new Set(
 				pendingAnswerAttachmentsRef.current.map((ref) => ref.assetId),
@@ -1825,6 +1860,7 @@ export function ChatContainer({
 		}) => {
 			if (
 				activeChatRef.current !== chat ||
+				chatInputRounds.get(chat)?.observingPause ||
 				chatInputRounds.get(chat)?.requiresReconciliation ||
 				chat.error instanceof SourceAdmissionRejectionError
 			)
@@ -1864,6 +1900,7 @@ export function ChatContainer({
 		async (withoutFiles: boolean) => {
 			const ownsSubmission = () =>
 				activeChatRef.current === chat &&
+				!chatInputRounds.get(chat)?.observingPause &&
 				chat.error === sourceRejection &&
 				chatGenerationCanWrite(
 					sessionStoreRef.current?.getState(),
@@ -1932,15 +1969,16 @@ export function ChatContainer({
 		if (
 			status !== "error" ||
 			activeChatRef.current !== chat ||
+			chatInputRounds.get(chat)?.observingPause ||
 			chatInputRounds.get(chat)?.requiresReconciliation === true ||
 			!(
 				trailingTypedDesignWaitContinuation(
 					messagesRef.current,
-					chatInputRounds.get(chat)?.round,
+					chatInputRounds.get(chat)?.actionableRound,
 				) ||
 				answeredInputRound(
 					messagesRef.current,
-					chatInputRounds.get(chat)?.round ?? null,
+					chatInputRounds.get(chat)?.actionableRound ?? null,
 				)
 			) ||
 			!chatGenerationCanWrite(
@@ -1971,62 +2009,42 @@ export function ChatContainer({
 		void sendMessage(undefined);
 	}, [chat, clearError, projectToast, scopeEpoch, sendMessage, status]);
 
-	const continuePeerReview = useCallback(() => {
+	const buildAction = buildContinuationAction(
+		designProgressStore.getState(),
+		{ appId, buildUnfinished },
+		status,
+		continuation,
+	);
+	const resumeBuild = () => {
 		const session = sessionStoreRef.current?.getState();
-		if (
-			activeChatRef.current !== chat ||
-			chatInputRounds.get(chat)?.round?.state !== "pending" ||
-			chatInputRounds.get(chat)?.round?.kind !== "review" ||
-			!chatGenerationCanWrite(
-				session,
-				scopeEpoch,
-				threadHydrationStateRef.current,
-			) ||
-			!designReviewCanContinue(designProgressStore.getState(), status)
-		)
-			return;
-		clearError();
-		void sendMessage({ text: "Please continue the unfinished peer review." });
-	}, [chat, clearError, designProgressStore, scopeEpoch, sendMessage, status]);
-
-	const resumeAcceptedBuild = useCallback(() => {
-		const session = sessionStoreRef.current?.getState();
-		if (
-			!chatGenerationCanWrite(
-				session,
-				scopeEpoch,
-				threadHydrationStateRef.current,
-			) ||
-			!designBuildCanResume(
+		const action =
+			session &&
+			buildContinuationAction(
 				designProgressStore.getState(),
-				isExistingApp && session?.buildUnfinished === true,
-				status,
+				session,
+				chat.status,
+				chatInputRounds.get(chat),
+			);
+		if (
+			!action ||
+			buildAction?.kind !== action.kind ||
+			activeChatRef.current !== chat ||
+			!chatGenerationCanWrite(
+				session,
+				scopeEpoch,
+				threadHydrationStateRef.current,
 			)
 		) {
-			/* The card promised a resume; a guard that has since gone stale
-			 * (hydration lost, scope changed, a run already claimed) must say
-			 * so rather than swallow the click. */
 			projectToast(
 				"error",
-				"Couldn't start the resume",
-				"Reload the page, then use Resume build again.",
+				"Couldn't resume the build",
+				"Reload the page to see the latest progress.",
 			);
 			return;
 		}
 		clearError();
-		/* No message is appended: the accepted revision/plan already carry all
-		 * construction meaning. `redrive` asks the route to claim and resume that
-		 * exact frozen attempt without turning recovery into a design instruction. */
-		void sendMessage(undefined, { body: { redrive: true } });
-	}, [
-		clearError,
-		designProgressStore,
-		isExistingApp,
-		projectToast,
-		scopeEpoch,
-		sendMessage,
-		status,
-	]);
+		void sendMessage(action.message, action.options);
+	};
 
 	const handleToolOutput = useCallback(
 		async (params: { tool: string; toolCallId: string; output: unknown }) => {
@@ -2068,7 +2086,7 @@ export function ChatContainer({
 			if (
 				params.tool === "askQuestions" &&
 				buffered.length > 0 &&
-				answeredInputRound(chat.messages, continuation?.round ?? null)
+				answeredInputRound(chat.messages, continuation?.actionableRound ?? null)
 			) {
 				pendingAnswerAttachmentsRef.current = [];
 				const names = buffered.map((ref) => ref.filename).join(", ");
@@ -2248,9 +2266,8 @@ export function ChatContainer({
 
 	// ── Derived values ───────────────────────────────────────────────────
 
-	/* Viewers (view-only Project members) get a read-only conversation, the
-	 * composer hides. */
-	const readOnly = !canEdit;
+	/* Everyone can see a shared pause. Only its holder can reply to it. */
+	const readOnly = !canEdit || continuation?.observingPause === true;
 
 	/* The SA is in play the moment a message exists: `useChat` appends the
 	 * user's turn optimistically, so this flips on the same tick as the send.
@@ -2306,9 +2323,12 @@ export function ChatContainer({
 			interactionBlockedRecovery={
 				continuationNeedsReload
 					? {
-							title: "Conversation updated",
-							message:
-								"This conversation has changed. Reload to open its latest state.",
+							title: recoveryPending
+								? "Conversation paused"
+								: "Conversation updated",
+							message: recoveryPending
+								? "Nova stopped before it could finish saving this turn. Once the last request expires, you can reload to continue."
+								: "This conversation has changed. Reload to open its latest state.",
 							actionLabel: "Reload page",
 							onAction: () => window.location.reload(),
 						}
@@ -2338,7 +2358,8 @@ export function ChatContainer({
 										},
 									},
 								}
-							: status === "error" &&
+							: !readOnly &&
+									status === "error" &&
 									(trailingTypedDesignWaitContinuation(messages, inputRound) ||
 										answeredInputRound(messages, inputRound))
 								? {
@@ -2347,34 +2368,23 @@ export function ChatContainer({
 										actionLabel: "Try again",
 										onAction: retryInputContinuation,
 									}
-								: canEdit &&
-										!readOnly &&
-										inputRound?.state === "pending" &&
-										inputRound.kind === "review" &&
-										designReviewCanContinue(
-											designProgressStore.getState(),
-											status,
-										)
+								: !readOnly && buildAction?.kind === "review"
 									? {
 											title: "Review paused",
 											message:
 												"Your app and the review so far are saved. There is more to check before the app is ready.",
 											actionLabel: "Continue",
-											onAction: continuePeerReview,
+											onAction: resumeBuild,
 										}
-									: canEdit &&
-											!readOnly &&
-											designBuildCanResume(
-												designProgressStore.getState(),
-												isExistingApp && buildUnfinished,
-												status,
-											)
+									: !readOnly && buildAction
 										? {
 												title: "Build paused",
 												message:
-													"Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
+													buildAction.kind === "questions"
+														? "Resume to answer the question in this conversation."
+														: "Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
 												actionLabel: "Resume build",
-												onAction: resumeAcceptedBuild,
+												onAction: resumeBuild,
 											}
 										: undefined
 			}
@@ -2383,6 +2393,8 @@ export function ChatContainer({
 				canEdit &&
 				!readOnly &&
 				!threadScopeReloading &&
+				!continuationNeedsReload &&
+				sourceRejection === null &&
 				!buildUnfinished ? (
 					<PendingChatWork
 						key={`${appId}:${chat.id}:${scopeEpoch}`}
@@ -2399,6 +2411,7 @@ export function ChatContainer({
 			onSend={handleSend}
 			onAnswerAttachments={handleAnswerAttachments}
 			addToolOutput={handleToolOutput}
+			questionActivationId={continuation?.activationId}
 			pendingQuestionToolCallIds={
 				inputRound?.state === "pending" && inputRound.kind === "questions"
 					? inputRound.toolCallIds
@@ -2406,23 +2419,27 @@ export function ChatContainer({
 			}
 			readOnly={readOnly}
 			readOnlyNotice={
-				!canEdit
-					? isExistingApp
-						? "You have view-only access to this app. Ask a Project admin for edit access to make changes."
-						: "You have view-only access to this Project. Ask a Project admin for edit access to create an app."
-					: undefined
+				continuation?.observingPause
+					? canEdit
+						? "This conversation is waiting for a reply from the person who started the request."
+						: "You have view-only access. This conversation is waiting for a reply from the person who started the request."
+					: !canEdit
+						? isExistingApp
+							? "You have view-only access to this app. Ask a Project admin for edit access to make changes."
+							: "You have view-only access to this Project. Ask a Project admin for edit access to create an app."
+						: undefined
 			}
 			threads={threadMetas}
 			activeThreadId={chat.id}
 			onSelectThread={openThread}
-			onNewChat={startNewChat}
+			onNewChat={canEdit ? startNewChat : undefined}
 			designProgressDetails={
 				designProgress.active ? (
 					<DesignProgressDetails view={designProgress} />
 				) : undefined
 			}
 			designProgressStatus={
-				designProgressOwnsStatus ? (
+				designProgressOwnsStatus && !hideActiveStatus ? (
 					<DesignProgressStatus view={designProgress} />
 				) : undefined
 			}
@@ -2431,8 +2448,9 @@ export function ChatContainer({
 				buildUnfinished,
 			)}
 			awaitingTypedInput={
-				chatInputRounds.get(chat)?.awaitsTypedMessage === true ||
-				(!isExistingApp &&
+				continuation?.awaitsTypedMessage === true ||
+				(!appId &&
+					!buildAction &&
 					designProgress.active &&
 					(designProgress.stage === "incomplete" ||
 						designProgress.stage === "failed"))
@@ -2440,7 +2458,7 @@ export function ChatContainer({
 			/* The design session owns the one activity row until the complete
 			 * frame and transport close. Its details collapse after materialization,
 			 * but its status remains the authoritative current slice/build phase. */
-			activityStatusHidden={designProgressOwnsStatus}
+			activityStatusHidden={designProgressOwnsStatus || hideActiveStatus}
 			activityOverride={
 				contextCompacting
 					? {

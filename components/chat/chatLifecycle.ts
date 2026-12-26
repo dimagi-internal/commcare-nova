@@ -2,8 +2,9 @@
  * controller and its direct protocol tests. No transport or React ownership. */
 import type { ChatStatus } from "ai";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
-import type { InputRound } from "@/lib/chat/inputRound";
-import type { ThreadDoc } from "@/lib/db/types";
+import type { ExpiredBuildPause, InputRound } from "@/lib/chat/inputRound";
+import type { InputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
+import type { LoadedThread } from "@/lib/db/threads";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import {
 	blueprintDocSchema,
@@ -76,18 +77,6 @@ export function designProgressTracksBuildFailure(
 	);
 }
 
-/** Continue is a new durable user turn; reconnect never grants more review work. */
-export function designReviewCanContinue(
-	progress: Pick<DesignProgressState, "stage">,
-	status: ChatStatus,
-): boolean {
-	return (
-		progress.stage === "review-paused" &&
-		status !== "submitted" &&
-		status !== "streaming"
-	);
-}
-
 /** A sealed recoverable build failure has no live stream marker to re-drive
  * automatically, while the ordinary composer must stay frozen so a message
  * cannot revise the accepted contract. Offer one explicit continuation that
@@ -104,6 +93,55 @@ export function designBuildCanResume(
 		status !== "submitted" &&
 		status !== "streaming"
 	);
+}
+
+/** Use the same decision at render and click time. A peer checkpoint and
+ * an exhausted architect turn both require a fresh user turn. Questions
+ * instead need to renew the invitation on the same assistant message. */
+export function buildContinuationAction(
+	progress: Pick<DesignProgressState, "failure" | "stage">,
+	session: { appId?: string | null; buildUnfinished: boolean },
+	status: ChatStatus,
+	continuation: InputRoundContinuation | undefined,
+) {
+	if (
+		!continuation ||
+		!session.buildUnfinished ||
+		continuation.observingPause ||
+		continuation.requiresReconciliation ||
+		status === "submitted" ||
+		status === "streaming"
+	)
+		return null;
+	if (continuation.canContinueReview && progress.stage === "review-paused") {
+		return {
+			kind: "review" as const,
+			message: { text: "Please continue the unfinished peer review." },
+			options: undefined,
+		};
+	}
+	const expired = continuation.expiredBuildPause?.kind;
+	if (
+		continuation.round?.state === "pending" ||
+		expired === "review" ||
+		!designBuildCanResume(
+			progress,
+			session.buildUnfinished && (!!session.appId || expired === "questions"),
+			status,
+		)
+	)
+		return null;
+	if (expired === "message")
+		return {
+			kind: "build" as const,
+			message: { text: "Please continue building the app." },
+			options: undefined,
+		};
+	return {
+		kind: expired === "questions" ? ("questions" as const) : ("build" as const),
+		message: undefined,
+		options: { body: { redrive: true } },
+	};
 }
 
 /** Remember only durable/recoverable resume eligibility while a conversation
@@ -148,6 +186,81 @@ export function threadActivationNeedsIncompleteSeed(args: {
 	);
 }
 
+/** Progress is distinct from the target of a send. An app conversation
+ * can restore only its own known materialized design. A committed review
+ * invitation must restore Continue even if the progress frame was missed. */
+export function threadActivationProgress(args: {
+	designSessionId?: string | null;
+	materializedAppId: string | null;
+	known?: Pick<
+		DesignProgressState,
+		"designSessionId" | "materializedAppId"
+	> | null;
+	buildUnfinished: boolean;
+	resume: boolean;
+	redrive: boolean;
+	inputRound?: InputRound | null;
+	expiredBuildPause?: ExpiredBuildPause;
+	resumableDesignSessionIds: ReadonlySet<string>;
+}) {
+	const designSessionId =
+		args.designSessionId ??
+		(args.buildUnfinished &&
+		args.materializedAppId &&
+		args.known?.materializedAppId === args.materializedAppId
+			? args.known.designSessionId
+			: null);
+	if (!designSessionId) return null;
+	const scope = { designSessionId, materializedAppId: args.materializedAppId };
+	if (!designSessionScopeTracksProgress(scope, args.buildUnfinished))
+		return null;
+	if (!args.resume && !args.redrive) {
+		if (args.inputRound?.state === "pending") {
+			return {
+				scope,
+				stage:
+					args.inputRound.kind === "review"
+						? ("review-paused" as const)
+						: ("needs-input" as const),
+			};
+		}
+		if (args.expiredBuildPause?.kind === "review")
+			return { scope, stage: "review-paused" as const };
+		if (
+			args.expiredBuildPause ||
+			threadActivationNeedsIncompleteSeed({ ...args, designSessionId })
+		) {
+			return { scope, stage: "incomplete" as const };
+		}
+	}
+	return { scope, stage: null };
+}
+
+/** A thread GET contains no app plan. Refreshing the same conversation can
+ * retain its reviewed plan, but a Project, thread or design switch cannot. */
+export function applyThreadActivationProgress(
+	state: DesignProgressState,
+	progress: ReturnType<typeof threadActivationProgress>,
+	sameThreadAndProject: boolean,
+) {
+	const sameDesign =
+		sameThreadAndProject &&
+		progress !== null &&
+		state.designSessionId === progress.scope.designSessionId &&
+		state.materializedAppId === progress.scope.materializedAppId;
+	if (!sameDesign) state.reset();
+	if (progress?.stage) {
+		state.seedSession({
+			...progress.scope,
+			stage: progress.stage,
+			revision: sameDesign ? state.revision : 0,
+			plan: sameDesign ? state.plan : null,
+		});
+	} else if (progress) {
+		state.beginSession(progress.scope);
+	}
+}
+
 /** The request-level duplicate/clawback semantics for an interrupted turn.
  * Ordinary chat re-drives use the SDK's regenerate trigger; a design build
  * must preserve its accumulated answered-question message, so its explicit
@@ -155,7 +268,12 @@ export function threadActivationNeedsIncompleteSeed(args: {
 export function chatRequestIsRedrive(
 	trigger: "submit-message" | "regenerate-message",
 	body: Record<string, unknown> | undefined,
+	continuation: InputRoundContinuation,
 ): boolean {
+	// An automatic answer can inherit the preceding send's options when
+	// the last click arrives before finish. Only the live invitation applies.
+	if (continuation.actionableRound || continuation.awaitsTypedMessage)
+		return false;
 	return trigger === "regenerate-message" || body?.redrive === true;
 }
 
@@ -387,17 +505,14 @@ export function chatCallbackCanPublish(
 	);
 }
 
-/** A thread doc as the LOADERS return it: the stored shape plus two derived
- *  stamps. `resume_interrupted`: the row holds a live-stream marker whose app
+/** A thread doc as the LOADERS return it: the stored shape plus derived
+ *  stamps. A reaped build pause offers explicit resume only. `resume_interrupted`: the row holds a live-stream marker whose app
  *  no live run holds (a run killed mid-turn); level-triggered server-side (it
  *  stands until a re-drive's run retires the marker), consumed once per
  *  activation here. `run_paused`: the app's current holder is this thread's
  *  run AND it is parked awaiting an askQuestions answer: the ACTUAL pause
  *  posture, which transcript shape alone cannot reveal. */
-export type LoadedThreadDoc = ThreadDoc & {
-	resume_interrupted?: boolean;
-	run_paused?: boolean;
-};
+export type LoadedThreadDoc = LoadedThread;
 
 /** Whether a loaded thread's interrupted turn should auto-re-drive. Barrier
  *  persistence means a dead run's transcript can end on a PARTIAL assistant
@@ -432,6 +547,17 @@ export function shouldAutoRedrive(
 	return !(askParts.length > 0 && thread.run_paused === true);
 }
 
+/** An app thread can continue a materialized build. The page's build
+ * progress belongs to that design, but the thread still addresses the app. */
+export function initialThreadDesignSessionId(
+	thread: Pick<LoadedThreadDoc, "design_session_id"> | null | undefined,
+	pageSessionId?: string,
+): string | undefined {
+	return thread == null
+		? pageSessionId
+		: (thread.design_session_id ?? undefined);
+}
+
 /** Authority carried by a server-loaded thread. Every activation must adopt
  * both values together; an omitted nonce is itself authoritative and clears a
  * capability retained from an older activation. `buildUnfinished` is the
@@ -444,7 +570,9 @@ export function authoritativeThreadActivationOptions(
 		| "holder_nonce"
 		| "active_stream_id"
 		| "resume_interrupted"
+		| "recovery_pending"
 		| "run_paused"
+		| "expired_build_pause"
 		| "messages"
 		| "design_session_id"
 	> & { input_round?: InputRound | null },
@@ -459,6 +587,8 @@ export function authoritativeThreadActivationOptions(
 		holderNonce: thread.holder_nonce,
 		inputRound: thread.input_round ?? null,
 		legacyInputPause: thread.input_round == null && thread.run_paused === true,
+		recoveryPending: thread.recovery_pending,
+		expiredBuildPause: thread.expired_build_pause,
 		resume,
 		redrive,
 		buildResume: (resume || redrive) && buildUnfinished,

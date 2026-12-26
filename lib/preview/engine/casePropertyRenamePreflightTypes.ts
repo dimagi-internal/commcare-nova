@@ -39,4 +39,4 @@ export type CasePropertyRenamePreflightResult =
 			readonly mutationSeq: number;
 			readonly messages: readonly string[];
 	  }
-	| { readonly kind: "not-found" | "unauthenticated" | "forbidden" };
+	| { readonly kind: "not-found" | "unauthenticated" };

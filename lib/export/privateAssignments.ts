@@ -8,7 +8,7 @@ import {
 import { NOVA_MCP_FLOOR_SCOPES } from "@/lib/auth-public";
 import { resolveAppScopeInTransaction } from "@/lib/db/appAccess";
 import { type AppDatabase, withAppTx } from "@/lib/db/pg";
-import { hqConnectionDigest, lockedConnection } from "@/lib/db/settings";
+import { lockedHqTarget } from "@/lib/db/settings";
 import {
 	assignmentOperationScope,
 	type DestinationOwnerAccess,
@@ -47,24 +47,19 @@ export async function authorizeAssignmentExport(
 		"edit",
 	);
 	if (app.projectId !== scope.projectId) return dataAccessLost();
-	const key = await lockProjectDataGrant(tx, scope.actorUserId, grant, [
-		...NOVA_MCP_FLOOR_SCOPES,
-		assignmentOperationScope(purpose),
-	]);
-	const settings = await lockedConnection(tx, scope.actorUserId);
-	if (
-		!settings?.commcare_username ||
-		(connectionDigest !== undefined &&
-			hqConnectionDigest(
-				settings.commcare_username,
-				settings.connection_epoch,
-				target.server,
-				target.domain,
-			) !== connectionDigest) ||
-		settings.commcare_server !== target.server ||
-		!settings.approved_domains.some((d) => d.name === target.domain)
-	)
-		return dataAccessLost();
+	const scopes = [...NOVA_MCP_FLOOR_SCOPES, assignmentOperationScope(purpose)];
+	const key = await lockProjectDataGrant(tx, scope.actorUserId, grant, scopes);
+	const settings = await lockedHqTarget(
+		tx,
+		scope.actorUserId,
+		target,
+		connectionDigest ?? null,
+	);
+	if (!settings) return dataAccessLost();
+	// Keep the credential-first lock order. A publish may send as soon
+	// as this check returns, and expiry can pass waiting for HQ settings.
+	if (purpose === "publish")
+		await lockProjectDataGrant(tx, scope.actorUserId, grant, scopes);
 	// The app resolver holds the membership gate and its row. A removed
 	// and subsequently re-granted membership cannot redeem the old plan.
 	const member =

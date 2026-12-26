@@ -4070,8 +4070,11 @@ without admitting a mismatched row.
 
 Cross-Project moves are live. An admin/owner of both ends moves an app plus
 its case, media, and conversation history — including chat-attached files — as
-one transaction (`lib/db/moveAppToProject.ts::runCrossProjectMove`; media
-bytes copy content-addressed into the destination first, so a retry dedups).
+one transaction (`lib/db/moveAppToProject.ts::runCrossProjectMove`). Storage
+stages private copies under exclusive media gates on the two Projects.
+Readers remain independent of these locks. The destination Project sees
+new files only when the move commits, after the final permission and
+authored-reference checks. Conversation sources remain with their threads.
 Governance requires `delete` on both ends, `deleted_at IS NULL`, owner
 retention, and an exact empty lookup closure: an app whose blueprint
 references lookup tables or has capture rows or capture-submission intents

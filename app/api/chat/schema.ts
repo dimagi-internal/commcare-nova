@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { designSessionIdSchema } from "@/lib/db/generationTargets";
 
 /**
  * Opaque chat-thread attribution accepted at the HTTP trust boundary. New ids
@@ -14,7 +15,7 @@ export const chatRunIdSchema = z
 	.refine((value) => value.trim().length > 0);
 
 /** Server-minted per-claim holder generation echoed only by continuations. */
-export const chatHolderNonceSchema = z.uuid();
+export const chatHolderNonceSchema = z.uuid().toLowerCase();
 
 /**
  * Wire shape of the chat endpoint's request body.
@@ -46,6 +47,11 @@ export const chatRequestSchema = z.object({
 	 * successor claim. */
 	holderNonce: chatHolderNonceSchema.optional(),
 	inputRoundId: z.string().min(1).max(200).optional(),
+	/** A restart claims a fresh holder only for this retired checkpoint. */
+	expiredBuildPauseId: z
+		.string()
+		.regex(/^[0-9a-f]{64}$/)
+		.optional(),
 	/** App ID: present after first save so subsequent saves update the same doc.
 	 * `min(1)` is load-bearing: PRESENCE of this field is what classifies the
 	 * request as an existing-app turn (the credit pre-flight's floor and the
@@ -55,9 +61,9 @@ export const chatRequestSchema = z.object({
 	/** Design-session ID: the pre-app build scope this turn continues (an
 	 *  answered question round, a recoverable failed design's re-drive, or a
 	 *  resume from Designs in progress). A fresh build sends neither this nor
-	 *  `appId` — the route creates and claims a new session. Never sent
-	 *  beside `appId`; a materialized session's turns address the app. */
-	designSessionId: z.uuid().optional(),
+	 *  `appId`. The same conversation keeps its session after materialization.
+	 *  If it also sends `appId`, that id must match the session's bound app. */
+	designSessionId: designSessionIdSchema.optional(),
 	/** Project captured by the server-rendered `/build/new` page. New-app
 	 *  creation targets this exact Project after a fresh server-side edit gate;
 	 *  it never re-resolves the session's mutable active Project mid-request. */

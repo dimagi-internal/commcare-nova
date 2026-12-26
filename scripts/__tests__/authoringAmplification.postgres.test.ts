@@ -170,6 +170,7 @@ it("repairs only the scanned inactive history and prevents an old browser restor
 		).message,
 	).toEqual(persistModelMessage(durableFinal));
 	await upsertThreadTurn({
+		actorUserId: "owner",
 		target: { kind: "design-session", designSessionId: sessionId },
 		threadId: "thread",
 		runId: "run",

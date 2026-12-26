@@ -24,6 +24,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
+import {
+	heldPlacementApp,
+	operationHold,
+} from "@/lib/db/__tests__/heldPlacementApp";
 import { softDeleteApp } from "@/lib/db/apps";
 import { emptyBlueprintDoc } from "@/lib/doc/scaffolds";
 import { resolveDownloadTarget } from "../downloadTarget";
@@ -31,10 +35,14 @@ import {
 	APP_DELETED_READ,
 	APP_DELETED_WRITE,
 	DeploymentAppDeletedError,
+	DeploymentError,
+	deploymentNotFound,
 } from "../errors";
+import { recordPublishPlacements } from "../placements";
 import {
 	admitAppWrite,
 	type DeploymentScope,
+	deploymentAppDeletion,
 	endDeployment,
 	readDeployment,
 	readDeploymentsForApp,
@@ -118,6 +126,42 @@ it("refuses a scope whose Project the app is no longer in, and a caller no longe
 	await expect(readDeployment(birth.scope, TARGET)).rejects.toMatchObject({
 		code: "not_found",
 	});
+});
+
+it("keeps a placement write's refusal opaque until the publisher's current edit access is checked", async () => {
+	const app = heldPlacementApp();
+	await h.seedAppWithBlueprint(app.doc, {
+		id: APP,
+		projectId: PROJECT,
+		owner: OWNER,
+	});
+	const scope = {
+		appId: APP,
+		projectId: PROJECT,
+		actorUserId: OWNER,
+		role: "owner",
+	};
+	const record = () =>
+		recordPublishPlacements({
+			scope,
+			expectedHeadSeq: 0,
+			holds: [operationHold(app, app.own.uuid, app.ownBasic)],
+		});
+	await softDeleteApp(APP, OWNER);
+	const before = await h.readAppRow(APP);
+	for (const stillEditor of [true, false]) {
+		if (!stillEditor) await h.removeProjectMember(OWNER, PROJECT);
+		const denied = record();
+		await expect(denied).rejects.toBeInstanceOf(DeploymentError);
+		await expect(denied).rejects.toMatchObject({
+			code: "not_found",
+			message: deploymentNotFound().message,
+		});
+		const deletion = await deploymentAppDeletion(scope, "edit");
+		if (stillEditor) expect(deletion).toBeInstanceOf(DeploymentAppDeletedError);
+		else expect(deletion).toBeNull();
+		expect(await h.readAppRow(APP)).toEqual(before);
+	}
 });
 
 it("tells a member the app was deleted, and anyone else only that nothing is found", async () => {

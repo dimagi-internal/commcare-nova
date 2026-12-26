@@ -165,11 +165,7 @@ export async function preflightCasePropertyRenamesAction(input: {
 			};
 		});
 	} catch (error) {
-		if (error instanceof AppAccessError) {
-			return error.reason === "not_found"
-				? { kind: "not-found" }
-				: { kind: "forbidden" };
-		}
+		if (error instanceof AppAccessError) return { kind: "not-found" };
 		log.error("[case-property-rename/preflight] unhandled", error, { appId });
 		throw error;
 	}

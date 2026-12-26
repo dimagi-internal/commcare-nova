@@ -69,6 +69,24 @@ runs:
         had_original_config=false
         restore_required=false
 
+        # A fresh runner may have used most of Docker's systemd start budget
+        # before this job began. The two deliberate restarts can hit that
+        # limit even after a successful pull. Reset only Docker's counter
+        # and try once more only when systemd reports that specific result.
+        restart_docker() {
+          if sudo systemctl restart docker.service; then
+            return 0
+          fi
+          local result
+          result="$(sudo systemctl show docker.service --property=Result --value)" || return 1
+          if [ "$result" != start-limit-hit ]; then
+            return 1
+          fi
+          echo "::warning::Docker reached systemd's start limit. Retrying the requested restart once."
+          sudo systemctl reset-failed docker.service || return 1
+          sudo systemctl restart docker.service
+        }
+
         wait_for_docker() {
           local phase="$1"
           for attempt in $(seq 1 30); do
@@ -101,7 +119,7 @@ runs:
             fi
 
             if [ "$restore_status" -eq 0 ]; then
-              if ! sudo systemctl restart docker; then
+              if ! restart_docker; then
                 echo "::error::Could not restart Docker after restoring its daemon configuration."
                 restore_status=1
               elif ! wait_for_docker "restoring its original daemon configuration"; then
@@ -162,7 +180,7 @@ runs:
         restore_required=true
         sudo install --owner=root --group=root --mode=0644 \
           "$mirrored_config" "$daemon_config"
-        sudo systemctl restart docker
+        restart_docker
         wait_for_docker "installing the temporary mirror configuration"
         docker info --format 'Temporary registry mirrors: {{.RegistryConfig.Mirrors}}'
 

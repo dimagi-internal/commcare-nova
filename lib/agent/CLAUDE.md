@@ -13,7 +13,11 @@ changes are valid. CommCare wire details belong in `lib/commcare`.
 - `build/architectLoop.ts` persists responses and usage before dispatching tools.
   Recovery answers outstanding calls with their original identities before
   adding new input or making another model request. `build/modelContextStore.ts`
-  owns that append-only history and its compatibility checks.
+  owns that append-only history and its compatibility checks. If the app
+  is deleted or the run loses authority during a provider call, completion
+  commits the reported usage once and then propagates any access refusal.
+  An expired lease still goes through exact-holder settlement. The response
+  supplies no further messages or actions.
 - `build/authoringSession.ts` supplies a private workspace during construction.
   `saveWork` creates the app from its first complete workflow, then commits later
   checkpoints through the same kernel. Read `change-set/CLAUDE.md` for authority,
@@ -68,6 +72,12 @@ changed source refuses rather than mixing extracts. Embedded authoring binds
 preparation to its metered run and cancellation signal. MCP has no preparation
 callback: an unprepared document returns `preparation_required` without starting
 a model call; preparation or retry remains available in the Library.
+
+The upload route supplies `createExtractionCondenser` with a required monthly
+usage writer for the initiating editor. The shared structured stream joins
+its SDK result promises and delivers one token receipt even when a provider
+error precedes that receipt. Standalone preparation awaits the write before
+publishing an extract. Embedded preparation reports to the run's meter only.
 
 Successful admission copies the exact model-readable text or image into
 immutable `thread_source_contents`, once per thread/revision, with an immutable
@@ -334,6 +344,10 @@ raw tool errors or ask the user to interpret internal identifiers.
 tool error pauses a run for user input; invalid calls remain SDK errors that the
 agent can repair. An empty question round is never a completion signal, and a
 historical empty card must leave the ordinary composer available.
+When the trailing assistant message already contains the exact unanswered
+question, recovery dispatches the durable call and renews the invitation
+through transient receipts alone. The architect emits `start` with its first
+real step. An empty start would replace the saved card during a cold reconnect.
 
 Peer review closing is runtime state, never a parsed model verdict. The durable
 80-request allowance includes two closing requests with fixed tools and

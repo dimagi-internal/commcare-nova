@@ -61,8 +61,16 @@ and explains any remaining issue in the conversation. It names anything it
 could not verify.
 If a review needs more time, Nova saves its investigation and shows **Continue**.
 The app remains unfinished while those checks are pending. Continue resumes the
-review with its earlier evidence; reloading the page keeps the same checkpoint.
+review with its earlier evidence. Reloading the page keeps the same checkpoint.
+Teammates can see the pause. While a request is waiting for a reply, only
+the person who started it can answer or continue the review. Other editors
+can still open **New chat** or select the conversation in **History** to
+check for a reply.
 Direct editing and Preview become available when the build finishes.
+
+If Nova stops before it can save a pause, the conversation may need to wait
+for the previous request to end. **Reload page** checks whether work can
+continue.
 
 In **Form settings**, **Submit button in Web Apps** lets you give the last action
 a name that fits the visit, such as “Send referral”. You can translate that
@@ -464,6 +472,11 @@ be confirmed after several minutes, **Retry** lets you try again. Your uploaded
 file stays in the Project's library. Opening a document that previously failed
 does not start another read automatically.
 
+Preparing a document in the Library leaves your build and edit credits
+unchanged. The work Nova does to read it counts toward your monthly usage,
+even if a read or retry cannot finish. Nova reuses a ready summary when it can.
+If you reach the monthly limit, your file stays saved and you can retry next month.
+
 Once Nova accepts a file into a conversation, it keeps the requirements text
 or image it read. Later changes to document preparation, or removing the file
 from the Library, leave that conversation's evidence intact. To use an updated
@@ -538,6 +551,8 @@ Once Nova saves the first workflow, a later failure leaves that valid revision
 intact. The initial-build editor stays locked while construction is unfinished.
 **Resume build** continues from the saved plan, conversation, and work. It remains
 available after refresh to Project members who can edit the app.
+If a question timed out, **Resume build** makes the original question available
+again. For a review that timed out, **Continue** picks up the saved review.
 
 Nova distinguishes unfinished work from a completed app. It can keep correcting
 private changes without exposing them as saved content, and a failed save does

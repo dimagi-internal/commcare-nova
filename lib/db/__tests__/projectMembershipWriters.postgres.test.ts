@@ -25,12 +25,14 @@ import { describe, expect, it } from "vitest";
 import {
 	claimAndReserveRun,
 	reacquireLease,
+	refreshBuildLiveness,
+	refreshEditLease,
 	reserveForNewBuild,
 	restoreApp,
 	setAwaitingInput,
 	softDeleteApp,
 } from "../apps";
-import { CommitReauthError } from "../commitGuard";
+import { AppUnavailableError, CommitReauthError } from "../commitGuard";
 import { CREDITS_PER_BUILD, CREDITS_PER_EDIT } from "../creditPolicy";
 import { getCurrentPeriod } from "../period";
 import { setupAppStateTestDb } from "./appStateTestDb";
@@ -310,6 +312,7 @@ function racedOperations(): readonly MembershipRacedOperation[] {
 					owner: pauseActor,
 					project_id: PROJECT,
 					status: "generating",
+					updated_at: new Date(Date.now() - 60_000),
 					awaiting_input: false,
 					run_holder_nonce: HOLDER_NONCE,
 					reservation: {
@@ -523,6 +526,28 @@ async function proveWriterWins(
 }
 
 describe("membership DML races with authoritative app writers", () => {
+	it("a completed deletion stops admission, pause, resume and heartbeats without touching the app or credits", async () => {
+		for (const operation of racedOperations()) {
+			if (operation.name === "softDeleteApp" || operation.name === "restoreApp")
+				continue;
+			await operation.setup();
+			await softDeleteApp(operation.appId, operation.actor);
+			const before = await writerSnapshot(operation);
+			await expect(operation.run(), operation.name).rejects.toBeInstanceOf(
+				AppUnavailableError,
+			);
+			const active = await h.readReservation(operation.appId);
+			if (active?.runId) {
+				const refresh =
+					before.app?.status === "generating"
+						? refreshBuildLiveness
+						: refreshEditLease;
+				await refresh(operation.appId, active.runId, HOLDER_NONCE);
+			}
+			expect(await writerSnapshot(operation)).toEqual(before);
+		}
+	});
+
 	it("membership-wins rejects every writer without app or credit mutation", async () => {
 		for (const operation of racedOperations()) {
 			await operation.setup();

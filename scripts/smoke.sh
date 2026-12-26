@@ -158,10 +158,7 @@ if [ "$SMOKE_LANE" = browser ]; then
 fi
 
 # ── 1+2. Case-store Postgres (compose) + migrations ──────────────────
-# Not `npm run db:dev` — that script hardcodes a `localhost` URL for the migrate
-# step, which hits the ::1 trap above. Boot the container and migrate over the
-# pinned IPv4 URL (already exported as NOVA_DB_LOCAL_URL, which the migrate
-# runner reads) instead.
+# The suite migrates its own database, leaving the development database alone.
 echo "[smoke] booting case-store Postgres…"
 docker compose up -d --wait
 

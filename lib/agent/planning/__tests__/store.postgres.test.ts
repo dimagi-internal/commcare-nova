@@ -50,6 +50,10 @@ it("preserves one editable plan across peer review, exact retries and a replaced
 		},
 	};
 	const first = await writeAppPlan(initial);
+	await h.seedProjectMember("co-editor", auth.projectId, "editor");
+	await expect(
+		readAppPlan({ ...auth, actorUserId: "co-editor" }),
+	).rejects.toMatchObject({ name: "AppAccessError", reason: "not_found" });
 	const review = await beginPlanReview(auth, "review-call", {
 		sourceDigest: "source",
 		appSeq: null,

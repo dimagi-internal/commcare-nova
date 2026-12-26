@@ -28,6 +28,7 @@ import { getAppDb } from "./pg";
 import {
 	accrueMonthlyUsageBestEffort,
 	type DurableRunSummaryContribution,
+	type RunSummaryBillingTarget,
 	writeRunSummaryWithDurableContributions,
 } from "./runSummary";
 import type { RunSummaryDoc, UsageDoc } from "./types";
@@ -54,7 +55,7 @@ interface PhaseUsageBreakdown {
 // ── Read ──────────────────────────────────────────────────────────
 
 /**
- * Load the current month's usage for a user. Returns null if no usage row
+ * Load a user's usage for the admission month. Returns null if no usage row
  * exists yet (first request of the month). The `bigint` token columns come
  * back from pg as strings, so each is `Number(...)`-ed here.
  *
@@ -62,6 +63,7 @@ interface PhaseUsageBreakdown {
  */
 export async function getMonthlyUsage(
 	userId: string,
+	period = getCurrentPeriod(),
 ): Promise<UsageDoc | null> {
 	const db = await getAppDb();
 	const row = await db
@@ -74,7 +76,7 @@ export async function getMonthlyUsage(
 			"updated_at",
 		])
 		.where("user_id", "=", userId)
-		.where("period", "=", getCurrentPeriod())
+		.where("period", "=", period)
 		.executeTakeFirst();
 	if (!row) return null;
 	return {
@@ -137,15 +139,65 @@ export function pricingTierForInput(inputTokens: number): PricingTier {
 	return inputTokens > LONG_CONTEXT_INPUT_THRESHOLD ? "long" : "short";
 }
 
-// ── Per-request accumulator ───────────────────────────────────────
-
-/** Per-LLM-call token usage accepted by the accumulator. */
-interface LLMCallUsage {
+/** Per-call tokens shared by standalone preparation and chat runs. */
+export interface LLMCallUsage {
 	inputTokens: number;
 	outputTokens: number;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
 }
+
+function estimateCallCost(model: string, usage: LLMCallUsage): number {
+	return estimateCost(
+		model,
+		usage.inputTokens,
+		usage.outputTokens,
+		usage.cacheReadTokens,
+		usage.cacheWriteTokens,
+	);
+}
+
+/** A standalone call has no run summary or credit reservation. Its provider
+ * receipt belongs to the editor and month that passed the admission check,
+ * even when the result is unusable or its publication loses the claim. */
+export async function accrueStandaloneUsage(
+	billing: RunSummaryBillingTarget,
+	model: string,
+	usage: LLMCallUsage,
+): Promise<void> {
+	const {
+		inputTokens,
+		outputTokens,
+		cacheReadTokens = 0,
+		cacheWriteTokens = 0,
+	} = usage;
+	// Provider data must never reduce an accumulate-only ledger. A failed
+	// request may legitimately have only input tokens.
+	if (
+		![inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].every(
+			(count) => Number.isSafeInteger(count) && count >= 0,
+		) ||
+		cacheReadTokens + cacheWriteTokens > inputTokens
+	) {
+		throw new Error(
+			"Nova couldn't verify the usage reported for this document.",
+		);
+	}
+	const costEstimate = estimateCallCost(model, usage);
+	if (costEstimate === 0) return;
+	const recorded = await accrueMonthlyUsageBestEffort(billing, {
+		inputTokens: usage.inputTokens,
+		outputTokens: usage.outputTokens,
+		costEstimate,
+	});
+	if (!recorded) {
+		// The writer logged the failure. Keep database details out of the
+		// extract status and never publish a result we couldn't account for.
+		throw new Error("Nova couldn't record usage. You can retry in a moment.");
+	}
+}
+
+// ── Per-request accumulator ───────────────────────────────────────
 
 export type DurableUsageIdentity =
 	| {
@@ -315,13 +367,7 @@ export class UsageAccumulator {
 		} = {},
 	): void {
 		const model = opts.model ?? this.seed.model;
-		const callCost = estimateCost(
-			model,
-			usage.inputTokens,
-			usage.outputTokens,
-			usage.cacheReadTokens ?? 0,
-			usage.cacheWriteTokens ?? 0,
-		);
+		const callCost = estimateCallCost(model, usage);
 		const tier = pricingTierForInput(usage.inputTokens);
 		this.inputTokens += usage.inputTokens;
 		this.outputTokens += usage.outputTokens;
@@ -384,13 +430,7 @@ export class UsageAccumulator {
 			outputTokens: usage.outputTokens,
 			cacheReadTokens: usage.cacheReadTokens ?? 0,
 			cacheWriteTokens: usage.cacheWriteTokens ?? 0,
-			costEstimate: estimateCost(
-				model,
-				usage.inputTokens,
-				usage.outputTokens,
-				usage.cacheReadTokens ?? 0,
-				usage.cacheWriteTokens ?? 0,
-			),
+			costEstimate: estimateCallCost(model, usage),
 		};
 		this.durableContributions.set(key, contribution);
 		this.track(usage, opts);
@@ -488,7 +528,14 @@ export class UsageAccumulator {
 	 * the independent refund writer swallow their own errors so finalization
 	 * never blocks on observability failures.
 	 */
-	async flush(): Promise<void> {
+	async flush(
+		options: {
+			/** A pause with an ambiguous acknowledgement may have handed the
+			 * reservation to an answering stream on the very same nonce. Preserve
+			 * all spend accounting and leave settlement to that stream or reaper. */
+			deferReservationRefund?: boolean;
+		} = {},
+	): Promise<void> {
 		if (this._finalized) return;
 		this._finalized = true;
 
@@ -576,6 +623,7 @@ export class UsageAccumulator {
 		// which on a run that actually did work is the wrong-refund symptom of a
 		// flush that captured an empty accumulator.
 		const reservationBooked =
+			!options.deferReservationRefund &&
 			this.seed.didReserve &&
 			!!this.seed.reservedAmount &&
 			!!this.seed.chargePeriod;

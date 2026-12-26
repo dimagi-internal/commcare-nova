@@ -207,6 +207,7 @@ def job_arguments(name: str, image: str) -> list[str]:
     args = ["run", "jobs", "deploy", name, f"--project={PROJECT}", f"--region={REGION}",
         f"--image={image}", f"--service-account={job['serviceAccount']}",
         "--command=" + ",".join(job["command"]), "--args=" + ",".join(job["args"]),
+        "--workdir=", "--clear-volume-mounts", "--clear-volumes", "--set-cloudsql-instances=",
         f"--tasks={job['tasks']}", f"--parallelism={job['parallelism']}",
         f"--max-retries={job['maxRetries']}", f"--task-timeout={job['timeout']}",
         f"--cpu={job['cpu']}", f"--memory={job['memory']}",

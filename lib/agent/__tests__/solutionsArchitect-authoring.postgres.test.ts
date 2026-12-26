@@ -38,6 +38,7 @@ async function setup() {
 	);
 	const threadId = crypto.randomUUID();
 	await upsertThreadTurn({
+		actorUserId: "user-1",
 		target: { kind: "app", appId },
 		threadId,
 		runId,

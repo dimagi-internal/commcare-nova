@@ -163,8 +163,10 @@ python3 scripts/infra/manage-deployment.py job \
 `check` reads media policy and Scheduler configuration without changing them.
 Drift fails deployment with the command that repairs it. Media updates require
 the observed metageneration and refuse to remove an operator retention policy.
-Job provisioning requires an immutable image. Migration admission verifies
-authority, command/arguments, environment,
+Job provisioning requires an immutable image. It clears volumes, mounts and
+working directory overrides so the relative script names resolve inside
+that image. Migration admission checks these defaults on the Job and each
+Execution it accepts, along with authority, command/arguments, environment,
 network, resources, task/retry counts, and timeout against the manifest.
 Migration submission uses the verified Job etag and sends the execution POST
 once. Cloud Run omits VPC fields from the Execution response, so the Job

@@ -159,11 +159,13 @@ function readyResult(
  */
 async function reloadExtractStatus(
 	assetId: MediaAssetId,
+	signal?: AbortSignal,
 ): Promise<{ snapshot: ExtractStatusSnapshot; truncated: boolean } | null> {
 	const fresh = await loadAssetById(assetId).catch((err: unknown) => {
 		log.warn("[extract-store] status reload failed", { assetId, err });
 		return null;
 	});
+	signal?.throwIfAborted();
 	const extract = fresh?.extract;
 	if (!extract) return null;
 	return {
@@ -200,7 +202,7 @@ async function waitForInflight(
 	while (true) {
 		await wait(INFLIGHT_POLL_MS, undefined, { signal });
 		signal?.throwIfAborted();
-		const fresh = await reloadExtractStatus(assetId);
+		const fresh = await reloadExtractStatus(assetId, signal);
 		if (!fresh) return null; // record vanished / unreadable → caller decides
 		if (
 			fresh.snapshot.status === "ready" &&
@@ -226,13 +228,13 @@ async function waitForInflight(
 }
 
 /**
- * Read a ready result that superseded this exact claim. Project relocation can
- * install a copied ready extract while the model is running; the old job must
- * reuse that published pair rather than overwrite it.
+ * Read a ready result that superseded this exact claim. A duplicate can
+ * publish while the model is running. Reuse that published pair.
  */
 async function readReadyExtract(
 	asset: MediaAssetRecord,
 	extract: MediaAssetRecord["extract"],
+	signal?: AbortSignal,
 ): Promise<StoredExtractResult | null> {
 	if (extract?.status !== "ready") return null;
 	const key = extractGcsObjectKeyFor(
@@ -240,7 +242,10 @@ async function readReadyExtract(
 		asset.contentHash,
 		extract.version,
 	);
-	const text = await readTextObject(key, EXTRACT_MAX_BYTES).catch(() => null);
+	const text = await readTextObject(key, EXTRACT_MAX_BYTES, signal).catch(
+		() => null,
+	);
+	signal?.throwIfAborted();
 	return text === null
 		? null
 		: readyResult(text, extract.truncated, extract.version);
@@ -251,6 +256,7 @@ async function readReadyContentPair(
 	key: string,
 	version: number,
 	lockedDb: Parameters<typeof findReadyExtractForProjectAndHash>[3],
+	signal?: AbortSignal,
 ): Promise<{
 	extract: NonNullable<MediaAssetRecord["extract"]>;
 	text: string;
@@ -261,8 +267,12 @@ async function readReadyContentPair(
 		version,
 		lockedDb,
 	);
+	signal?.throwIfAborted();
 	if (extract === null) return null;
-	const text = await readTextObject(key, EXTRACT_MAX_BYTES).catch(() => null);
+	const text = await readTextObject(key, EXTRACT_MAX_BYTES, signal).catch(
+		() => null,
+	);
+	signal?.throwIfAborted();
 	return text === null ? null : { extract, text };
 }
 
@@ -273,7 +283,7 @@ async function resolveSupersedingClaim(
 	signal?: AbortSignal,
 ): Promise<StoredExtractResult> {
 	signal?.throwIfAborted();
-	const ready = await readReadyExtract(asset, extract);
+	const ready = await readReadyExtract(asset, extract, signal);
 	if (ready) return ready;
 	if (extract.status === "extracting") {
 		if (onInflight === "report") return { status: "extracting" };
@@ -325,7 +335,7 @@ function publicationFallback(
 
 /**
  * Publish a terminal failure only while this exact claim still owns the slot.
- * Deletion, relocation, and a newer extraction are all valid winners, so a lost
+ * Deletion, duplicate publication, and a newer extraction are valid winners, so a lost
  * claim is observed rather than overwritten.
  */
 async function publishFailure(
@@ -345,12 +355,20 @@ async function publishFailure(
 		const publication = await withMediaObjectKeyLock(
 			asset.gcsObjectKey,
 			async (lockedDb) => {
-				const shared = await readReadyContentPair(
-					asset,
-					key,
-					claim.version,
-					lockedDb,
-				);
+				// Retire a cancelled claim without starting another download. If
+				// cancellation wins during this cleanup, still settle our own row.
+				const shared = signal?.aborted
+					? null
+					: await readReadyContentPair(
+							asset,
+							key,
+							claim.version,
+							lockedDb,
+							signal,
+						).catch((error: unknown) => {
+							if (signal?.aborted) return null;
+							throw error;
+						});
 				const result = await publishClaimedAssetExtract(
 					{
 						assetId: asset.id,
@@ -404,8 +422,7 @@ async function publishFailure(
 /**
  * Run the model, then publish the extract object and matching ready metadata
  * under the asset's canonical extension-independent Project/hash content lock.
- * That is the same lock Project
- * relocation and deletion cleanup use. The exact claim is rechecked under the
+ * That is the same lock deletion cleanup uses. The exact claim is rechecked under the
  * row lock before GCS is touched, so a deletion winner cannot be followed by an
  * orphan extract recreation.
  *
@@ -470,12 +487,14 @@ async function runExtraction(opts: {
 		const publication = await withMediaObjectKeyLock(
 			asset.gcsObjectKey,
 			async (lockedDb) => {
+				let writingObject = false;
 				try {
 					const shared = await readReadyContentPair(
 						asset,
 						key,
 						claim.version,
 						lockedDb,
+						signal,
 					);
 					const result = await publishClaimedAssetExtract(
 						{
@@ -494,7 +513,13 @@ async function runExtraction(opts: {
 								summary,
 							},
 							...(shared === null && {
-								publishReadyObject: () => writeTextObject(key, extract),
+								publishReadyObject: () => {
+									// The row lock can wait after the sibling lookup. This
+									// is the last cancellable point before publishing the pair.
+									signal?.throwIfAborted();
+									writingObject = true;
+									return writeTextObject(key, extract);
+								},
 							}),
 						},
 						lockedDb,
@@ -504,6 +529,7 @@ async function runExtraction(opts: {
 					}
 					return result;
 				} catch (publicationError) {
+					if (!writingObject) throw publicationError;
 					// A rejected transaction may have written the object before its
 					// metadata failed. Retain it only if a committed ready sibling
 					// now names the same Project/hash/version pair.
@@ -583,10 +609,9 @@ async function runExtraction(opts: {
  *   3. A `"wait"` that comes back empty (the eager job failed or died) falls
  *      through to producing the extract ourselves — the backstop's real job.
  *
- * `condenser` is injected so the route can pass the standalone (unmetered)
- * extraction backend and the chat path can pass its usage-tracked
- * `GenerationContext`; only the actual `claimAndExtract` path consumes it, so
- * the common reuse/fast paths meter nothing.
+ * Only the claiming caller invokes its condenser. Standalone preparation
+ * accrues directly to the editor's usage month and chat records the call
+ * through its run. Waiting and reusing a result incur no model cost.
  */
 export async function ensureStoredExtract(opts: {
 	asset: MediaAssetRecord;
@@ -663,7 +688,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 				asset.extract.version,
 			);
 		}
-		fresh = await reloadExtractStatus(asset.id);
+		fresh = await reloadExtractStatus(asset.id, signal);
 		if (
 			fresh?.snapshot.status === "ready" &&
 			fresh.snapshot.version === EXTRACTOR_VERSION
@@ -683,6 +708,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 					key,
 					EXTRACTOR_VERSION,
 					lockedDb,
+					signal,
 				);
 				if (shared === null) return null;
 				const installed = await installCopiedReadyExtract(
@@ -695,6 +721,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 					: null;
 			},
 		).catch((err: unknown) => {
+			signal.throwIfAborted();
 			log.warn("[extract-store] ready sibling adoption failed", {
 				assetId: asset.id,
 				err,
@@ -704,11 +731,11 @@ async function ensureStoredExtractWithinDeadline(opts: {
 		if (adopted !== null) return adopted;
 		// The adoption attempt may have waited behind another publisher; reload
 		// before making the next single-flight decision.
-		fresh = await reloadExtractStatus(asset.id);
+		fresh = await reloadExtractStatus(asset.id, signal);
 	}
 
 	// 2. Miss → fresh status decides whether to wait on a live job.
-	fresh ??= await reloadExtractStatus(asset.id);
+	fresh ??= await reloadExtractStatus(asset.id, signal);
 	if (
 		decideExtractAction(fresh?.snapshot ?? null, Date.now()) ===
 		"await-inflight"
@@ -736,6 +763,13 @@ async function ensureStoredExtractWithinDeadline(opts: {
 			staleMs: EXTRACTING_STALE_MS,
 			currentVersion: EXTRACTOR_VERSION,
 			model: MODEL_ROLES.documentExtractor.modelId,
+			// Only a ready pair observed BEFORE the object miss can need repair.
+			// A publication between that miss and our claim wins, even if the
+			// status reload above has already seen it.
+			missingReady:
+				stored === null && asset.extract?.status === "ready"
+					? asset.extract
+					: undefined,
 		});
 	let claimed: AssetExtractionClaimResult;
 	try {

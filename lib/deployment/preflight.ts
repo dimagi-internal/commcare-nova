@@ -138,6 +138,7 @@ import {
 	requiredConfirmations,
 	settleConfirmations,
 } from "./confirmations";
+import { HqConnectionChangedError } from "./connectionGrant";
 import { DeploymentError } from "./errors";
 import {
 	DeploymentFoldBindingChangedError,
@@ -369,6 +370,7 @@ export type PreflightResult =
 			 */
 			readonly ready: {
 				readonly creds: CommCareCredentials;
+				readonly connectionDigest: string;
 				readonly domain: string;
 				readonly prepared: PreparedExportBoundary;
 				/**
@@ -543,6 +545,8 @@ export interface LocationPushPlan {
 }
 
 export interface PreflightInput {
+	/** Present on a repeated preflight in the same publish. */
+	readonly expectedConnectionDigest?: string;
 	/** The publish uses these same bindings to compile and admit its outbound requests. */
 	readonly compiledIdentity?: TargetIdentity;
 	readonly targetIdentity?: TargetIdentity;
@@ -840,8 +844,11 @@ export async function runDeploymentPreflight(
 	const credResult = await getHqCredentials(
 		input.access.actorUserId,
 		input.domain,
+		input.expectedConnectionDigest,
 	);
 	if (!credResult.ok) {
+		if (input.expectedConnectionDigest !== undefined)
+			throw new HqConnectionChangedError();
 		if (credResult.error === "not_configured") {
 			const detail =
 				"CommCare HQ isn't connected yet. Add your API key in Settings, picking the server your account lives on.";
@@ -3180,6 +3187,7 @@ export async function runDeploymentPreflight(
 		outcome: { status: "succeeded", at: input.now },
 		ready: {
 			creds,
+			connectionDigest: credResult.connectionDigest,
 			domain,
 			prepared: boundary.prepared,
 			lookupPush,

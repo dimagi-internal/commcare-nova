@@ -44,6 +44,7 @@ import { organizationLevelsOf, personasOf } from "@/lib/domain";
 import { log } from "@/lib/logger";
 import type { StoredLocation } from "@/lib/organization/types";
 import { namesInWords } from "@/lib/publish/planFeatures";
+import { withHqConnection } from "./connectionGrant";
 import {
 	DeploymentAppDeletedError,
 	DeploymentCredentialInactiveError,
@@ -242,17 +243,17 @@ export interface ProvisionWorkersOutcome {
 }
 
 export async function provisionWorkers(
-	input: ProvisionWorkersInput,
+	request: ProvisionWorkersInput,
 ): Promise<ProvisionWorkersOutcome> {
-	const target: DeploymentTargetKey = {
-		server: input.server,
-		domain: input.domain,
-	};
-
-	await input.scope.requireOperation?.();
-	const resolved = await resolveCredentials(input);
+	await request.scope.requireOperation?.();
+	const resolved = await resolveCredentials(request);
 	if ("code" in resolved) return refused(resolved);
-	const { creds, domain } = resolved;
+	const { creds, domain, connectionDigest } = resolved;
+	const target: DeploymentTargetKey = { server: request.server, domain };
+	const input = {
+		...request,
+		scope: withHqConnection(request.scope, target, connectionDigest),
+	};
 
 	/* The app's content has to be there first. Its places are what a
 	 * persona's assignment points at, and an account that can sign in to an
@@ -346,17 +347,32 @@ export async function provisionWorkers(
 	}
 	/* Here every problem is a level the caller confirmed for these workers.
 	 * An unrelated level sent on the same call is never recorded. */
-	const levelsToRecord = workerLevelsToConfirm(problems).map(
+	let levelsToRecord = workerLevelsToConfirm(problems).map(
 		(level) => level.code,
 	);
 	/* Recorded once every problem Nova can know of has passed, before CommCare
 	 * HQ is asked anything: a call refused here stores none, so the caller
 	 * sends them again, and a call that meets a username clash after this
 	 * does not ask the person about the levels a second time. */
+	let found: Awaited<ReturnType<typeof findHqMobileWorkers>>;
 	try {
-		await recordWorkerLevelConfirmations(input.scope, target, levelsToRecord, {
-			expectedEndings: deployment.deployment.endings,
-		});
+		found = await findHqMobileWorkers(
+			creds,
+			domain,
+			workers.map((worker) => completeWorkerUsername(worker.username, domain)),
+			async () => {
+				// Every retry needs the grant. Only the first request records levels.
+				await recordWorkerLevelConfirmations(
+					input.scope,
+					target,
+					levelsToRecord,
+					{
+						expectedEndings: deployment.deployment.endings,
+					},
+				);
+				levelsToRecord = [];
+			},
+		);
 	} catch (error) {
 		if (error instanceof DeploymentEndedError)
 			return refused(publishingStoppedRefusal(domain));
@@ -365,11 +381,6 @@ export async function provisionWorkers(
 		throw error;
 	}
 
-	const found = await findHqMobileWorkers(
-		creds,
-		domain,
-		workers.map((worker) => completeWorkerUsername(worker.username, domain)),
-	);
 	if ("success" in found) {
 		return refused({
 			code: "hq_worker_state_unknown",
@@ -419,23 +430,25 @@ export async function provisionWorkers(
 		),
 	});
 
-	for (const push of plan.pushes) {
-		/* Admitted under the fence immediately before it goes: an ending
-		 * since sends nothing more, and what landed before it is recorded. */
-		let writeId: string;
+	// A create and its place assignment are separate sends. Keep the
+	// account and password even if authority ends in between.
+	const admit = async (
+		personaUuid: string,
+	): Promise<string | WorkerProvisionRefusal> => {
 		try {
-			writeId = await admitWorkerWrite(input.scope, target, {
+			const writeId = await admitWorkerWrite(input.scope, target, {
 				expectedEndings,
-				personaUuid: push.personaUuid,
+				personaUuid,
 			});
 			writeIds.push(writeId);
+			return writeId;
 		} catch (error) {
 			if (error instanceof DeploymentEndedError)
-				return stopped({
+				return {
 					...publishingStoppedRefusal(domain),
 					conflicts: [],
 					levels: [],
-				});
+				};
 			/* The app was deleted, or the caller lost the right to make its
 			 * workers, since the last account went. Before any account that is
 			 * the call's whole answer; after one, the accounts made are real and
@@ -443,17 +456,29 @@ export async function provisionWorkers(
 			 * their admissions and answered beside the refusal. A member who
 			 * may still make them is told the app was deleted; anyone else gets
 			 * the not-found as it stands. */
-			if (
-				!(error instanceof DeploymentCredentialInactiveError) &&
-				!(error instanceof DeploymentError && error.code === "not_found")
-			)
-				throw error;
 			const deleted = error instanceof DeploymentAppDeletedError;
 			if (writeIds.length === 0)
 				throw deleted
 					? error.restated(appDeletedBeforeAccounts(domain))
 					: error;
-			return stopped({
+			if (
+				!(error instanceof DeploymentCredentialInactiveError) &&
+				!(error instanceof DeploymentError && error.code === "not_found")
+			) {
+				log.error("[deployment] worker admission failed", error, {
+					appId: input.scope.appId,
+					domain,
+				});
+				return {
+					code: "app_not_available",
+					message:
+						"Nova couldn’t check access to continue. You can keep the passwords for the accounts already made and try again.",
+					details: [],
+					conflicts: [],
+					levels: [],
+				};
+			}
+			return {
 				code:
 					error instanceof DeploymentCredentialInactiveError &&
 					!(error instanceof DeploymentSessionEndedError)
@@ -463,53 +488,24 @@ export async function provisionWorkers(
 				details: [],
 				conflicts: [],
 				levels: [],
-			});
+			};
 		}
+	};
+
+	for (const push of plan.pushes) {
+		const writeId = await admit(push.personaUuid);
+		if (typeof writeId !== "string")
+			return writeIds.length ? stopped(writeId) : refused(writeId);
 		const written = await writeWorker(creds, domain, push);
-		/* Recorded FIRST, and independently of the refusal. A create whose
-		 * follow-up assignment is refused answers with both: the account is
-		 * real, its password is in this answer and nowhere else, and a
-		 * refusal that returned before this would throw away the only copy
-		 * and leave an account nothing in Nova points at. */
-		if (written.landed !== null) {
-			landed.push({
-				kind: "worker",
-				novaResourceId: push.personaUuid,
-				remoteId: written.landed.userId,
-				ownership: push.ownership,
-				pushedIdentity: push.completeUsername,
-				adoptedBy:
-					push.ownership === "adopted" ? input.scope.actorUserId : null,
-				/* A persona's account carries no version of anything: the
-				 * blueprint sequence would say nothing about whether the
-				 * account over there is current, because a persona's own
-				 * values are only part of what an account holds. */
-				pushedRevision: null,
-				remoteRevision: null,
-			});
-			provisioned.push({
-				personaUuid: push.personaUuid,
-				personaName: push.personaName,
-				username: push.completeUsername,
-				userId: written.landed.userId,
-				created: push.remoteId === null,
-				adopted: push.ownership === "adopted",
-				password: written.landed.password,
-			});
-		}
-		/* Collected before the refusal is read, for the same reason a
-		 * landing is: this password is the only copy of a credential for an
-		 * account that may be real, and a return that ran first would take
-		 * it with it. */
-		if (written.unconfirmed !== null) {
-			unconfirmed.push({
-				personaUuid: push.personaUuid,
-				personaName: push.personaName,
-				username: push.completeUsername,
-				password: written.unconfirmed.password,
-			});
-		}
 		if (written.refusal !== null) {
+			// The password may be the only copy for a real account.
+			if (written.unconfirmed !== null)
+				unconfirmed.push({
+					personaUuid: push.personaUuid,
+					personaName: push.personaName,
+					username: push.completeUsername,
+					password: written.unconfirmed.password,
+				});
 			return stopped(
 				{
 					code:
@@ -524,6 +520,52 @@ export async function provisionWorkers(
 				written.refusal.answered ? undefined : writeId,
 			);
 		}
+
+		// The account exists before the separate place assignment is admitted.
+		landed.push({
+			kind: "worker",
+			novaResourceId: push.personaUuid,
+			remoteId: written.userId,
+			ownership: push.ownership,
+			pushedIdentity: push.completeUsername,
+			adoptedBy: push.ownership === "adopted" ? input.scope.actorUserId : null,
+			/* A persona's account carries no version of anything: the
+			 * blueprint sequence would say nothing about whether the
+			 * account over there is current, because a persona's own
+			 * values are only part of what an account holds. */
+			pushedRevision: null,
+			remoteRevision: null,
+		});
+		provisioned.push({
+			personaUuid: push.personaUuid,
+			personaName: push.personaName,
+			username: push.completeUsername,
+			userId: written.userId,
+			created: push.remoteId === null,
+			adopted: push.ownership === "adopted",
+			password: written.password,
+		});
+		if (push.remoteId !== null || !push.locations) continue;
+		const assignment = await admit(push.personaUuid);
+		if (typeof assignment !== "string")
+			return stopped({
+				...assignment,
+				message: `Nova made the account for “${push.personaName}” but couldn't assign its places. ${assignment.message}`,
+			});
+		const assigned = await updateHqMobileWorker(creds, domain, written.userId, {
+			locations: push.locations,
+		});
+		if ("success" in assigned)
+			return stopped(
+				{
+					code: "hq_rejected_worker",
+					message: `Nova made the account for “${push.personaName}” on “${domain}”, but CommCare HQ wouldn't put them in the places their persona names. The account works. The assignment ${assigned.mayHaveLanded ? "may only have partly happened" : "didn't happen"}. You can provision this persona again to finish it.`,
+					details: assigned.message === "" ? [] : [assigned.message],
+					conflicts: [],
+					levels: [],
+				},
+				hqAnsweredWrite(assigned) ? undefined : assignment,
+			);
 	}
 
 	log.info("[deployment] workers provisioned", {
@@ -593,40 +635,26 @@ function managedPlacesFor(
 	return places;
 }
 
-/**
- * What writing one worker amounted to.
- *
- * Both halves can be filled at once, and that pairing is the whole reason
- * this is not a union. A create is two calls: the account, then the
- * places. When the second refuses, the account IS there and its password
- * exists only in this answer — so the refusal travels beside the landing
- * rather than instead of it.
- */
-interface WorkerWriteResult {
-	/** The account, when CommCare HQ made or already held one. */
-	readonly landed: {
-		readonly userId: string;
-		/** Only ever set on a create; an update never resets a password. */
-		readonly password: string | null;
-	} | null;
-	/**
-	 * The password of a create CommCare HQ neither confirmed nor ruled
-	 * out. Filled instead of `landed`, never beside it, and always with a
-	 * refusal: there is no id, so nothing can be recorded, and the
-	 * password is here because it may be the only copy of a real account's
-	 * credential.
-	 */
-	readonly unconfirmed: { readonly password: string } | null;
-	readonly refusal: {
-		readonly answered: boolean;
-		readonly message: string;
-		readonly details: readonly string[];
-	} | null;
+interface WorkerWriteRefusal {
+	readonly answered: boolean;
+	readonly message: string;
+	readonly details: readonly string[];
 }
 
+type WorkerWriteResult =
+	| {
+			readonly userId: string;
+			/** An update never resets a password. */
+			readonly password: string | null;
+			readonly refusal: null;
+	  }
+	| {
+			/** The password of a create HQ neither confirmed nor ruled out. */
+			readonly unconfirmed: { readonly password: string } | null;
+			readonly refusal: WorkerWriteRefusal;
+	  };
+
 /**
- * Write one worker, in the one or two calls CommCare HQ needs.
- *
  * A create sends everything EXCEPT the places, and then sends the places
  * on their own. That is not caution, it is the only way to find out
  * whether the assignment landed:
@@ -670,40 +698,15 @@ async function writeWorker(
 			 * HQ stores passwords hashed. */
 			return created.mayHaveLanded
 				? {
-						landed: null,
 						unconfirmed: { password },
 						refusal: unresolvedCreate(created, domain, push),
 					}
 				: {
-						landed: null,
 						unconfirmed: null,
 						refusal: rejection(created, domain, push, "make"),
 					};
 		}
-		const account = { userId: created.userId, password };
-		if (places === undefined || places === null) {
-			return { landed: account, unconfirmed: null, refusal: null };
-		}
-		const assigned = await updateHqMobileWorker(creds, domain, created.userId, {
-			locations: places,
-		});
-		if ("success" in assigned) {
-			/* The account IS there — this is the assignment refusing, not the
-			 * create. Saying so is the whole point of the second call, and
-			 * the landing travels with it: the password in this answer is the
-			 * only copy, and a refusal that dropped it would leave an account
-			 * nobody can sign in to and nothing in Nova points at. */
-			return {
-				landed: account,
-				unconfirmed: null,
-				refusal: {
-					answered: hqAnsweredWrite(assigned),
-					message: `Nova made the account for “${push.personaName}” on “${domain}”, but CommCare HQ wouldn't put them in the places their persona names. The account works; the assignment ${assigned.mayHaveLanded ? "may only have partly happened" : "didn't happen"}. Provision this persona again to finish it.`,
-					details: assigned.message === "" ? [] : [assigned.message],
-				},
-			};
-		}
-		return { landed: account, unconfirmed: null, refusal: null };
+		return { userId: created.userId, password, refusal: null };
 	}
 
 	const updated = await updateHqMobileWorker(creds, domain, push.remoteId, {
@@ -716,16 +719,11 @@ async function writeWorker(
 		/* An update refusing says nothing about the account: it was already
 		 * there, under a mapping Nova already holds. */
 		return {
-			landed: null,
 			unconfirmed: null,
 			refusal: rejection(updated, domain, push, "update"),
 		};
 	}
-	return {
-		landed: { userId: push.remoteId, password: null },
-		unconfirmed: null,
-		refusal: null,
-	};
+	return { userId: push.remoteId, password: null, refusal: null };
 }
 
 /**
@@ -741,7 +739,7 @@ function rejection(
 	domain: string,
 	push: PlannedWorkerPush,
 	verb: "make" | "update",
-): NonNullable<WorkerWriteResult["refusal"]> {
+): WorkerWriteRefusal {
 	/* An edge answering 403 says nothing about the key or the account's
 	 * permissions (`http.ts::isEdgeRefusal`), so sending somebody to
 	 * change a permission that is already correct would be a wild goose
@@ -798,7 +796,7 @@ function unresolvedCreate(
 	error: HqMobileWorkerRefusal,
 	domain: string,
 	push: PlannedWorkerPush,
-): NonNullable<WorkerWriteResult["refusal"]> {
+): WorkerWriteRefusal {
 	return {
 		answered: hqAnsweredWrite(error),
 		message: `CommCare HQ broke off while making the account for “${push.personaName}” on “${domain}” and didn't say whether it made one. Keep the password Nova just showed you either way, because if that account is there this is the only password it will ever have. Then look for “${push.completeUsername}” on the project space: if it isn't there, provision ${push.personaName} again to make it, and if it is, give CommCare HQ a minute to notice its own new account before provisioning again, which is when Nova can offer to take it over.`,
@@ -863,7 +861,11 @@ async function recordLanded(
 
 /** The stored key, or the refusal that stands in for it. */
 async function resolveCredentials(input: ProvisionWorkersInput): Promise<
-	| { readonly creds: CommCareCredentials; readonly domain: string }
+	| {
+			readonly creds: CommCareCredentials;
+			readonly domain: string;
+			readonly connectionDigest: string;
+	  }
 	| {
 			readonly code: WorkerRefusalCode;
 			readonly message: string;
@@ -896,7 +898,11 @@ async function resolveCredentials(input: ProvisionWorkersInput): Promise<
 			details: [],
 		};
 	}
-	return { creds: result.creds, domain: result.domain.name };
+	return {
+		creds: result.creds,
+		domain: result.domain.name,
+		connectionDigest: result.connectionDigest,
+	};
 }
 
 /**

@@ -123,15 +123,18 @@ import {
 	confirmationChecks,
 	type ProjectSpaceConfirmationChecks,
 } from "./confirmations";
+import { HqConnectionChangedError, withHqConnection } from "./connectionGrant";
 import { publishedEntryPoints } from "./entryPointManifest";
 import type { PublishedEntryPointManifest } from "./entryPointTypes";
 import {
 	accessLostWhilePublishing,
 	appDeletedWhilePublishing,
 	DeploymentAppDeletedError,
+	DeploymentCredentialInactiveError,
 	DeploymentEndedError,
 	DeploymentError,
 	deploymentNotFound,
+	MediaGrantReadError,
 } from "./errors";
 import { firstPublishForUpload } from "./firstPublishApp";
 import {
@@ -235,6 +238,7 @@ import {
 	LATER_MEDIA_NOT_SENT_WARNING,
 	lookupTableMadeAgainWarning,
 	MEDIA_NOT_SENT_AFTER_ACCESS_WARNING,
+	MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
 	MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING,
 	MEDIA_NOT_SENT_AFTER_STOP_WARNING,
 	RESOURCES_READ_BACK_FAILED_WARNING,
@@ -295,6 +299,7 @@ import {
 	readFirstPublishStates,
 	readResourceBaselines,
 	readTargetIdentity,
+	recheckPublishAuthority,
 	recordCreatedRemoteApp,
 	recordDeploymentMediaFiles,
 	recordImportAcknowledgement,
@@ -1115,6 +1120,7 @@ export async function publishAppToHq(
 		 * stop after this keeps the holds, and the next publish carries them. */
 		const browser = input.dataGrant?.kind === "session";
 		let preflight: PassedPreflight;
+		let firstConnectionDigest: string | undefined;
 		for (let attempt = 1; ; attempt++) {
 			// A peer can restore a lookup, change its recipient or make it
 			// automatic, including while this attempt reloads a moved head.
@@ -1134,6 +1140,7 @@ export async function publishAppToHq(
 				});
 			}
 			const run = await runDeploymentPreflight({
+				expectedConnectionDigest: firstConnectionDigest,
 				compiledIdentity: targetIdentity,
 				requireHqImport: input.requireHqImport,
 				dataGrant: input.dataGrant,
@@ -1203,6 +1210,9 @@ export async function publishAppToHq(
 				});
 			}
 
+			// A new document head can replace the plan but never the account
+			// whose permissions and project space this publish started with.
+			firstConnectionDigest ??= run.ready.connectionDigest;
 			const holds = placementsToHold(doc);
 			if (holds.length === 0) {
 				preflight = run;
@@ -1247,11 +1257,32 @@ export async function publishAppToHq(
 			...preflight.ready,
 			prepared: { ...preflight.ready.prepared, doc, compiledAtSeq: seq },
 		};
+		// Bind each send to the same connection as the prepared content.
+		// Workbooks and JSON batches already check it in workbookAuthorityMatches.
+		const sendingScope = withHqConnection(
+			input.scope,
+			target,
+			ready.connectionDigest,
+		);
+		// Only called before the import view could run. A final counter read
+		// or a throttle wait can outlive the grant that admitted the import.
+		const recheckImport = (cancel: () => Promise<void>) => async () => {
+			try {
+				await recheckPublishAuthority(sendingScope, target, fence);
+			} catch (error) {
+				await cancel();
+				throw error;
+			}
+		};
 
 		if (ready.lookupJsonPush !== null) {
 			const authorization = await checkHqLookupJsonWrite(
 				ready.creds,
 				ready.domain,
+				undefined,
+				async () => {
+					await sendingScope.requireOperation?.();
+				},
 			);
 			if (authorization !== "confirmed")
 				return refuseBeforeSending(
@@ -1503,7 +1534,7 @@ export async function publishAppToHq(
 		// passed preflight and what the person confirmed for it land in one
 		// transaction.
 		let deployment = await foldDeploymentAttempt(
-			input.scope,
+			sendingScope,
 			target,
 			"preflight",
 			preflight.outcome,
@@ -1664,7 +1695,7 @@ export async function publishAppToHq(
 				/* The create crosses no claim, but its record keeps a Project
 				 * move waiting while it may still land. */
 				const createWrite = await admitAppCreate(
-					input.scope,
+					sendingScope,
 					target,
 					{
 						...fence,
@@ -1678,6 +1709,11 @@ export async function publishAppToHq(
 					domain,
 					input.appName,
 					shellBody.application,
+					undefined,
+					undefined,
+					recheckImport(() =>
+						settleQuietly([createWrite], { kind: "settled" }),
+					),
 				);
 				if (!created.success) {
 					await settleQuietly(
@@ -2042,7 +2078,7 @@ export async function publishAppToHq(
 			 * always resumes at the same one. */
 			if (!resumed && locationPush !== null) {
 				const pushed = await pushLocations(
-					input.scope,
+					sendingScope,
 					target,
 					creds,
 					domain,
@@ -2373,7 +2409,7 @@ export async function publishAppToHq(
 			};
 			const importAdmission = resumed
 				? null
-				: await admitAppWrite(input.scope, target, {
+				: await admitAppWrite(sendingScope, target, {
 						...(confirmedChanges.some((change) => change.kind === "app") && {
 							reviewedRole: input.scope.role,
 						}),
@@ -2406,21 +2442,23 @@ export async function publishAppToHq(
 				return await refused("upload", APP_CHANGED_WHILE_PUBLISHING);
 			}
 			const importWrites = importAdmission ? [importAdmission.writeId] : [];
-			const result = resumed
-				? {
-						success: true as const,
-						appId,
-						version: counterBeforeRead,
-						warnings: [] as string[],
-					}
-				: await importApp(
-						creds,
-						domain,
-						input.appName,
-						hqJson,
-						appId,
-						counterBeforeRead,
-					);
+			const result =
+				importAdmission === null
+					? {
+							success: true as const,
+							appId,
+							version: counterBeforeRead,
+							warnings: [] as string[],
+						}
+					: await importApp(
+							creds,
+							domain,
+							input.appName,
+							hqJson,
+							appId,
+							counterBeforeRead,
+							recheckImport(() => cancelUnsentImport(importAdmission)),
+						);
 			if ("kind" in result) {
 				if (importAdmission) await cancelUnsentImport(importAdmission);
 				return await refused(
@@ -2871,7 +2909,9 @@ export async function publishAppToHq(
 					: undefined,
 			);
 			acknowledgedInstallationWrite = undefined; // The import record settled its own admission.
-			noteSent(imported);
+			// Completing a practice installation records the previously
+			// accepted import without sending the app again.
+			if (importAdmission) noteSent(imported);
 			if (pendingContent && imported.pushToken)
 				pendingContent = {
 					...pendingContent,
@@ -2885,7 +2925,49 @@ export async function publishAppToHq(
 			 * deployment is answered what it sent and nothing of the record
 			 * (`landedRecord` null), and no media goes, since its admission
 			 * needs `edit`. */
-			const landedRecord = imported.deployment;
+			let landedRecord = imported.deployment;
+			function withholdDeployment(error: unknown): void {
+				landedRecord = null;
+				if (error instanceof DeploymentCredentialInactiveError) return;
+				log.error(
+					"[deployment] deployment details unavailable after an import landed",
+					undefined,
+					{
+						appId: input.scope.appId,
+						domain,
+						after: "publish",
+						errorName: error instanceof Error ? error.name : typeof error,
+						errorCode: faultCode(error),
+					},
+				);
+			}
+			function mediaStopWarning(
+				error: unknown,
+				stage: "admission" | "grant",
+			): string {
+				if (error instanceof HqConnectionChangedError)
+					return MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING;
+				if (error instanceof DeploymentCredentialInactiveError) {
+					// The client lost its Nova grant after admission. It can
+					// learn what its upload sent, but no more about the Project.
+					withholdDeployment(error);
+					return "CommCare HQ received the app, but this client lost access before Nova could send all its pictures and sounds. You can check the client's access and publish again.";
+				}
+				if (error instanceof DeploymentEndedError)
+					return MEDIA_NOT_SENT_AFTER_STOP_WARNING;
+				if (error instanceof DeploymentError) {
+					if (error.code === "not_found" || error.code === "not_permitted")
+						return MEDIA_NOT_SENT_AFTER_ACCESS_WARNING;
+					if (error.code === "stale")
+						return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
+				}
+				if (stage === "admission" && !(error instanceof MediaGrantReadError))
+					throw error;
+				withholdDeployment(
+					error instanceof MediaGrantReadError ? error.cause : error,
+				);
+				return "CommCare HQ received the app. Nova couldn't confirm access to send the remaining pictures and sounds. You can check the files in CommCare HQ and publish again.";
+			}
 
 			if (!prepareContent && !resumed && imported.pushToken !== null)
 				entryPointManifest = {
@@ -2973,7 +3055,7 @@ export async function publishAppToHq(
 				);
 				const batches = [...mediaUploadBatches(bulkAssets)];
 				for (const [index, batch] of batches.entries()) {
-					const mediaAdmission = await admitAppWrite(input.scope, target, {
+					const mediaAdmission = await admitAppWrite(sendingScope, target, {
 						compiledIdentity: targetIdentity,
 						...fence,
 						remoteAppId: result.appId,
@@ -2985,29 +3067,20 @@ export async function publishAppToHq(
 						comparedFiles,
 						writeKind: "media",
 						requireHqImport: requireProfileImport,
-					}).catch((error: unknown) => {
-						if (error instanceof DeploymentEndedError)
-							return { kind: "stopped" as const };
-						if (error instanceof DeploymentError && error.code === "not_found")
-							return { kind: "no-access" as const };
-						throw error;
-					});
-					if (mediaAdmission.kind === "admitted") {
-						letOut.push(mediaAdmission.writeId);
-						mediaWrites.push(mediaAdmission.writeId);
-					}
-					if (mediaAdmission.kind !== "admitted") {
-						upload = {
-							...upload,
-							warnings: [
-								...upload.warnings,
-								mediaAdmission.kind === "no-access"
-									? MEDIA_NOT_SENT_AFTER_ACCESS_WARNING
-									: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
-							],
-						};
+					}).catch((error: unknown) => mediaStopWarning(error, "admission"));
+					if (
+						typeof mediaAdmission === "string" ||
+						mediaAdmission.kind !== "admitted"
+					) {
+						warnings.push(
+							typeof mediaAdmission === "string"
+								? mediaAdmission
+								: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
+						);
 						break;
 					}
+					letOut.push(mediaAdmission.writeId);
+					mediaWrites.push(mediaAdmission.writeId);
 					const {
 						verified,
 						changed,
@@ -3035,6 +3108,15 @@ export async function publishAppToHq(
 					if (needed.size === 0) {
 						await settleQuietly([mediaAdmission.writeId], { kind: "settled" });
 						continue;
+					}
+					// Reading the destination files can outlive the grant. The
+					// app has landed, but no bytes of this batch have left yet.
+					try {
+						await recheckPublishAuthority(sendingScope, target, fence);
+					} catch (error) {
+						await settleQuietly([mediaAdmission.writeId], { kind: "settled" });
+						warnings.push(mediaStopWarning(error, "grant"));
+						break;
 					}
 					const part = await uploadMediaBytes(
 						creds,
@@ -3229,6 +3311,24 @@ export async function publishAppToHq(
 				);
 			}
 
+			// A successful import need not send media at all. The grant can
+			// end while HQ accepts the app or confirms files already there.
+			// If the grant or setup read fails after the import committed,
+			// return the caller's own receipt without the deployment.
+			let artifact: SetupArtifact | undefined;
+			if (landedRecord !== null) {
+				try {
+					await input.scope.requireOperation?.();
+					artifact = await setupArtifactFor(
+						input.scope,
+						landedRecord,
+						doc,
+						organization,
+					);
+				} catch (error) {
+					withholdDeployment(error);
+				}
+			}
 			return {
 				landed: true,
 				refusal: null,
@@ -3259,20 +3359,14 @@ export async function publishAppToHq(
 				/* Without the record, the document's own steps for the app it
 				 * sent, as for a caller with no deployment to speak for. */
 				artifact:
-					landedRecord === null
-						? buildSetupArtifact({
-								doc,
-								server: input.server,
-								domain,
-								hqAppId: result.appId,
-								organization: null,
-							})
-						: await setupArtifactFor(
-								input.scope,
-								landedRecord,
-								doc,
-								organization,
-							),
+					artifact ??
+					buildSetupArtifact({
+						doc,
+						server: input.server,
+						domain,
+						hqAppId: result.appId,
+						organization: null,
+					}),
 				warnings,
 				projectSpaceCompatibility: preflight.projectSpaceCompatibility,
 				hqAppUrl: hqAppUrlFor(input.server, domain, result.appId),
@@ -4386,7 +4480,7 @@ export async function pushLookupTablesJson(
 		const adoption = table.adoption;
 
 		const assignment = plan.authority.tables.get(table.tableId)?.assignment;
-		const authorizeRetained = async (
+		const authorizeLookupSend = async (
 			tx: Parameters<typeof authorizeAssignmentExport>[0],
 		) => {
 			const current = await authorizeAssignmentExport(
@@ -4447,6 +4541,7 @@ export async function pushLookupTablesJson(
 					table.rows.length,
 					bounded ? waveDeadline : undefined,
 					table.pagedBytes,
+					() => withAppTx(authorizeLookupSend),
 				),
 				journal: {
 					read: () => readLookupJsonDestination(db, key),
@@ -4475,8 +4570,8 @@ export async function pushLookupTablesJson(
 						}
 						return admission;
 					},
-					dispatch: (operationId, writeIds) =>
-						dispatchLookupJsonWrite(key, operationId, writeIds),
+					dispatch: (operationId, writeIds, authorize) =>
+						dispatchLookupJsonWrite(key, operationId, writeIds, authorize),
 					settle: (operationId, settlement, writes) =>
 						settleLookupJsonWrite(key, operationId, settlement, writes),
 				},
@@ -4495,7 +4590,7 @@ export async function pushLookupTablesJson(
 									creds,
 									key,
 									desired: table,
-									authorize: authorizeRetained,
+									authorize: authorizeLookupSend,
 									since: table.verifiedOwnershipCursor,
 									ownerDigest: table.retainedOwnerDigest,
 									change: table.assignmentChange,
@@ -4516,7 +4611,7 @@ export async function pushLookupTablesJson(
 									since,
 									work: workbookWorkerRestoreBudget,
 									cancel: waveDeadline,
-									authorizeSend: () => withAppTx(authorizeRetained),
+									authorizeSend: () => withAppTx(authorizeLookupSend),
 								},
 							);
 							if ("success" in current)
@@ -4538,7 +4633,7 @@ export async function pushLookupTablesJson(
 								definition: table.definition,
 								rows: table.rows,
 								fixtureWitness: table.fixtureWitness,
-								authorize: authorizeRetained,
+								authorize: authorizeLookupSend,
 								cancel: bounded ? waveDeadline : undefined,
 							});
 						},

@@ -75,6 +75,7 @@ import type {
 	LookupJsonComparison,
 	LookupJsonDestination,
 	LookupJsonDispatch,
+	LookupJsonDispatchGrant,
 	LookupJsonJournalEntry,
 	LookupJsonOpenOperation,
 	LookupJsonRewriteRequest,
@@ -112,6 +113,9 @@ export interface LookupJsonRemoteRow {
 /** CommCare HQ, as the executor reads and writes it. Production: `hqLookupJsonPort`. */
 type LookupJsonWriteResult<T> =
 	| HqLookupJsonWrite<T>
+	/** A local check stopped the operation before any mutation request. */
+	| { readonly kind: "not-sent"; readonly error: unknown }
+	| { readonly kind: "deadline-before-send" }
 	| { readonly kind: "rewrite-window-ended" };
 
 export interface LookupJsonHq {
@@ -220,6 +224,7 @@ export interface LookupJsonJournal {
 	dispatch(
 		operationId: string,
 		writeIds: readonly string[],
+		authorize?: LookupJsonDispatchGrant,
 	): Promise<LookupJsonDispatch>;
 	/** Settle an operation, its remote writes with it. Answers the destination's revision. */
 	settle(
@@ -1848,15 +1853,25 @@ async function runOperations(input: {
 		);
 		const answered = outcome.kind !== "uncertain";
 		const writeIds = admission.writeIds;
-		if (outcome.kind === "rewrite-window-ended") {
+		if (
+			outcome.kind === "rewrite-window-ended" ||
+			outcome.kind === "deadline-before-send" ||
+			outcome.kind === "not-sent"
+		) {
 			await journal.settle(
 				admission.operationId,
 				{ kind: "not-applied" },
 				{ writeIds, answered: true },
 			);
+			if (outcome.kind === "not-sent") throw outcome.error;
 			return {
 				kind: "stopped",
-				stop: { kind: "rewrite-window" },
+				stop: {
+					kind:
+						outcome.kind === "deadline-before-send"
+							? "checkpoint"
+							: "rewrite-window",
+				},
 				writes,
 				remoteTableId,
 			};
@@ -2535,16 +2550,35 @@ export function hqLookupJsonPort(
 	expectedRows: number,
 	cancel?: AbortSignal,
 	expectedBytes = 0,
+	authorizeSend?: () => Promise<void>,
 ): LookupJsonHq {
 	const write = <T>(
 		send: (signal: AbortSignal) => Promise<HqLookupJsonWrite<T>>,
 		writeBefore?: number,
 	): Promise<LookupJsonWriteResult<T>> =>
 		withHqRequestDeadline(
-			async (signal) => {
-				const access = await checkHqLookupJsonWrite(creds, domain, signal);
+			async (signal, deadline) => {
+				let access: Awaited<ReturnType<typeof checkHqLookupJsonWrite>>;
+				try {
+					access = await checkHqLookupJsonWrite(
+						creds,
+						domain,
+						signal,
+						authorizeSend,
+					);
+					// The remote permission check can outlive the local grant.
+					// Keep the actual write outside this catch. Its outcome can
+					// be uncertain once any bytes have left.
+					if (access === "confirmed") await authorizeSend?.();
+				} catch (error) {
+					return { kind: "not-sent", error };
+				}
 				if (writeBefore !== undefined && Date.now() >= writeBefore)
 					return { kind: "rewrite-window-ended" };
+				// The permission read or the final grant can outlast the wave.
+				// No mutation left, so the next wave can resume from this one.
+				if (access !== "denied" && (signal.aborted || Date.now() >= deadline))
+					return { kind: "deadline-before-send" };
 				return access === "confirmed"
 					? send(signal)
 					: {

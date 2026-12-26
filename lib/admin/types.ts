@@ -16,7 +16,7 @@ export interface AdminUserRow {
 	role: "user" | "admin";
 	created_at: string;
 	last_active_at: string;
-	/** Number of chat requests (generation runs) this month. */
+	/** Metered chat runs and standalone document reads this month. */
 	generations: number;
 	/**
 	 * This month's true dollar cost — tracked for tuning + the invisible backstop,

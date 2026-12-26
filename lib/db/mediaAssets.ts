@@ -17,7 +17,14 @@ import { assertRetainedThreadReferences } from "./threadSources";
  */
 
 import { randomUUID } from "node:crypto";
-import { type Kysely, type Selectable, sql, type Transaction } from "kysely";
+import {
+	type Insertable,
+	type Kysely,
+	type Selectable,
+	sql,
+	type Transaction,
+} from "kysely";
+import mediaBucketPolicy from "@/config/media-bucket-policy.json";
 import { roleAllowsApp } from "@/lib/auth/projectRoles";
 import { selectedSourceDocumentsSchema } from "@/lib/chat/selectedSources";
 import { collectThreadAttachments } from "@/lib/chat/threadAttachments";
@@ -34,10 +41,12 @@ import {
 	mediaFormatLabel,
 	mediaFormatPlaysOn,
 	mediaFormatValueSchema,
+	PENDING_OBJECT_PREFIX,
 	pendingGcsObjectKeyFor,
 	UNPLAYABLE_MEDIA_FORMAT,
 } from "@/lib/domain/multimedia";
 import type { Platform } from "@/lib/domain/platforms";
+import { log } from "@/lib/logger";
 import { playsOnEvery } from "@/lib/media/platformPlayback";
 import {
 	type AppDatabase,
@@ -66,6 +75,18 @@ export interface AssetExtractionClaim {
 	readonly version: number;
 	readonly model: string;
 	readonly extractedAt: number;
+}
+
+function matchesExtraction(
+	current: MediaAssetExtract,
+	expected: AssetExtractionClaim | undefined,
+): boolean {
+	return (
+		expected !== undefined &&
+		current.version === expected.version &&
+		current.model === expected.model &&
+		current.extractedAt === expected.extractedAt
+	);
 }
 
 export type AssetExtractionClaimResult =
@@ -210,6 +231,38 @@ export function toWireMediaAsset(record: MediaAssetRecord): WireMediaAsset {
 }
 
 /**
+ * Use the same prefix and lifetime as the bucket and allow a further day
+ * for the five-minute signed PUT, a late upload and confirmation. The
+ * Project/status/time index provides the oldest rows first. Skip locked
+ * attempts so a confirmation or deduplication already in progress wins.
+ * The bucket alone owns deletion of abandoned bytes.
+ */
+async function reapExpiredPendingUploads(
+	db: Kysely<AppDatabase>,
+	projectId: string,
+) {
+	const lifetime = mediaBucketPolicy.lifecycle.rule.find(
+		(rule) =>
+			rule.action.type === "Delete" &&
+			rule.condition.matchesPrefix.includes(PENDING_OBJECT_PREFIX),
+	)?.condition.age;
+	if (lifetime === undefined || !Number.isSafeInteger(lifetime) || lifetime < 1)
+		return;
+
+	await sql`WITH expired AS MATERIALIZED (
+		SELECT id FROM media_assets
+		WHERE project_id = ${projectId} AND status = 'pending'
+			AND created_at < current_timestamp - ${lifetime + 1} * interval '1 day'
+			AND gcs_object_key = ${PENDING_OBJECT_PREFIX} || project_id || '/' || id::text || extension
+		ORDER BY created_at, id
+		LIMIT 32 FOR UPDATE SKIP LOCKED
+	)
+	DELETE FROM media_assets AS attempt USING expired
+	WHERE attempt.id = expired.id AND attempt.status = 'pending'
+		AND attempt.project_id = ${projectId}`.execute(db);
+}
+
+/**
  * Create a `pending` asset row. Returns the assigned `assetId` plus the GCS
  * object key the caller should write bytes to. The signed PUT URL is minted
  * separately (in `lib/storage/media.ts`) after this row exists, so the row is
@@ -220,11 +273,9 @@ export function toWireMediaAsset(record: MediaAssetRecord): WireMediaAsset {
  * clean bytes to the content-hash final key. MCP uploads may pass a final
  * `gcsObjectKey` because their bytes are already validated before storage.
  *
- * Failure between this call and the eventual confirm leaves a `pending` row
- * behind. It is harmless: the library list filters pending rows out, and the
- * validator gate rejects any blueprint that references one. The row is born
- * referenced by no app (no `media_asset_refs` rows), so the deletion guard
- * reads an empty candidate set from the start.
+ * An abandoned browser attempt is hidden from the library and cannot
+ * be attached to an app. Future uploads in the same Project retire its
+ * metadata in small batches once its confirmation window has passed.
  */
 export async function createPendingAsset(
 	args: {
@@ -250,6 +301,15 @@ export async function createPendingAsset(
 		args.gcsObjectKey ??
 		pendingGcsObjectKeyFor(args.project_id, assetId, args.extension);
 	const db = lockedDb ?? (await getAppDb());
+	if (args.gcsObjectKey === undefined && lockedDb === undefined) {
+		// Maintenance runs outside the upload's own write. A transient sweep
+		// failure need not prevent the user from starting an upload.
+		await reapExpiredPendingUploads(db, args.project_id).catch(
+			(error: unknown) => {
+				log.warn("[media] Could not retire expired upload attempts", { error });
+			},
+		);
+	}
 	await db
 		.insertInto("media_assets")
 		.values({
@@ -735,6 +795,54 @@ export async function insertReadyAsset(
 	return withAppTx(insert);
 }
 
+function readyAssetValues(
+	args: ReadyAssetInsert,
+): Insertable<MediaAssetsTable> {
+	return {
+		id: args.assetId,
+		owner: args.owner,
+		project_id: args.project_id,
+		content_hash: args.contentHash,
+		mime_type: args.mimeType,
+		kind: args.kind,
+		extension: args.extension,
+		size_bytes: args.sizeBytes,
+		gcs_object_key: args.gcsObjectKey,
+		original_filename: args.originalFilename,
+		display_name: args.displayName ?? args.originalFilename,
+		...(args.dimensions !== undefined && {
+			dimensions: JSON.stringify(args.dimensions),
+		}),
+		...(args.durationMs !== undefined && { duration_ms: args.durationMs }),
+		...(args.mediaFormat !== undefined && {
+			media_format: args.mediaFormat,
+		}),
+		...(args.extract !== undefined && {
+			extract: JSON.stringify(args.extract),
+		}),
+		status: "ready",
+		created_at: new Date(),
+	};
+}
+
+// Even a row with every optional column binds fewer than 20 parameters.
+// Bound each statement while keeping the entire publication in one transaction.
+const MEDIA_INSERT_BATCH = 1000;
+
+export async function insertReadyAssetsInTransaction(
+	tx: Transaction<AppDatabase>,
+	assets: readonly ReadyAssetInsert[],
+): Promise<void> {
+	for (let start = 0; start < assets.length; start += MEDIA_INSERT_BATCH) {
+		await tx
+			.insertInto("media_assets")
+			.values(
+				assets.slice(start, start + MEDIA_INSERT_BATCH).map(readyAssetValues),
+			)
+			.execute();
+	}
+}
+
 /** Caller-owned publication transaction, so actor-facing writers can keep
  * fresh membership authority and the complete ready insert under one lock set. */
 export async function insertReadyAssetInTransaction(
@@ -743,60 +851,26 @@ export async function insertReadyAssetInTransaction(
 ): Promise<MediaAssetRecord> {
 	const row = await tx
 		.insertInto("media_assets")
-		.values({
-			id: args.assetId,
-			owner: args.owner,
-			project_id: args.project_id,
-			content_hash: args.contentHash,
-			mime_type: args.mimeType,
-			kind: args.kind,
-			extension: args.extension,
-			size_bytes: args.sizeBytes,
-			gcs_object_key: args.gcsObjectKey,
-			original_filename: args.originalFilename,
-			display_name: args.displayName ?? args.originalFilename,
-			...(args.dimensions !== undefined && {
-				dimensions: JSON.stringify(args.dimensions),
-			}),
-			...(args.durationMs !== undefined && { duration_ms: args.durationMs }),
-			...(args.mediaFormat !== undefined && {
-				media_format: args.mediaFormat,
-			}),
-			...(args.extract !== undefined && {
-				extract: JSON.stringify(args.extract),
-			}),
-			status: "ready",
-			created_at: new Date(),
-		})
+		.values(readyAssetValues(args))
 		.returningAll()
 		.executeTakeFirstOrThrow();
 	return mediaAssetRecordFromRow(row);
 }
 
-/**
- * Create a `ready` asset row in one shot — the cross-Project move's
- * copy-into-destination path (`lib/media/moveMedia.ts`). The bytes are already
- * validated (they are a server-side GCS copy of an existing `ready` asset), so
- * this skips the pending→confirm dance browser uploads need and writes the
- * final row directly: no lingering `pending` intermediate to strand on a crash.
- * This pre-copy step deliberately creates no app reference; the final app-move
- * transaction revalidates the destination row and inserts the exact edge only
- * when the blueprint/thread remap and Project flip commit. Returns the new id.
- */
+/** Seed a standalone ready file. Project moves use insertReadyAssetsInTransaction
+ * so a new Library file and its app move have the same commit. */
 export async function createReadyAsset(
 	args: Omit<ReadyAssetInsert, "assetId">,
-	lockedDb?: Kysely<AppDatabase>,
 ): Promise<{ assetId: MediaAssetId }> {
 	const assetId = asMediaAssetId(randomUUID());
-	await insertReadyAsset({ ...args, assetId }, lockedDb);
+	await insertReadyAsset({ ...args, assetId });
 	return { assetId };
 }
 
 /**
  * Publish a verified ready document extract pair across duplicate asset rows.
- * The caller holds the Project/hash content lock and has either verified the
- * destination object paired with `extract`, or just copied that exact source
- * object there. Lock every duplicate row in asset-id order, preserve strictly
+ * The caller holds the Project/hash content lock and has verified the
+ * object paired with `extract`. Lock duplicate rows in asset-id order, preserve strictly
  * higher versions, and make all other ready rows name this one canonical pair.
  */
 export async function installCopiedReadyExtract(
@@ -874,7 +948,7 @@ export async function installCopiedReadyExtract(
  * Lock order is canonical content -> asset row. Deletion takes the asset row
  * only for its metadata transaction, commits, and acquires the content lock
  * afterward for byte cleanup, so there is no row/key cycle. The exact claim
- * comparison fences a stale model job: Project-copy publication, a newer claim,
+ * comparison fences a stale model job: a duplicate publication, a newer claim,
  * or deletion may win while the model runs, and none can be overwritten when
  * the old job eventually returns.
  *
@@ -926,9 +1000,7 @@ export async function publishClaimedAssetExtract(
 			row.extract === null ? null : mediaAssetExtractSchema.parse(row.extract);
 		const ownsClaim =
 			current?.status === "extracting" &&
-			current.version === args.claim.version &&
-			current.model === args.claim.model &&
-			current.extractedAt === args.claim.extractedAt;
+			matchesExtraction(current, args.claim);
 		if (!ownsClaim) return { kind: "superseded", extract: current };
 
 		if (args.sharedReadyExtract !== undefined) {
@@ -995,7 +1067,8 @@ export async function publishClaimedAssetExtract(
  * supersedes an older binary's request, regardless of status, so a rolling
  * server fleet cannot regress ready metadata. Returns the exact fencing claim
  * when this caller acquired it, `in_flight` for a live same-version job,
- * `superseded` for any higher-version state, or `not_found` when deletion won.
+ * `superseded` for newer state or an intervening ready publication, or
+ * `not_found` when deletion won.
  *
  * This is the lock that stops two concurrent eager extractions from both running
  * the model: the plain read-decide-then-write it backs let both pass the check
@@ -1005,7 +1078,14 @@ export async function publishClaimedAssetExtract(
  */
 export async function claimExtractionIfIdle(
 	assetId: MediaAssetId,
-	opts: { now: number; staleMs: number; currentVersion: number; model: string },
+	opts: {
+		now: number;
+		staleMs: number;
+		currentVersion: number;
+		model: string;
+		/** The previously observed ready receipt whose object was missing. */
+		missingReady?: AssetExtractionClaim;
+	},
 ): Promise<AssetExtractionClaimResult> {
 	return withAppTx(async (tx) => {
 		const row = await tx
@@ -1018,6 +1098,13 @@ export async function claimExtractionIfIdle(
 		const extract =
 			row.extract === null ? null : mediaAssetExtractSchema.parse(row.extract);
 		if (extract !== null && extract.version > opts.currentVersion) {
+			return { kind: "superseded", extract };
+		}
+		if (
+			extract?.status === "ready" &&
+			extract.version === opts.currentVersion &&
+			!matchesExtraction(extract, opts.missingReady)
+		) {
 			return { kind: "superseded", extract };
 		}
 		const liveJob =
@@ -1172,6 +1259,22 @@ export async function findReadyAssetByProjectAndHash(
 	return row ? mediaAssetRecordFromRow(row) : null;
 }
 
+/** A move verifies each destination object's bytes before adopting its row.
+ * Read every canonical winner in one statement on the move session. */
+export async function findReadyAssetsForMove(
+	lockedDb: Kysely<AppDatabase>,
+	projectId: string,
+	contentHashes: readonly string[],
+): Promise<Map<string, MediaAssetRecord>> {
+	if (contentHashes.length === 0) return new Map();
+	const rows = await readyAssetsForContents(lockedDb, projectId, contentHashes)
+		.selectAll()
+		.execute();
+	return new Map(
+		rows.map((row) => [row.content_hash, mediaAssetRecordFromRow(row)]),
+	);
+}
+
 /** The same Project and hash choice for the incoming review and the locked
  * upload, including old Projects with several ready rows for one content. */
 function readyAssetsForContents(
@@ -1183,7 +1286,7 @@ function readyAssetsForContents(
 		.selectFrom("media_assets")
 		.distinctOn("content_hash")
 		.where("project_id", "=", projectId)
-		.where("content_hash", "in", contentHashes)
+		.where(sql<boolean>`content_hash = ANY(${contentHashes}::text[])`)
 		.where("status", "=", "ready")
 		.orderBy("content_hash")
 		.orderBy("created_at")
@@ -1247,7 +1350,7 @@ export async function loadAssetsByIds(
 	const rows = await db
 		.selectFrom("media_assets")
 		.selectAll()
-		.where("id", "in", unique)
+		.where(sql<boolean>`id = ANY(${unique}::uuid[])`)
 		.execute();
 	return rows
 		.filter((row) => row.project_id === projectId)
@@ -1301,7 +1404,7 @@ export async function getAssetsInTransaction(
 	const rows = await tx
 		.selectFrom("media_assets")
 		.selectAll()
-		.where("id", "in", unique)
+		.where(sql<boolean>`id = ANY(${unique}::uuid[])`)
 		.orderBy("id")
 		.forShare()
 		.execute();
@@ -1568,17 +1671,18 @@ export async function insertMediaReferenceEdges(
 	},
 ): Promise<string[]> {
 	const unique = [...new Set(args.assetIds)].sort();
-	if (unique.length === 0) return [];
-	await tx
-		.insertInto("media_asset_refs")
-		.values(
-			unique.map((assetId) => ({
-				project_id: args.projectId,
-				app_id: args.appId,
-				asset_id: assetId,
-			})),
-		)
-		.execute();
+	for (let start = 0; start < unique.length; start += MEDIA_INSERT_BATCH) {
+		await tx
+			.insertInto("media_asset_refs")
+			.values(
+				unique.slice(start, start + MEDIA_INSERT_BATCH).map((assetId) => ({
+					project_id: args.projectId,
+					app_id: args.appId,
+					asset_id: assetId,
+				})),
+			)
+			.execute();
+	}
 	return unique;
 }
 

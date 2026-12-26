@@ -35,7 +35,12 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getAuthDb } from "@/lib/auth/db";
-import { roleCanManageProject, roleIsOwner } from "@/lib/auth/projectRoles";
+import {
+	type AssignableProjectRole,
+	isAssignableProjectRole,
+	roleCanManageProject,
+	roleIsOwner,
+} from "@/lib/auth/projectRoles";
 import { AppAccessError } from "@/lib/db/appAccess";
 import { lockProjectMembershipGateExclusive } from "@/lib/db/projectMembershipGate";
 import { log } from "@/lib/logger";
@@ -67,13 +72,8 @@ export class ProjectPermissionError extends Error {
 	readonly name = "ProjectPermissionError";
 }
 
-/**
- * The roles an invitation or role change may assign. `owner` is excluded (a
- * Project has exactly one owner, minted at creation); `member` is the plugin's
- * legacy default alias and is never offered.
- */
-export const ASSIGNABLE_PROJECT_ROLES = ["viewer", "editor", "admin"] as const;
-export type AssignableProjectRole = (typeof ASSIGNABLE_PROJECT_ROLES)[number];
+export { ASSIGNABLE_PROJECT_ROLES } from "@/lib/auth/projectRoles";
+export type { AssignableProjectRole };
 
 /** Better Auth's default invitation lifetime (48 hours) — matched here so an
  *  MCP-created invite expires exactly like a session-created one. */
@@ -121,7 +121,7 @@ export interface UpdatedMemberRole {
 function assertAssignableRole(
 	role: string,
 ): asserts role is AssignableProjectRole {
-	if (!(ASSIGNABLE_PROJECT_ROLES as readonly string[]).includes(role)) {
+	if (!isAssignableProjectRole(role)) {
 		throw new ProjectManagementError(
 			`"${role}" isn't an assignable role. Pick viewer, editor, or admin.`,
 		);

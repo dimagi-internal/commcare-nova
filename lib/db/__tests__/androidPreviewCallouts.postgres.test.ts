@@ -256,3 +256,28 @@ it("admits only confirmed native uploads for the same call and the mapped repeat
 		result,
 	});
 });
+
+it("ends a pending launch if the acting administrator loses impersonation access", async () => {
+	await h.seedProjectMember("acting", "admin-project");
+	await sql`UPDATE auth_user SET role = 'admin' WHERE id = 'acting'`.execute(
+		h.db(),
+	);
+	await sql`UPDATE auth_session SET "impersonatedBy" = 'acting' WHERE id = ${audience.sessionId}`.execute(
+		h.db(),
+	);
+	const { id, claim } = await createAndroidPreviewCallout(
+		audience,
+		request,
+		owner,
+	);
+	expect(await readAndroidPreviewCallout(audience, id)).toEqual({
+		kind: "pending",
+	});
+	await sql`UPDATE auth_user SET role = 'user' WHERE id = 'acting'`.execute(
+		h.db(),
+	);
+	expect(await claimAndroidPreviewCallout(claim)).toBeUndefined();
+	expect(await readAndroidPreviewCallout(audience, id)).toEqual({
+		kind: "expired",
+	});
+});

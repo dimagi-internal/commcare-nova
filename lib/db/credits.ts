@@ -13,7 +13,7 @@
  * already holds it, or the terminal writers/reapers take it themselves), then
  * touches `credit_months` rows — one consistent order, no deadlock cycles.
  */
-import type { Transaction } from "kysely";
+import { sql, type Transaction } from "kysely";
 import {
 	DESIGN_SESSION_LEASE_COLUMNS,
 	lockActorGenerationGateForAppHolder,
@@ -695,6 +695,25 @@ export async function refundStaleDesignSessionRun(
 			.where(expectedDesignSessionHolderPredicate(expectedHolder))
 			.executeTakeFirst();
 		requireExactHolderWrite("refundStaleDesignSessionRun", result);
+		if (row.awaiting_input) {
+			// Clearing the pre-app lease leaves a session-wide timeout marker.
+			// Only this generation may still offer a restart. Retire any older
+			// invitation under the same session lock, retaining its transcript
+			// and all consumed receipts.
+			await tx
+				.updateTable("threads")
+				.set({ input_round: null, active_holder_nonce: null })
+				.where("design_session_id", "=", designSessionId)
+				.where("active_stream_id", "is", null)
+				.where(sql<boolean>`input_round->>'state' = 'pending'`)
+				.where((eb) =>
+					eb.or([
+						eb("run_id", "!=", expectedHolder.runId),
+						eb("active_holder_nonce", "is distinct from", expectedHolder.nonce),
+					]),
+				)
+				.execute();
+		}
 		return "reaped";
 	});
 }

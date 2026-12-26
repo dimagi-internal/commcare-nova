@@ -133,7 +133,7 @@ export async function withAppTestNamespace<T>(
 				return searchConfigurationFromFacts(args.searchFacts, types);
 			},
 		}),
-		authorizeMutation: async (_tx, mutation) => {
+		authorizeAccess: async (_tx, mutation) => {
 			if (
 				mutation.appId !== args.appId ||
 				mutation.projectId !== args.projectId ||

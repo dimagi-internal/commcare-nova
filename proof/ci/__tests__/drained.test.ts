@@ -77,6 +77,14 @@ it("finds a block left when one of the main queue's blocks has no claim", async 
 	});
 });
 
+it("keeps the shard when the listed queue lacks a digest even if all its blocks appear claimed", async () => {
+	service.put("proof-queue-1.json", Buffer.from(queue("m1")), "");
+	held("proof-claim-1-e1", "proof-claim-1-m1");
+	const result = await drained(["e1"]);
+	expect([result.code, result.record.left]).toEqual([2, true]);
+	expect(result.record.reason).toContain("no valid SHA-256 digest");
+});
+
 it("keeps the shard while the main queue is still to come, even with every early block claimed", async () => {
 	held("proof-claim-1-e1");
 	const result = await drained(["e1"]);

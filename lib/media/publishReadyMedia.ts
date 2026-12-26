@@ -11,9 +11,10 @@
  * complete `ready` row commits in ONE metadata transaction: there is no
  * invisible pending row whose id a crash could lose.
  *
- * The whole publication runs under the canonical Project/hash content lock
- * (`withMediaObjectKeyLock`) the browser confirm, the Project copy and the
- * last-reference cleanup take. Under it the publisher re-checks dedup, so a
+ * The whole publication shares the Project media gate and takes the canonical
+ * Project/hash content lock (`withMediaObjectKeyLock`) like browser confirm
+ * and last-reference cleanup. A move takes that Project gate exclusively.
+ * Under these locks the publisher re-checks dedup, so a
  * re-upload of bytes the Project already holds returns that ready file and
  * stores nothing. Each metadata decision proves current Project `edit` inside
  * its own transaction: the dedup read, the ready insert, and the reconciliation
@@ -113,9 +114,8 @@ export async function publishReadyMedia(
 		const publication = await withMediaObjectKeyLock(
 			gcsObjectKey,
 			async (lockedDb): Promise<ReadyMediaPublication> => {
-				/* Re-check dedup while holding the same canonical-key lock as
-				 * browser confirm, Project-copy publication, and last-reference
-				 * cleanup. Exactly one same-content publisher stores bytes and
+				/* Re-check dedup under the same locks as browser confirm and
+				 * last-reference cleanup. Exactly one same-content publisher stores bytes and
 				 * commits ready metadata; every waiter observes that winner. */
 				const existing = await withUploadPermission(
 					lockedDb,
@@ -212,7 +212,7 @@ export async function publishReadyMedia(
 	}
 }
 
-/** Storage work holds only the content lock. Each metadata decision then
+/** Storage work holds only media session locks. Each metadata decision then
  * proves current edit authority under the same transaction as its read or
  * publication. */
 function withUploadPermission<T>(

@@ -92,7 +92,11 @@ import {
 } from "@/lib/db/__tests__/heldPlacementApp";
 import { claimHqAppInTransaction } from "@/lib/db/hqAppClaims";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
-import { saveCommCareSettings } from "@/lib/db/settings";
+import {
+	deleteCommCareSettings,
+	readCommCareConnectionEpoch,
+	saveCommCareSettings,
+} from "@/lib/db/settings";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import { readPlacementHolds } from "@/lib/doc/placementHolds";
 import type { Mutation } from "@/lib/doc/types";
@@ -561,6 +565,41 @@ function placesTaken(peer: MockAgent) {
 // ── The order of a first publish ────────────────────────────────────────
 
 describe("a first publish", () => {
+	it("records the shell but withholds the content if the same account changes keys during creation", async () => {
+		const doc = await seed();
+		await withPeer(async (peer) => {
+			vi.mocked(encrypt).mockResolvedValueOnce("new-ciphertext");
+			accepted(peer, 201, HQ_APP, undefined, async () => {
+				await saveCommCareSettings(ACTOR, {
+					expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
+					username: "account",
+					apiKey: "replacement",
+					server: TARGET.server,
+					approvedDomains: [{ name: TARGET.domain, displayName: "Clinic" }],
+				});
+			});
+			serve(peer, SOURCE, "source-shell");
+			await expect(publish(doc)).rejects.toMatchObject({
+				code: "not_permitted",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+			expect(requests(peer).filter((line) => line.startsWith("POST"))).toEqual([
+				`POST ${IMPORT}`,
+			]);
+			expect((await state())?.active).toMatchObject([
+				{ kind: "app", remoteId: HQ_APP, pushedRevision: null },
+			]);
+			expect(
+				await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where(openRemoteWrite)
+					.execute(),
+			).toEqual([]);
+		});
+	});
+
 	it("creates the empty app, reads it, fills it with derived ids, then sends the media", async () => {
 		const image = testMediaAssetId("sequence-image");
 		const png = readFileSync("public/nova-icons/household.png");
@@ -1366,7 +1405,61 @@ describe("a failure after the shell is mapped", () => {
 
 // ── HQ's rate limit between the two imports ─────────────────────────────
 
-describe("a 429 on the update", () => {
+describe("a 429 on the import", () => {
+	it.each([
+		["create", "disconnection"],
+		["update", "disconnection"],
+		["update", "loss of edit access"],
+	] as const)(
+		"settles the %s without retrying after %s",
+		async (stage, loss) => {
+			const doc = await seed();
+			await withPeer(async (peer) => {
+				if (stage === "update") {
+					accepted(peer, 201);
+					serve(peer, SOURCE, "source-shell");
+				}
+				const limited = retainedPublishRead("import-429-second");
+				let sent: string[] = [];
+				request(peer, IMPORT, "POST").reply(async () => {
+					sent = allRequests(peer);
+					if (loss === "disconnection") await deleteCommCareSettings(ACTOR);
+					else await h.seedProjectMember(ACTOR, PROJECT, "viewer");
+					return {
+						statusCode: limited.status,
+						data: retainedBodyText(limited),
+						responseOptions: { headers: { "retry-after": "0" } },
+					};
+				});
+				await expect(publish(doc)).rejects.toMatchObject(
+					loss === "disconnection"
+						? {
+								code: "not_permitted",
+								message: expect.stringContaining(
+									"CommCare HQ connection changed",
+								),
+							}
+						: { code: "not_found" },
+				);
+				expect(allRequests(peer)).toEqual(sent);
+				const active = (await state())?.active;
+				if (stage === "update")
+					expect(active).toMatchObject([
+						{ kind: "app", remoteId: HQ_APP, pushedRevision: null },
+					]);
+				else expect(active).toEqual([]);
+				expect(
+					await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where(openRemoteWrite)
+						.execute(),
+				).toEqual([]);
+			});
+		},
+	);
+
 	it("waits out HQ's short Retry-After once and lands", async () => {
 		const doc = await seed();
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -2772,6 +2865,41 @@ describe("the placements a publish records", () => {
 			"autosave",
 			"autosave",
 		]);
+	});
+
+	it("won't use a replacement key on the same server and space when retrying a moved head", async () => {
+		const app = heldPlacementApp();
+		await seed(app.doc);
+		const head = await reloadHead();
+		await edit([{ kind: "setAppName", name: "Renamed" }]);
+		vi.mocked(encrypt).mockResolvedValueOnce("replacement-key");
+		await withPeer(async (peer) => {
+			let before: string[] = [];
+			await expect(
+				publishHead({
+					head,
+					reloadHead: async () => {
+						before = allRequests(peer);
+						await saveCommCareSettings(ACTOR, {
+							expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
+							username: "account",
+							server: TARGET.server,
+							apiKey: "other-key",
+							approvedDomains: [{ name: TARGET.domain, displayName: "Clinic" }],
+						});
+						return reloadHead();
+					},
+				}),
+			).rejects.toMatchObject({
+				code: "not_permitted",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+			expect(allRequests(peer)).toEqual(before);
+			expect(requests(peer)).toEqual([]);
+			expect(decrypt).not.toHaveBeenCalledWith("replacement-key");
+		});
+		expect(await changeKinds()).toEqual([{ seq: 1, kind: "autosave" }]);
+		expect(await state()).toBeNull();
 	});
 
 	it("a head moved once reads the head again, preflights and sends", async () => {
@@ -5109,6 +5237,73 @@ describe("a table only CommCare HQ's JSON resources can carry", () => {
 		});
 	});
 
+	it.each([200, 429])(
+		"does not send a journaled lookup write after the key is disconnected during its permission check (%s)",
+		async (statusCode) => {
+			const doc = await seed(await typesDocument());
+			await withPeer(async (peer) => {
+				const hq = jsonLookupPeer(peer, {
+					readOnly: true,
+					stopsBeforeRestore: true,
+				});
+				let disconnected = false;
+				let retried = false;
+				peer
+					.get(HOST)
+					.intercept({
+						path: (path) => path.startsWith("/a/clinic/api/device-log/v1/?"),
+						method: "GET",
+					})
+					.reply(async () => {
+						if (disconnected) retried = true;
+						const pending = await h
+							.db()
+							.selectFrom("hq_remote_writes")
+							.select("id")
+							.where("write_kind", "=", "lookup-json")
+							.where(openRemoteWrite)
+							.executeTakeFirst();
+						if (pending) {
+							await deleteCommCareSettings(ACTOR);
+							disconnected = true;
+							if (statusCode === 429)
+								return {
+									statusCode,
+									data: "",
+									responseOptions: { headers: { "retry-after": "0" } },
+								};
+						}
+						return { statusCode: 200, data: '{"objects":[]}' };
+					})
+					.persist();
+				accepted(peer, 201);
+				serve(peer, SOURCE, "source-shell");
+				expect(refusal(await publish(doc))).toMatchObject({
+					phase: "resources",
+					failure: { code: "app_not_ready" },
+				});
+				expect(disconnected).toBe(true);
+				expect(retried).toBe(false);
+				expect(hq.writes).toEqual([]);
+				expect(
+					await h
+						.db()
+						.selectFrom("lookup_json_operations")
+						.select("state")
+						.execute(),
+				).toEqual([{ state: "not-applied" }]);
+				expect(
+					await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where(openRemoteWrite)
+						.execute(),
+				).toEqual([]);
+			});
+		},
+	);
+
 	it("rechecks the HQ data grant before the next journaled row write", async () => {
 		const doc = await seed(await typesDocument());
 		await withPeer(async (peer) => {
@@ -5527,6 +5722,7 @@ describe("a table only CommCare HQ's JSON resources can carry", () => {
 					rekeyed = true;
 					vi.mocked(encrypt).mockResolvedValueOnce("another-ciphertext");
 					await saveCommCareSettings(ACTOR, {
+						expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
 						username: "account",
 						apiKey: "different-key",
 						server: TARGET.server,
@@ -6754,7 +6950,9 @@ describe("named installations on a destination", () => {
 						return;
 					}
 					if (entitled) {
-						expect(finished).toMatchObject({ landed: true });
+						// The earlier call sent the content. This call only
+						// confirms the prepared practice installation.
+						expect(finished).toMatchObject({ landed: true, sent: [] });
 						expect((await mapping()).pushed_revision).not.toBeNull();
 						const evidence = await readEntryPointEvidence(SCOPE, TARGET);
 						expect(evidence.manifest).toMatchObject({

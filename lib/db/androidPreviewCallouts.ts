@@ -2,6 +2,7 @@ import "server-only";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { sql } from "kysely";
 import type { z } from "zod";
+import { actorMayImpersonate } from "@/lib/auth/sessionAuthority";
 import type { Uuid } from "@/lib/domain/uuid";
 import {
 	type AndroidCompanionFrame,
@@ -27,7 +28,7 @@ const token = () => randomBytes(32).toString("base64url");
 const digest = (value: string) =>
 	createHash("sha256").update(value, "ascii").digest("hex");
 
-const liveAppAndSession = sql`EXISTS (
+const liveAppAndSession = () => sql`EXISTS (
 	SELECT 1 FROM public.apps AS app
 	JOIN public.auth_member AS member ON member."organizationId" = app.project_id
 	JOIN public.auth_session AS session ON session."userId" = member."userId"
@@ -35,6 +36,7 @@ const liveAppAndSession = sql`EXISTS (
 	WHERE app.id = callout.app_id AND app.project_id = callout.project_id
 		AND app.deleted_at IS NULL AND member."userId" = callout.actor_id
 		AND session.id = callout.session_id AND session."expiresAt" > clock_timestamp()
+		AND (session."impersonatedBy" IS NULL OR ${actorMayImpersonate()})
 		AND (actor.banned IS DISTINCT FROM TRUE OR actor."banExpires" < clock_timestamp())
 )`;
 
@@ -72,7 +74,7 @@ export async function claimAndroidPreviewCallout(
 		WITH launch AS (
 			SELECT id, request FROM public.android_preview_callouts AS callout
 			WHERE launch_digest = ${digest(claim)} AND expires_at > clock_timestamp()
-				AND ${liveAppAndSession}
+				AND ${liveAppAndSession()}
 			FOR UPDATE
 		)
 		UPDATE public.android_preview_callouts AS callout
@@ -99,7 +101,7 @@ export async function readAndroidPreviewCaptureAuthority(reply: string) {
 		SELECT id, app_id AS "appId", project_id AS "projectId", actor_id AS "actorId", capture_scope AS scope
 		FROM public.android_preview_callouts AS callout
 		WHERE return_digest = ${digest(reply)} AND expires_at > clock_timestamp()
-			AND ${liveAppAndSession}`.execute(db);
+			AND ${liveAppAndSession()}`.execute(db);
 	const row = result.rows[0];
 	const scope = androidCompanionCaptureScope.safeParse(row?.scope);
 	return row && scope.success ? { ...row, scope: scope.data } : undefined;
@@ -129,7 +131,7 @@ export async function registerAndroidPreviewCaptureUpload(
 					AND attachment.instance_path = ${target.instancePath}
 					AND attachment.status = 'pending'
 			)
-			AND ${liveAppAndSession}
+			AND ${liveAppAndSession()}
 		RETURNING attachment_id`.execute(db);
 	return inserted.rows.length === 1;
 }
@@ -201,7 +203,7 @@ export async function completeAndroidPreviewCallout(
 						AND file.size_bytes = (capture -> 'attachment' ->> 'sizeBytes')::bigint
 				)
 			)
-			AND ${liveAppAndSession}
+			AND ${liveAppAndSession()}
 		RETURNING id`.execute(db);
 	return updated.rows.length === 1;
 }
@@ -223,7 +225,7 @@ export async function readAndroidPreviewCallout(
 			AND session_id = ${audience.sessionId} AND preview_run = ${audience.previewRun}::uuid
 			AND frame = ${audience.frame} AND expires_at > clock_timestamp()
 			AND (${owner ?? null}::uuid IS NULL OR owner_uuid = ${owner ?? null}::uuid)
-			AND ${liveAppAndSession}`.execute(db);
+			AND ${liveAppAndSession()}`.execute(db);
 	const row = result.rows[0];
 	if (!row) return { kind: "expired" };
 	if (row.result === null) return { kind: "pending" };

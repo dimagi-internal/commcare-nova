@@ -12,6 +12,9 @@
 
 import { v4 as uuidv4 } from "uuid";
 
+/** Only personal Project provisioning may claim this namespace. */
+export const PERSONAL_PROJECT_SLUG_PREFIX = "personal-";
+
 /** A URL-safe slug from a Project name plus a short random suffix so two
  *  Projects of the same name never collide on the org table's unique slug. */
 export function slugForName(name: string): string {
@@ -21,5 +24,8 @@ export function slugForName(name: string): string {
 		.replace(/^-+|-+$/g, "")
 		.slice(0, 32);
 	const suffix = uuidv4().slice(0, 6);
-	return base ? `${base}-${suffix}` : `project-${suffix}`;
+	const slug = `${base || "project"}-${suffix}`;
+	return slug.startsWith(PERSONAL_PROJECT_SLUG_PREFIX)
+		? `shared-${slug}`
+		: slug;
 }

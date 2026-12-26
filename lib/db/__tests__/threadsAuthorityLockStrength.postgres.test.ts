@@ -2,7 +2,7 @@
  * The lock STRENGTH a transcript writer holds on its authority row, on a
  * real Postgres with three concurrent sessions.
  *
- * `threads.ts::lockThreadTargetAuthority` holds the app row, the
+ * `generationTargetAuthority.ts::lockGenerationTargetAuthority` holds the app row, the
  * design-session row, or both `FOR SHARE`, then the thread row `FOR UPDATE`
  * (its docblock owns the why). The contract under test has two halves.
  * While a transcript write is mid-flight, its authority row still admits
@@ -129,6 +129,7 @@ async function seedLiveThread(
 	runId: string,
 ): Promise<void> {
 	const written = await upsertThreadTurn({
+		actorUserId: ACTOR,
 		target,
 		threadId,
 		runId,
@@ -407,6 +408,7 @@ describe("thread authority lock strength", () => {
 			__setAppDbForTests(contenders.appDb);
 			const turn = (streamId: string, messages: UIMessage[]) =>
 				upsertThreadTurn({
+					actorUserId: ACTOR,
 					target,
 					threadId,
 					runId,
@@ -482,6 +484,7 @@ describe("thread authority lock strength", () => {
 						),
 					() =>
 						upsertThreadTurn({
+							actorUserId: ACTOR,
 							target,
 							threadId,
 							runId,
@@ -562,6 +565,7 @@ describe("thread authority lock strength", () => {
 
 				outcome = Promise.allSettled([
 					upsertThreadTurn({
+						actorUserId: ACTOR,
 						target,
 						threadId,
 						runId,

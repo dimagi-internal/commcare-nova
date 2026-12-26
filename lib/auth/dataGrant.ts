@@ -3,6 +3,7 @@ import type { AppDatabase } from "@/lib/db/pg";
 import { lockProjectMembershipGateShared } from "@/lib/db/projectMembershipGate";
 import { LookupError } from "@/lib/lookup/errors";
 import { lockOAuthGrantGate } from "./grantGate";
+import { actorMayImpersonate } from "./sessionAuthority";
 
 /** Identifiers from a verified request. No bearer, cookie, or plaintext HQ key
  * is retained by a bulk job. Expiry and permissions are checked for each page. */
@@ -27,15 +28,17 @@ export function dataAccessLost(): never {
 /** Lock the user that must still be active for this grant: `userId`, or for a
  * session the acting user. During admin impersonation Better Auth puts the
  * session on the TARGET user and records the acting admin in
- * `impersonatedBy` (`lib/auth-utils.ts::sessionUserIsActive`). The admin's
- * ban ends the grant, and a banned target an active admin is investigating
+ * `impersonatedBy` (`sessionAuthority.ts::sessionRowIsCurrent`). The admin's
+ * ban or demotion ends the grant, and a banned target an active admin is investigating
  * does not. Project membership stays the effective user's, which the caller
  * checks with `userId`. */
 async function lockActiveUser(
 	tx: Transaction<AppDatabase>,
 	userId: string,
+	impersonating = false,
 ): Promise<boolean> {
-	const user = await sql`SELECT 1 FROM auth_user WHERE id = ${userId} AND
+	const user = await sql`SELECT 1 FROM auth_user AS actor WHERE id = ${userId}
+		AND ${impersonating ? actorMayImpersonate() : sql`true`} AND
 		(banned IS DISTINCT FROM true OR "banExpires" < clock_timestamp()) FOR SHARE`.execute(
 		tx,
 	);
@@ -44,7 +47,9 @@ async function lockActiveUser(
 
 /** Immediate writes hold the verified credential but do not retain a grant
  * epoch. Both the session and its current acting account must survive the
- * consuming write.
+ * consuming write. Check the clock outside the materialized lock query.
+ * PostgreSQL can evaluate a WHERE clause before a FOR SHARE wait, and
+ * releasing an unchanged row does not cause that test to run again.
  *
  * The shared membership gate comes first, before any grant row, so no
  * transaction holds a grant row while it waits for the gate: accepting an
@@ -68,23 +73,26 @@ export async function lockCurrentProjectGrant(
 		const peeked = read.rows[0];
 		if (peeked === undefined) return null;
 		const actor = peeked.actor ?? userId;
-		if (!(await lockActiveUser(tx, actor))) return null;
-		const session =
-			await sql`SELECT 1 FROM auth_session WHERE id=${grant.sessionId}
-			AND "userId"=${userId} AND "impersonatedBy" IS NOT DISTINCT FROM ${peeked.actor}
-			AND "expiresAt" > clock_timestamp() FOR SHARE`.execute(tx);
+		if (!(await lockActiveUser(tx, actor, peeked.actor !== null))) return null;
+		const session = await sql`WITH locked AS MATERIALIZED (
+				SELECT "expiresAt" FROM auth_session WHERE id=${grant.sessionId}
+				AND "userId"=${userId} AND "impersonatedBy" IS NOT DISTINCT FROM ${peeked.actor}
+				FOR SHARE
+			) SELECT 1 FROM locked WHERE "expiresAt" > clock_timestamp()`.execute(tx);
 		if (session.rows.length !== 1) return null;
 		return ["session", grant.sessionId];
 	}
 	if (!(await lockActiveUser(tx, userId))) return null;
 	const scopes = JSON.stringify(requiredScopes);
 	if (grant.kind === "api-key") {
-		const key =
-			await sql`SELECT 1 FROM auth_apikey WHERE id=${grant.keyId} AND "referenceId"=${userId}
-			AND enabled IS DISTINCT FROM false AND ("expiresAt" IS NULL OR "expiresAt" > clock_timestamp())
-			AND CASE WHEN permissions IS JSON OBJECT THEN (permissions::jsonb->'scope') @> ${scopes}::jsonb ELSE false END FOR SHARE`.execute(
-				tx,
-			);
+		const key = await sql`WITH locked AS MATERIALIZED (
+				SELECT "expiresAt" FROM auth_apikey WHERE id=${grant.keyId} AND "referenceId"=${userId}
+				AND enabled IS DISTINCT FROM false
+				AND CASE WHEN permissions IS JSON OBJECT THEN (permissions::jsonb->'scope') @> ${scopes}::jsonb ELSE false END
+				FOR SHARE
+			) SELECT 1 FROM locked WHERE "expiresAt" IS NULL OR "expiresAt" > clock_timestamp()`.execute(
+			tx,
+		);
 		if (!key.rows.length) return null;
 		return ["api-key", grant.keyId];
 	}
@@ -97,20 +105,22 @@ export async function lockCurrentProjectGrant(
 		tx,
 	);
 	if (consent.rows.length !== 1) return null;
-	const watermark = await sql<{
-		revoked: Date;
-		active: boolean;
-	}>`SELECT "revokedAt" AS revoked,
-		("revokedAt" < to_timestamp(${grant.issuedAt})) AS active FROM auth_oauth_grant_revocation
-		WHERE "userId"=${userId} AND "clientId"=${grant.clientId} FOR SHARE`.execute(
+	// The watermark is optional. Take its lock before the final clock
+	// check even when the consent row itself was immediately available.
+	const watermark = await sql<{ revoked: Date | null }>`
+		WITH locked AS MATERIALIZED (
+			SELECT (SELECT "revokedAt" FROM auth_oauth_grant_revocation
+				WHERE "userId"=${userId} AND "clientId"=${grant.clientId} FOR SHARE) AS revoked
+		) SELECT revoked FROM locked WHERE to_timestamp(${grant.expiresAt}) > clock_timestamp()
+			AND (revoked IS NULL OR revoked < to_timestamp(${grant.issuedAt}))`.execute(
 		tx,
 	);
-	if (watermark.rows[0] && !watermark.rows[0].active) return null;
+	if (!watermark.rows.length) return null;
 	return [
 		"oauth",
 		grant.clientId,
 		consent.rows[0].id,
-		watermark.rows[0]?.revoked.toISOString() ?? "",
+		watermark.rows[0].revoked?.toISOString() ?? "",
 	];
 }
 

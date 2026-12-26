@@ -58,16 +58,19 @@
 
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import {
+	authorizeStreamReplay,
+	streamSessionIsCurrent,
+} from "@/lib/auth/streamSession";
 import { requireSession } from "@/lib/auth-utils";
 import { PRIVATE_HOLDER_NONCE_CHUNK_TYPE } from "@/lib/chat/privateHolderNonce";
 import { CHAT_STREAM_HEADERS } from "@/lib/chat/streamHeaders";
-import { isUserActive } from "@/lib/db/api-keys";
 import { AppAccessError } from "@/lib/db/appAccess";
 import { createCoalescedStreamPump } from "@/lib/db/coalescedStreamPump";
 import {
 	generationTargetHeldLive,
 	resolveGenerationTargetScope,
+	resolveGenerationTargetScopeInTransaction,
 } from "@/lib/db/generationTargetScope";
 import type { GenerationTarget } from "@/lib/db/generationTargets";
 import {
@@ -133,76 +136,62 @@ export async function GET(
 	req: Request,
 	{ params }: { params: Promise<{ streamId: string }> },
 ) {
-	let session: Session;
-	let streamId: string;
-	let target: GenerationTarget;
-	let userId: string;
-	let cursor: number;
-	let tailHeader: string | undefined;
 	try {
-		session = await requireSession(req);
-		({ streamId } = await params);
-		userId = session.user.id;
+		const session = await requireSession(req);
+		const { streamId: locator } = await params;
+		const userId = session.user.id;
+		// The path can be a stream id (broken POST) or a thread id (page
+		// refresh). Resolve only the target before checking membership. Never
+		// follow a thread's active pointer without authorizing its own target.
+		const meta = await streamChunkMeta(locator);
+		const thread = meta ? null : await resolveThreadStream(locator);
+		const target = meta?.target ?? thread?.target;
+		if (!target) throw new AppAccessError("not_found");
 
-		/* Resolve the path id: a stream id first (the hot path, a broken POST
-		 * reconnecting), then a thread id (the cold page-refresh resume). The
-		 * owning generation target — an app, or a pre-app design session — is
-		 * the auth anchor either way (one shared resolver, opaque denials). An
-		 * id that is neither, or one the caller may not see: is 404 (the
-		 * IDOR-safe posture; a pruned stream is indistinguishable from a
-		 * foreign one on purpose). */
-		const meta = await streamChunkMeta(streamId);
-		if (meta) {
-			target = meta.target;
-			await resolveGenerationTargetScope(target, userId, "view");
-		} else {
-			const thread = await resolveThreadStream(streamId);
-			if (!thread) throw new ApiError("Stream not found", 404);
-			target = thread.target;
-			await resolveGenerationTargetScope(target, userId, "view");
-			if (!thread.activeStreamId) {
-				/* Nothing in flight on this thread. Answer a bare, well-formed
-				 * finish: the transport ERRORS on any non-OK response (it has no
-				 * null arm on this class), so "nothing to resume" must be a
-				 * 200 that terminates on its first chunk. */
-				return finishOnlyResponse();
+		const replay = await authorizeStreamReplay(session, async (tx) => {
+			const { projectId } = await resolveGenerationTargetScopeInTransaction(
+				tx,
+				target,
+				userId,
+				"view",
+			);
+			const streamId = thread ? thread.activeStreamId : locator;
+			if (!streamId) return null;
+			if (thread) {
+				// No first chunk yet is valid. A different owner is never valid.
+				const owner = await streamChunkMeta(streamId, tx);
+				if (
+					owner &&
+					(owner.target.kind === "app"
+						? target.kind !== "app" || target.appId !== owner.target.appId
+						: target.kind !== "design-session" ||
+							target.designSessionId !== owner.target.designSessionId)
+				)
+					throw new AppAccessError("not_found");
 			}
-			/* Serve the LIVE stream under the thread's name: the client's
-			 * cursor math (`startIndex` = chunks received on this GET chain)
-			 * applies to that stream verbatim. */
-			streamId = thread.activeStreamId;
-		}
 
-		const startIndex = parseStartIndex(req);
-		if (startIndex < 0) {
-			/* Resolve a from-the-end cursor against the current extent, and tell
-			 * the transport the absolute tail so its retries use absolute
-			 * positions (`x-workflow-stream-tail-index` = last chunk's index).
-			 * Nova's own client never sends a negative cursor — its cold resume
-			 * replays from 0 and windows CLIENT-side (see the module doc) — so
-			 * this arm only serves the transport's stock contract. */
-			const tail = await streamChunkTail(streamId);
-			const total = tail?.total ?? 0;
-			cursor = Math.max(0, total + startIndex);
-			tailHeader = String(total - 1);
-		} else {
-			cursor = startIndex;
-		}
+			const startIndex = parseStartIndex(req);
+			let cursor = startIndex;
+			let tailHeader: string | undefined;
+			if (startIndex < 0) {
+				// The stock transport turns a negative cursor into an absolute
+				// position for retries using the last chunk's index.
+				const tail = await streamChunkTail(target, streamId, tx);
+				const total = tail?.total ?? 0;
+				cursor = Math.max(0, total + startIndex);
+				tailHeader = String(total - 1);
+			}
+			return { streamId, projectId, cursor, tailHeader };
+		});
+		// An idle thread still requires a live session. The transport treats
+		// a bare finish as a successful, zero-content resume.
+		if (!replay) return finishOnlyResponse();
+		return openStream({ session, req, target, userId, ...replay });
 	} catch (err) {
 		return handleApiError(
 			err instanceof Error ? err : new ApiError("Failed to open stream", 500),
 		);
 	}
-
-	return openStream({
-		session,
-		req,
-		streamId,
-		target,
-		userId,
-		cursor,
-		tailHeader,
-	});
 }
 
 /**
@@ -235,6 +224,7 @@ function openStream(args: {
 	req: Request;
 	streamId: string;
 	target: GenerationTarget;
+	projectId: string;
 	userId: string;
 	cursor: number;
 	tailHeader: string | undefined;
@@ -317,7 +307,7 @@ function openStream(args: {
 			 * been consumed. */
 			async function deliverSince(): Promise<void> {
 				if (closed) return;
-				const read = await readStreamChunksFrom(streamId, cursor);
+				const read = await readStreamChunksFrom(target, streamId, cursor);
 				if (closed) return;
 				/* The durable log holds only a count-preserving marker for the
 				 * holder capability. Resolve it once, before sending any part of this
@@ -414,17 +404,15 @@ function openStream(args: {
 					}
 
 					try {
-						if (!(await isUserActive(userId))) {
+						const latest = await resolveGenerationTargetScope(
+							target,
+							userId,
+							"view",
+						);
+						if (latest.projectId !== args.projectId) {
 							teardown();
 							return;
 						}
-					} catch {
-						return; // transient: leave the stream open, re-check next tick
-					}
-					if (closed) return;
-
-					try {
-						await resolveGenerationTargetScope(target, userId, "view");
 					} catch (err) {
 						if (err instanceof AppAccessError) teardown();
 						return; // non-access throw: transient, re-check next tick

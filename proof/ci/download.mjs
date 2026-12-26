@@ -2,7 +2,11 @@
 // listing, which can fill with checkpoints before subsequent lanes finish.
 import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { findArtifact } from "./artifacts.mjs";
+import {
+	ArtifactServiceError,
+	downloadVerified,
+	findArtifact,
+} from "./artifacts.mjs";
 
 export async function downloadNamed(
 	service,
@@ -28,21 +32,17 @@ export async function downloadNamed(
 				}
 				const staging = await mkdtemp(join(directory, ".download-"));
 				try {
-					const { digestMismatch } = await service.downloadArtifact(
-						artifact.id,
-						{
-							path: staging,
-							expectedHash: artifact.digest,
-						},
-					);
-					if (digestMismatch)
-						throw new Error(`Artifact ${name} failed digest validation.`);
+					await downloadVerified(service, artifact, { path: staging });
 					await rename(staging, join(directory, name));
 					downloaded++;
 				} catch (error) {
-					throw new Error(`Could not download proof artifact ${name}.`, {
-						cause: error,
-					});
+					// Node can abbreviate nested causes when logging the AggregateError.
+					// Keep the validation failure visible alongside the artifact name.
+					const message =
+						error instanceof ArtifactServiceError
+							? error.message
+							: `Could not download proof artifact ${name}.`;
+					throw new Error(message, { cause: error });
 				} finally {
 					await rm(staging, { recursive: true, force: true });
 				}

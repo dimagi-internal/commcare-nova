@@ -24,6 +24,7 @@ import { threadMessagesSql } from "@/lib/db/threadTranscript";
 import Fuse from "fuse.js";
 import {
 	type ExpressionBuilder,
+	type Kysely,
 	type RawBuilder,
 	type Selectable,
 	sql,
@@ -91,8 +92,8 @@ import {
 } from "./appPagination";
 import {
 	admitExactMediaReferences,
+	assertActiveAppProject,
 	assertAppCapabilityInTransaction,
-	assertExpectedAppProject,
 	assertProjectCapabilityInTransaction,
 	blueprintMediaRequirements,
 	type CanonicalCommitKernelOptions,
@@ -114,6 +115,7 @@ import {
 	writeCommittedBatch,
 } from "./canonicalCommitKernel";
 import {
+	AppUnavailableError,
 	BlueprintCommitRejectedError,
 	CommitReauthError,
 	mutationTargetsInvalid,
@@ -144,10 +146,14 @@ import {
 } from "./lookupReferenceEdges";
 import {
 	deleteMediaReferenceEdges,
+	getAssetsInTransaction,
 	insertMediaReferenceEdges,
+	insertReadyAssetsInTransaction,
 	lockAndValidateMediaReferences,
 	type MediaAssetRecord,
 	MediaReferenceProjectionError,
+	type ReadyAssetInsert,
+	validateMediaReferenceRows,
 } from "./mediaAssets";
 import {
 	deleteMediaAssetMetadataInTransaction,
@@ -286,8 +292,7 @@ export async function deleteMediaAssetForChatRun(args: {
 }): Promise<MediaAssetRecord | false> {
 	return await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, args.appId);
-		if (!fresh) throw new CommitReauthError("App not found.");
-		assertExpectedAppProject(fresh, args.expectedProjectId);
+		assertActiveAppProject(fresh, args.expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -584,13 +589,8 @@ async function commitPreparedSyntheticBatch(
 	if (!fresh) {
 		throw new Error("[appendSyntheticBatch] app row is unavailable");
 	}
-	const latch = await tx
-		.selectFrom("app_changes")
-		.select("seq")
-		.where("app_id", "=", args.appId)
-		.where("batch_id", "=", batchId)
-		.executeTakeFirst();
 	if (args.authority.kind === "user") {
+		if (fresh.deleted_at !== null) throw new AppUnavailableError();
 		await assertProjectCapabilityInTransaction(
 			tx,
 			args.authority.actorUserId,
@@ -599,6 +599,12 @@ async function commitPreparedSyntheticBatch(
 			"You no longer have edit access to this app's Project.",
 		);
 	}
+	const latch = await tx
+		.selectFrom("app_changes")
+		.select("seq")
+		.where("app_id", "=", args.appId)
+		.where("batch_id", "=", batchId)
+		.executeTakeFirst();
 	if (latch) {
 		return {
 			kind: "deduped",
@@ -753,9 +759,20 @@ interface ProjectMoveCoreArgs {
 	readonly actorUserId: string;
 }
 
-interface ProjectMoveCommitArgs extends ProjectMoveCoreArgs {
+/** A mapping to pre-existing files needs no publication. During staging,
+ * both Project media gates span byte storage and the move transaction. */
+export interface ProjectMoveMedia {
 	readonly assetIdMap: ReadonlyMap<MediaAssetId, MediaAssetId>;
+	readonly stagedMedia?: {
+		readonly lockedDb: Kysely<AppDatabase>;
+		readonly newCopies: ReadonlyMap<
+			MediaAssetId,
+			{ readonly contentHash: string; readonly gcsObjectKey: string }
+		>;
+	};
 }
+
+type ProjectMoveCommitArgs = ProjectMoveCoreArgs & ProjectMoveMedia;
 
 /**
  * The move transaction's in-lock governance check, with each denial arm named
@@ -1081,13 +1098,24 @@ export async function commitAppProjectMove(
 	args: Omit<ProjectMoveCommitArgs, "appId">,
 ): Promise<CommitMoveResult> {
 	const batchId = crypto.randomUUID();
-	return withAppTx(async (tx) => {
-		return commitAppProjectMoveInTransaction(
-			tx,
-			{ ...args, appId },
-			{ batchId },
+	try {
+		return await withAppTx(
+			(tx) =>
+				commitAppProjectMoveInTransaction(tx, { ...args, appId }, { batchId }),
+			{ lockedDb: args.stagedMedia?.lockedDb },
 		);
-	});
+	} catch (error) {
+		// A destination deduplication winner may have been deleted during
+		// staging. Roll back any new rows before telling the caller to retry.
+		if (!(error instanceof MediaReferenceProjectionError)) throw error;
+		const sourceId = [...args.assetIdMap].find(
+			([, destinationId]) => destinationId === error.assetId,
+		)?.[0];
+		return {
+			kind: "media_stale",
+			missing: sourceId ? [sourceId] : [...args.assetIdMap.keys()],
+		};
+	}
 }
 
 /**
@@ -1196,6 +1224,15 @@ export async function commitAppProjectMoveInTransaction(
 	const staleSources = new Set(
 		freshClosure.filter((assetId) => !args.assetIdMap.has(assetId)),
 	);
+	if (args.stagedMedia && freshClosure.length !== args.assetIdMap.size) {
+		// A file detached while the move was copying must never be shared.
+		// Restage from the new document, including any duplicate hash whose
+		// surviving carrier now supplies a different file name.
+		const live = new Set(freshClosure);
+		for (const id of args.assetIdMap.keys()) {
+			if (!live.has(id)) staleSources.add(id);
+		}
+	}
 	if (staleSources.size > 0) {
 		return { kind: "media_stale", missing: [...staleSources].sort() };
 	}
@@ -1240,25 +1277,49 @@ export async function commitAppProjectMoveInTransaction(
 	const blueprintDestinationRequirements = blueprintMediaRequirements(
 		verdict.nextDoc,
 	);
-	const destinationRequirements = blueprintDestinationRequirements;
-	try {
-		await lockAndValidateMediaReferences(
-			tx,
-			args.toProjectId,
-			destinationRequirements,
+	if (args.stagedMedia) {
+		const sources = await getAssetsInTransaction(tx, freshClosure);
+		validateMediaReferenceRows(
+			args.expectedFromProjectId,
+			blueprintMediaRequirements(previousDoc),
+			sources,
 		);
-	} catch (error) {
-		if (error instanceof MediaReferenceProjectionError) {
-			const missingSource = [...args.assetIdMap].find(
-				([, destinationId]) => destinationId === error.assetId,
-			)?.[0];
-			return {
-				kind: "media_stale",
-				missing: missingSource ? [missingSource] : freshClosure,
-			};
+		const pending = new Map(args.stagedMedia.newCopies);
+		const inserts: ReadyAssetInsert[] = [];
+		for (const [sourceId, destinationId] of args.assetIdMap) {
+			const copy = pending.get(destinationId);
+			if (!copy) continue;
+			const source = sources.get(sourceId);
+			if (!source || source.contentHash !== copy.contentHash) {
+				throw new BlueprintCommitRejectedError(
+					"A file changed while Nova was moving the app. You can try again.",
+				);
+			}
+			inserts.push({
+				assetId: destinationId,
+				owner: args.actorUserId,
+				project_id: args.toProjectId,
+				contentHash: source.contentHash,
+				mimeType: source.mimeType,
+				kind: source.kind,
+				extension: source.extension,
+				sizeBytes: source.sizeBytes,
+				gcsObjectKey: copy.gcsObjectKey,
+				originalFilename: source.originalFilename,
+				displayName: source.displayName,
+				dimensions: source.dimensions,
+				durationMs: source.durationMs,
+				mediaFormat: source.mediaFormat,
+			});
+			pending.delete(destinationId);
 		}
-		throw error;
+		await insertReadyAssetsInTransaction(tx, inserts);
 	}
+	await lockAndValidateMediaReferences(
+		tx,
+		args.toProjectId,
+		blueprintDestinationRequirements,
+	);
 	await deleteMediaReferenceEdges(tx, args.appId);
 	await replaceLookupReferenceEdges(tx, {
 		appId: args.appId,
@@ -1501,12 +1562,7 @@ export async function claimAndReserveRun(
 			 * (`actorGenerationGate.ts`). */
 			await lockActorGenerationGate(tx, actorUserId);
 			const fresh = await lockAppRow(tx, appId);
-			if (!fresh) {
-				throw new Error(
-					`[claimAndReserveRun] app row missing for appId=${appId}`,
-				);
-			}
-			assertExpectedAppProject(fresh, expectedProjectId);
+			assertActiveAppProject(fresh, expectedProjectId);
 			await assertAppCapabilityInTransaction(
 				tx,
 				fresh,
@@ -1640,12 +1696,7 @@ export async function reserveForNewBuild(
 		/* Lifecycle lock order: actor gate first (see `claimAndReserveRun`). */
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) {
-			throw new Error(
-				`[reserveForNewBuild] app row missing for appId=${appId}`,
-			);
-		}
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -1805,7 +1856,7 @@ export async function refreshEditLease(
 ): Promise<void> {
 	await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) return;
+		if (!fresh || fresh.deleted_at !== null) return;
 		const lease = runLeaseState(leaseView(fresh));
 		const expectedHolder = { mode: "edit", runId, nonce: holderNonce } as const;
 		if (!exactRunHolderMatches(lease.holderIdentity, expectedHolder)) {
@@ -1835,7 +1886,7 @@ export async function refreshBuildLiveness(
 ): Promise<void> {
 	await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) return;
+		if (!fresh || fresh.deleted_at !== null) return;
 		const lease = runLeaseState(leaseView(fresh));
 		const expectedHolder = {
 			mode: "build",
@@ -2002,7 +2053,7 @@ export async function reacquireLease(
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
 		if (!fresh) return { outcome: "released" };
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -2223,7 +2274,7 @@ export async function setAwaitingInput(
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
 		if (!fresh) return "released";
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,

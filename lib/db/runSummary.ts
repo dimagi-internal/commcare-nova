@@ -95,8 +95,7 @@ export interface MonthlyUsageTotals {
 	readonly costEstimate: number;
 }
 
-/** The one `usage_months` UPSERT — shared by the summary transaction and the
- * standalone fallback so the two accrual paths cannot drift. */
+/** The one `usage_months` UPSERT shared by chat and standalone calls. */
 function insertMonthlyUsage(
 	db: Pick<Kysely<AppDatabase>, "insertInto">,
 	billing: RunSummaryBillingTarget,
@@ -126,8 +125,8 @@ function insertMonthlyUsage(
 }
 
 /**
- * Best-effort monthly accrual OUTSIDE the summary transaction — the fallback
- * for a failed `writeRunSummaryWithDurableContributions`. The monthly dollar
+ * Monthly accrual OUTSIDE the summary transaction for standalone calls and
+ * the fallback for a failed `writeRunSummaryWithDurableContributions`. The monthly dollar
  * backstop must always see real spend (retry spam included), so the caller
  * re-accrues the run's PROCESS-LOCAL portion here when the transaction
  * failed: that portion is never re-offered by recovery, while the failed
@@ -145,7 +144,7 @@ export async function accrueMonthlyUsageBestEffort(
 		await insertMonthlyUsage(db, billing, totals);
 		return true;
 	} catch (err) {
-		log.error("[accrueMonthlyUsage] monthly accrual fallback failed", err, {
+		log.error("[accrueMonthlyUsage] monthly accrual failed", err, {
 			userId: billing.userId,
 			period: billing.period,
 		});

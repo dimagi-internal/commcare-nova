@@ -11,11 +11,17 @@ import {
 	sourceAdmissionRejectionSchema,
 } from "@/lib/chat/sourceAdmission";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
+import { COST_BACKSTOP_USD, CREDITS_PER_BUILD } from "@/lib/db/creditPolicy";
+import { refundStaleDesignSessionRun } from "@/lib/db/credits";
+import { claimAndReserveDesignSessionRun } from "@/lib/db/designSessions";
 import { insertReadyAsset } from "@/lib/db/mediaAssets";
 import { getCurrentPeriod } from "@/lib/db/period";
-import { loadThread } from "@/lib/db/threads";
+import { loadThread, upsertThreadTurn } from "@/lib/db/threads";
+import { estimateCost, getMonthlyUsage } from "@/lib/db/usage";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
+import { MODEL_ROLES } from "@/lib/models";
 import { ChatResponsesPeer } from "./chatResponsesPeer";
+import { materializeDesignFixture } from "./materializeDesignFixture";
 
 const {
 	resolveOpenAIKey,
@@ -228,6 +234,103 @@ it.each(["build", "edit"] as const)(
 			expect(
 				await h.db().selectFrom("threads").select("thread_id").execute(),
 			).toEqual([{ thread_id: THREAD }]);
+		});
+	},
+);
+
+it.each(["editor", "viewer"] as const)(
+	"rechecks %s access when another restart saves the app during file admission",
+	async (role) => {
+		await prepareSource();
+		await withPeer(async (peer) => {
+			finalText(peer);
+			const first = await POST(
+				request([{ ...message, id: "opening", metadata: undefined }]),
+			);
+			await first.text();
+			expect(first.status).toBe(200);
+		});
+		const session = await h
+			.db()
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("owner_user_id", "=", USER)
+			.returning(["id", "proposed_app_id", "run_id", "run_holder_nonce"])
+			.executeTakeFirstOrThrow();
+		const { id: designSessionId, proposed_app_id: appId } = session;
+		if (!appId || !session.run_id || !session.run_holder_nonce)
+			throw new Error("Expected a paused design");
+		expect(
+			await refundStaleDesignSessionRun(designSessionId, {
+				mode: "build",
+				runId: session.run_id,
+				nonce: session.run_holder_nonce,
+			}),
+		).toBe("reaped");
+		const target = { kind: "design-session" as const, designSessionId };
+		const retired = await loadThread(target, THREAD, USER);
+		if (retired?.expired_build_pause?.kind !== "message")
+			throw new Error("Expected an expired message checkpoint");
+		const history = retired.messages as NovaUIMessage[];
+		const winner: NovaUIMessage = {
+			id: "winning-tab",
+			role: "user",
+			parts: [{ type: "text", text: "The nurses collect visits." }],
+		};
+		// Commit the other tab's claim and first save between the route's
+		// original authorization and its attempt to claim the same design.
+		readTextObject.mockImplementationOnce(async () => {
+			const runId = "winner";
+			const { holderNonce } = await claimAndReserveDesignSessionRun(
+				designSessionId,
+				runId,
+				USER,
+				CREDITS_PER_BUILD,
+				PROJECT,
+			);
+			const claim = { actorUserId: USER, runId, holderNonce };
+			await upsertThreadTurn({
+				...claim,
+				target,
+				expectedProjectId: PROJECT,
+				threadId: THREAD,
+				threadType: "build",
+				streamId: "winning-stream",
+				messages: [...history, winner],
+				clearInputRound: true,
+			});
+			await materializeDesignFixture({
+				...claim,
+				designSessionId,
+				appId,
+				projectId: PROJECT,
+			});
+			await h.seedProjectMember(USER, PROJECT, role);
+			return "Visit workflow";
+		});
+		const response = await POST(
+			request([...history, message], {
+				designSessionId,
+				expiredBuildPauseId: retired.expired_build_pause.id,
+			}),
+		);
+		const body = await response.json();
+		if (role === "viewer") {
+			expect(response.status).toBe(404);
+			expect(body).toEqual({ error: "App not found", type: "not_found" });
+		} else {
+			expect(response.status).toBe(409);
+			expect(body).toEqual({
+				code: "input_round_stale",
+				threadId: THREAD,
+				inputRound: null,
+				activeStreamId: "winning-stream",
+			});
+		}
+		expect(await consumed()).toBe(CREDITS_PER_BUILD);
+		expect(await loadThread(target, THREAD, USER)).toMatchObject({
+			active_stream_id: "winning-stream",
+			messages: [...history, winner],
 		});
 	},
 );
@@ -523,8 +626,31 @@ it("checks every new message and refuses missing, foreign and mismatched referen
 	});
 });
 
-it("explicit preparation rebuilds a missing ready extract before the same rejected message can run", async () => {
-	await prepareSource();
+function startPreparation() {
+	return prepareDocument(
+		new NextRequest(`http://localhost/api/media/${ASSET}/extract`, {
+			method: "POST",
+		}),
+		{ params: Promise.resolve({ assetId: ASSET }) },
+	);
+}
+
+const sourceBytes = Buffer.from("Collect visit date and outcome");
+const validExtraction = JSON.stringify({
+	title: "Visit requirements",
+	summary: "Collect visit data",
+	extract: sourceBytes.toString(),
+});
+// The local Responses peer reports ten input and five output tokens.
+const extractionCost = estimateCost(
+	MODEL_ROLES.documentExtractor.modelId,
+	10,
+	5,
+);
+
+async function withPreparationPeer(
+	run: (peer: ChatResponsesPeer) => Promise<void>,
+) {
 	const objects = new Map<string, string>();
 	readTextObject.mockImplementation(
 		async (key: string) => objects.get(key) ?? null,
@@ -532,43 +658,208 @@ it("explicit preparation rebuilds a missing ready extract before the same reject
 	writeTextObject.mockImplementation(async (key: string, text: string) => {
 		objects.set(key, text);
 	});
-	downloadAssetBytes.mockResolvedValue(
-		Buffer.from("Collect visit date and outcome"),
-	);
+	downloadAssetBytes.mockResolvedValueOnce(sourceBytes);
 	vi.stubEnv("OPENAI_API_KEY", "local-only");
 	try {
-		await withPeer(async (peer) => {
-			const rejected = await POST(request([message]));
-			expect(rejected.status).toBe(409);
-			await rejected.json();
-			expect(peer.requests).toHaveLength(0);
-			expect(await consumed()).toBe(0);
-			const extraction = peer.response();
-			extraction.text(
-				JSON.stringify({
-					title: "Visit requirements",
-					summary: "Collect visit data",
-					extract: "Collect visit date and outcome",
-				}),
-			);
-			extraction.finish();
-			const prepared = await prepareDocument(
-				new NextRequest(`http://localhost/api/media/${ASSET}/extract`, {
-					method: "POST",
-				}),
-				{ params: Promise.resolve({ assetId: ASSET }) },
-			);
-			expect(prepared.status).toBe(200);
-			expect(await prepared.text()).toContain('"status":"ready"');
-			expect(writeTextObject).toHaveBeenCalledOnce();
-			expect(peer.requests).toHaveLength(1);
-			finalText(peer);
-			const accepted = await POST(request([message]));
-			expect(accepted.status).toBe(200);
-			expect(await accepted.text()).toContain("Please confirm");
-			expect(peer.requests).toHaveLength(2);
-		});
+		await withPeer(run);
 	} finally {
 		vi.unstubAllEnvs();
 	}
+}
+
+it("explicit preparation rebuilds a missing ready extract before the same rejected message can run", async () => {
+	await prepareSource();
+	await withPreparationPeer(async (peer) => {
+		const rejected = await POST(request([message]));
+		expect(rejected.status).toBe(409);
+		await rejected.json();
+		expect(peer.requests).toHaveLength(0);
+		expect(await consumed()).toBe(0);
+		const extraction = peer.response();
+		extraction.text(validExtraction);
+		extraction.finish();
+		const prepared = await startPreparation();
+		expect(await prepared.text()).toContain('"status":"ready"');
+		expect(prepared.status).toBe(200);
+		const cached = await startPreparation();
+		expect(await cached.text()).toContain('"status":"ready"');
+		expect(writeTextObject).toHaveBeenCalledOnce();
+		expect(peer.requests).toHaveLength(1);
+		expect(await getMonthlyUsage(USER)).toMatchObject({
+			input_tokens: 10,
+			output_tokens: 5,
+			request_count: 1,
+			cost_estimate: extractionCost,
+		});
+		expect(await consumed()).toBe(0);
+		finalText(peer);
+		const accepted = await POST(request([message]));
+		expect(accepted.status).toBe(200);
+		expect(await accepted.text()).toContain("Please confirm");
+		expect(peer.requests).toHaveLength(2);
+		expect(await getMonthlyUsage(USER)).toMatchObject({
+			input_tokens: 20,
+			output_tokens: 10,
+			request_count: 2,
+		});
+	});
+});
+
+it("counts each billed retry against the requesting editor's cap even if no extract is published", async () => {
+	const editor = "preparing-editor";
+	await h.seedProjectMember(editor, PROJECT, "editor");
+	requireSession.mockResolvedValue({ user: { id: editor } });
+	const period = getCurrentPeriod();
+	const previous = COST_BACKSTOP_USD - 2.5 * extractionCost;
+	await h
+		.db()
+		.insertInto("usage_months")
+		.values({
+			user_id: editor,
+			period,
+			request_count: 1,
+			input_tokens: 100,
+			output_tokens: 50,
+			cost_estimate: previous,
+			updated_at: new Date(),
+		})
+		.execute();
+	await withPreparationPeer(async (peer) => {
+		downloadAssetBytes
+			.mockResolvedValueOnce(sourceBytes)
+			.mockResolvedValueOnce(sourceBytes);
+		// The provider can report usage even when the stream throws, its
+		// completed output is unusable, or the storage write fails later.
+		const failed = peer.response();
+		failed.text('{"title":"Partial"');
+		failed.fail("Could not finish");
+		const malformed = peer.response();
+		malformed.text('{"title":"Only the title"}');
+		malformed.finish();
+		const complete = peer.response();
+		complete.text(validExtraction);
+		complete.finish();
+		writeTextObject.mockRejectedValueOnce(new Error("Storage unavailable"));
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			const response = await startPreparation();
+			expect(await response.text()).toContain('"status":"failed"');
+			const usage = await getMonthlyUsage(editor, period);
+			expect(usage).toMatchObject({
+				input_tokens: 100 + 10 * attempt,
+				output_tokens: 50 + 5 * attempt,
+				request_count: 1 + attempt,
+			});
+			expect(usage?.cost_estimate).toBeCloseTo(
+				previous + extractionCost * attempt,
+				10,
+			);
+		}
+		const refused = await startPreparation();
+		await refused.text();
+		expect(refused.status).toBe(429);
+		expect(peer.requests).toHaveLength(3);
+		expect(writeTextObject).toHaveBeenCalledOnce();
+		expect(await getMonthlyUsage(USER)).toBeNull();
+		expect(await h.readConsumed(editor, period)).toBeUndefined();
+		expect(await consumed()).toBe(0);
+	});
+});
+
+it("reuses a result published after a concurrent cache miss and bills only the winner's admission month", async () => {
+	const editor = "late-editor";
+	await h.seedProjectMember(editor, PROJECT, "editor");
+	await withPreparationPeer(async (peer) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			vi.setSystemTime(new Date(2026, 5, 30, 23, 59, 59));
+			const admission = getCurrentPeriod();
+			const missed = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<null>();
+			readTextObject.mockImplementationOnce(() => {
+				missed.resolve();
+				return resume.promise;
+			});
+			const late = (await startPreparation()).text();
+			try {
+				await Promise.race([
+					missed.promise,
+					late.then(() => {
+						throw new Error("Preparation ended before reading the cache");
+					}),
+				]);
+				requireSession.mockResolvedValueOnce({ user: { id: editor } });
+				const extraction = peer.response();
+				extraction.text(validExtraction);
+				const winning = await startPreparation();
+				vi.setSystemTime(new Date(2026, 6, 1, 0, 0, 1));
+				extraction.finish();
+				expect(await winning.text()).toContain('"status":"ready"');
+			} finally {
+				resume.resolve(null);
+				await late;
+			}
+			expect(await late).toContain('"status":"ready"');
+			expect(peer.requests).toHaveLength(1);
+			expect(downloadAssetBytes).toHaveBeenCalledOnce();
+			expect(await getMonthlyUsage(editor, admission)).toMatchObject({
+				request_count: 1,
+				cost_estimate: extractionCost,
+			});
+			expect(await getMonthlyUsage(editor)).toBeNull();
+			expect(await getMonthlyUsage(USER, admission)).toBeNull();
+			expect(await getMonthlyUsage(USER)).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+it.each([
+	{ omitUsage: true },
+	{ outputTokens: -3 },
+	{ outputTokens: 0.5 },
+	{ outputTokens: 0 },
+])(
+	"keeps an extract unpublished without a valid receipt (%o)",
+	async (receipt) => {
+		await withPreparationPeer(async (peer) => {
+			const extraction = peer.response();
+			extraction.text(validExtraction);
+			extraction.finish(receipt);
+			const response = await startPreparation();
+			expect(await response.text()).toContain('"status":"failed"');
+			expect(peer.requests).toHaveLength(1);
+			expect(writeTextObject).not.toHaveBeenCalled();
+			// A reported input-only request is still billable, but no generated
+			// output can be accepted with a zero output count.
+			const recorded = await getMonthlyUsage(USER);
+			if ("outputTokens" in receipt && receipt.outputTokens === 0) {
+				expect(recorded).toMatchObject({
+					input_tokens: 10,
+					output_tokens: 0,
+					request_count: 1,
+				});
+			} else {
+				expect(recorded).toBeNull();
+			}
+		});
+	},
+);
+
+it("keeps a successful response unpublished if its usage write fails", async () => {
+	await h
+		.pool()
+		.query(
+			"ALTER TABLE usage_months ADD CONSTRAINT refused_write CHECK (false)",
+		);
+	await withPreparationPeer(async (peer) => {
+		const extraction = peer.response();
+		extraction.text(validExtraction);
+		extraction.finish();
+		const response = await startPreparation();
+		expect(await response.text()).toContain('"status":"failed"');
+		expect(peer.requests).toHaveLength(1);
+		expect(writeTextObject).not.toHaveBeenCalled();
+		expect(await getMonthlyUsage(USER)).toBeNull();
+	});
 });

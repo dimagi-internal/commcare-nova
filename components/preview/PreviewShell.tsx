@@ -102,6 +102,7 @@ import { useBuilderSessionApi } from "@/lib/session/provider";
 import { retireAttachmentEntry } from "./form/fields/attachment/attachmentClient";
 import { SubmittedActivitiesDialog } from "./SubmittedActivitiesDialog";
 import { HomeScreen } from "./screens/HomeScreen";
+import { MenuPlaybackScope } from "./screens/MenuLayout";
 import { PreviewDataRefusalScope } from "./shared/PreviewDataRefusal";
 
 function BuilderSurfaceLoading() {
@@ -255,7 +256,11 @@ export function PreviewShell() {
 			</section>
 		);
 	}
-	return <BuilderScreens />;
+	return (
+		<MenuPlaybackScope>
+			<BuilderScreens />
+		</MenuPlaybackScope>
+	);
 }
 
 function BuilderScreens() {

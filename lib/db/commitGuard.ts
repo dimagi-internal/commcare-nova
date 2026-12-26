@@ -157,6 +157,15 @@ export class CommitReauthError extends Error {
 	}
 }
 
+/** A missing or deleted app is terminal for an editor run. The builder
+ * returns its ordinary unavailable response, even on an in-flight save. */
+export class AppUnavailableError extends CommitReauthError {
+	constructor() {
+		super("App not found.");
+		this.name = "AppUnavailableError";
+	}
+}
+
 /**
  * A Project-move GOVERNANCE denial — the move transaction's in-lock membership
  * re-check refused (source role, destination role, or owner retention), each

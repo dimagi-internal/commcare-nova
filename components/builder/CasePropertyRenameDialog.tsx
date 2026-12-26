@@ -121,8 +121,6 @@ function preflightError(result: CasePropertyRenamePreflightResult): string {
 				result.messages[0] ??
 				"This rename no longer matches the app. Review it again."
 			);
-		case "forbidden":
-			return "You no longer have access to review this app.";
 		case "unauthenticated":
 			return "You're signed out. Reload the page, then try again.";
 		case "not-found":

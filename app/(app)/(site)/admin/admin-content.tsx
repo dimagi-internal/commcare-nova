@@ -9,27 +9,21 @@
  * the same `getAdminUsersWithStats()` call: splitting them would require either
  * duplicating the user fetch or restructuring the data layer.
  */
-import { connection } from "next/server";
-import { getAdminUsersWithStats } from "@/lib/db/admin";
+import { adminPageQueries } from "@/lib/db/admin";
 import { formatCurrency } from "@/lib/utils/format";
 import { StatCard } from "./stat-card";
 import { UserTable } from "./user-table";
 
 export async function AdminContent() {
-	/* Prevent execution during next build's static generation phase.
-	 * The admin layout already bails via connection() in getSession(), but
-	 * Next.js may still evaluate Suspense children independently, without
-	 * this guard, getAdminUsersWithStats() would attempt a Postgres read
-	 * in an environment with no database credentials (Docker build). */
-	await connection();
-	const { users, stats } = await getAdminUsersWithStats();
+	const queries = await adminPageQueries();
+	const { users, stats } = await queries.users();
 
 	return (
 		<div className="space-y-8">
 			<div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
 				<StatCard label="Total users" value={String(stats.totalUsers)} />
 				<StatCard
-					label="Generations"
+					label="Requests"
 					value={String(stats.totalGenerations)}
 					subtitle="this month"
 				/>
