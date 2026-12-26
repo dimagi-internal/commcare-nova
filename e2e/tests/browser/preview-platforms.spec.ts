@@ -1100,11 +1100,22 @@ const PREVIEW_PLATFORM_CHECKS: Readonly<
 		expect(retired).toEqual(
 			Array(3).fill({ paused: true, src: null, ready: 0 }),
 		);
+		// With no remaining source, resource selection ends at NETWORK_EMPTY.
+		// currentSrc can still name the last URL even with no playable data.
 		await expect
 			.poll(() =>
-				page.evaluate(() => window.__startedMedia.map((el) => el.currentSrc)),
+				page.evaluate(() =>
+					window.__startedMedia.map((el) => ({
+						empty: el.networkState === HTMLMediaElement.NETWORK_EMPTY,
+						buffered: el.buffered.length,
+						source: el.getAttribute("src"),
+						paused: el.paused,
+					})),
+				),
 			)
-			.toEqual(["", "", ""]);
+			.toEqual(
+				Array(3).fill({ empty: true, buffered: 0, source: null, paused: true }),
+			);
 	},
 	async "logo-android"(page) {
 		const run = await openScenario(page, "logo-android");
