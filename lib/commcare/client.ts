@@ -955,6 +955,7 @@ export async function importApp(
 			if (updateAppId !== undefined && expectedVersion !== undefined) {
 				const version = await readAppVersions(creds, domain, updateAppId, {
 					cancel: signal,
+					authorizeSend: requireSend,
 				});
 				if ("success" in version)
 					return { kind: "save-not-confirmed", counter: version };
@@ -1001,8 +1002,8 @@ export async function importApp(
 			});
 			await delay(wait, signal);
 			if (signal.aborted) break;
-			// A 429 precedes the view. Check again before even the next read.
-			await requireSend?.();
+			// Updates recheck on every counter GET. A create has no such read.
+			if (expectedVersion === undefined) await requireSend?.();
 			if (signal.aborted) break;
 		}
 
@@ -1477,7 +1478,10 @@ export async function readAppVersions(
 	creds: CommCareCredentials,
 	domain: string,
 	hqAppId: string,
-	options: { readonly cancel?: AbortSignal } = {},
+	options: {
+		readonly cancel?: AbortSignal;
+		readonly authorizeSend?: () => Promise<void>;
+	} = {},
 ): Promise<HqAppVersions | CommCareApiError> {
 	if (!isValidDomainSlug(domain) || !/^[\w-]+$/.test(hqAppId))
 		return { success: false, status: 400 };
@@ -1485,6 +1489,7 @@ export async function readAppVersions(
 	const result = await readHqJson(creds, url, "app versions", {
 		maxBytes: HQ_APP_VERSIONS_MAX_BYTES,
 		cancel: options.cancel,
+		authorizeSend: options.authorizeSend,
 	});
 	if ("success" in result) return result;
 	const data = result.data;

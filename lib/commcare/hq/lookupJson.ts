@@ -129,13 +129,19 @@ export async function checkHqLookupJsonWrite(
 	creds: CommCareCredentials,
 	domain: string,
 	cancel?: AbortSignal,
+	authorizeSend?: () => Promise<void>,
 ): Promise<"confirmed" | "denied" | "unavailable"> {
 	if (!isValidDomainSlug(domain)) return "unavailable";
 	const response = await readHqJson(
 		creds,
 		`${root(domain)}/device-log/v1/?limit=1&device_id=00000000000000000000000000000000`,
 		"lookup data permission",
-		{ maxBytes: HQ_LOOKUP_EDIT_PROBE_MAX_BYTES, deadlineMs: 10_000, cancel },
+		{
+			maxBytes: HQ_LOOKUP_EDIT_PROBE_MAX_BYTES,
+			deadlineMs: 10_000,
+			cancel,
+			authorizeSend,
+		},
 	);
 	if ("success" in response)
 		return !response.edgeRefusal &&

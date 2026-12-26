@@ -2294,7 +2294,7 @@ credential and is aimed at named people, which is not something a publish
 should do on the way past. So it folds no phase, leaves the deployment's
 states where it found them, and writes only the ledger.
 
-Before the username search (even with no levels to confirm), and at each
+Before every username search attempt (even with no levels to confirm), and at each
 worker write admission, Nova verifies the browser session or MCP bearer and
 the HQ connection that started the request. Creating an account and assigning
 its places are separate admissions. When either credential ends mid-call,
@@ -2312,8 +2312,15 @@ it. Discovery and key verification write only to the connection version they
 read before the HQ request. With no row, a save may only insert. Disconnect
 clears the username, key, server and project spaces and leaves a new version
 so an earlier first connection cannot undo it.
-Import rechecks the grant after a throttle wait and the final counter read,
-releasing an unsent hold if the grant ended. No lock spans the request to HQ.
+Repeating preflight on a new app head checks the first connection version
+before decrypting a key. The publisher rechecks its grant before each final
+counter read, after a throttle wait and after preparing a media batch. A
+lost grant releases an unsent hold. An import that already landed stays
+recorded even if Nova has to withhold the media. JSON lookup writes recheck
+the bound publisher after the HQ permission probe. A retained assignment
+workbook does the same after its final ownership read. These checks precede
+the write, so a refusal there settles as `not-applied`. A lost answer to an
+actual write still needs reconciliation. No lock spans the request to HQ.
 
 **A password exists in exactly one place: the answer.**
 `workerCredentials.ts` generates it, the create sends it, and the outcome

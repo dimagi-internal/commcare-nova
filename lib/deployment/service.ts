@@ -297,7 +297,7 @@ import {
 	readFirstPublishStates,
 	readResourceBaselines,
 	readTargetIdentity,
-	recheckImportAuthority,
+	recheckPublishAuthority,
 	recordCreatedRemoteApp,
 	recordDeploymentMediaFiles,
 	recordImportAcknowledgement,
@@ -1118,6 +1118,7 @@ export async function publishAppToHq(
 		 * stop after this keeps the holds, and the next publish carries them. */
 		const browser = input.dataGrant?.kind === "session";
 		let preflight: PassedPreflight;
+		let firstConnectionDigest: string | undefined;
 		for (let attempt = 1; ; attempt++) {
 			// A peer can restore a lookup, change its recipient or make it
 			// automatic, including while this attempt reloads a moved head.
@@ -1137,6 +1138,7 @@ export async function publishAppToHq(
 				});
 			}
 			const run = await runDeploymentPreflight({
+				expectedConnectionDigest: firstConnectionDigest,
 				compiledIdentity: targetIdentity,
 				requireHqImport: input.requireHqImport,
 				dataGrant: input.dataGrant,
@@ -1206,6 +1208,9 @@ export async function publishAppToHq(
 				});
 			}
 
+			// A new document head can replace the plan but never the account
+			// whose permissions and project space this publish started with.
+			firstConnectionDigest ??= run.ready.connectionDigest;
 			const holds = placementsToHold(doc);
 			if (holds.length === 0) {
 				preflight = run;
@@ -1261,7 +1266,7 @@ export async function publishAppToHq(
 		// or a throttle wait can outlive the grant that admitted the import.
 		const recheckImport = (cancel: () => Promise<void>) => async () => {
 			try {
-				await recheckImportAuthority(sendingScope, target, fence);
+				await recheckPublishAuthority(sendingScope, target, fence);
 			} catch (error) {
 				await cancel();
 				throw error;
@@ -1272,6 +1277,10 @@ export async function publishAppToHq(
 			const authorization = await checkHqLookupJsonWrite(
 				ready.creds,
 				ready.domain,
+				undefined,
+				async () => {
+					await sendingScope.requireOperation?.();
+				},
 			);
 			if (authorization !== "confirmed")
 				return refuseBeforeSending(
@@ -3012,33 +3021,20 @@ export async function publishAppToHq(
 						comparedFiles,
 						writeKind: "media",
 						requireHqImport: requireProfileImport,
-					}).catch((error: unknown) => {
-						if (error instanceof DeploymentEndedError)
-							return { kind: "stopped" as const };
-						if (error instanceof HqConnectionChangedError)
-							return { kind: "connection-changed" as const };
-						if (error instanceof DeploymentError && error.code === "not_found")
-							return { kind: "no-access" as const };
-						throw error;
-					});
-					if (mediaAdmission.kind === "admitted") {
-						letOut.push(mediaAdmission.writeId);
-						mediaWrites.push(mediaAdmission.writeId);
-					}
-					if (mediaAdmission.kind !== "admitted") {
-						upload = {
-							...upload,
-							warnings: [
-								...upload.warnings,
-								mediaAdmission.kind === "no-access"
-									? MEDIA_NOT_SENT_AFTER_ACCESS_WARNING
-									: mediaAdmission.kind === "connection-changed"
-										? MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING
-										: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
-							],
-						};
+					}).catch(mediaStopWarning);
+					if (
+						typeof mediaAdmission === "string" ||
+						mediaAdmission.kind !== "admitted"
+					) {
+						warnings.push(
+							typeof mediaAdmission === "string"
+								? mediaAdmission
+								: MEDIA_NOT_SENT_AFTER_STOP_WARNING,
+						);
 						break;
 					}
+					letOut.push(mediaAdmission.writeId);
+					mediaWrites.push(mediaAdmission.writeId);
 					const {
 						verified,
 						changed,
@@ -3066,6 +3062,15 @@ export async function publishAppToHq(
 					if (needed.size === 0) {
 						await settleQuietly([mediaAdmission.writeId], { kind: "settled" });
 						continue;
+					}
+					// Reading the destination files can outlive the grant. The
+					// app has landed, but no bytes of this batch have left yet.
+					try {
+						await recheckPublishAuthority(sendingScope, target, fence);
+					} catch (error) {
+						await settleQuietly([mediaAdmission.writeId], { kind: "settled" });
+						warnings.push(mediaStopWarning(error));
+						break;
 					}
 					const part = await uploadMediaBytes(
 						creds,
@@ -4417,7 +4422,7 @@ export async function pushLookupTablesJson(
 		const adoption = table.adoption;
 
 		const assignment = plan.authority.tables.get(table.tableId)?.assignment;
-		const authorizeRetained = async (
+		const authorizeLookupSend = async (
 			tx: Parameters<typeof authorizeAssignmentExport>[0],
 		) => {
 			const current = await authorizeAssignmentExport(
@@ -4478,6 +4483,7 @@ export async function pushLookupTablesJson(
 					table.rows.length,
 					bounded ? waveDeadline : undefined,
 					table.pagedBytes,
+					() => withAppTx(authorizeLookupSend),
 				),
 				journal: {
 					read: () => readLookupJsonDestination(db, key),
@@ -4526,7 +4532,7 @@ export async function pushLookupTablesJson(
 									creds,
 									key,
 									desired: table,
-									authorize: authorizeRetained,
+									authorize: authorizeLookupSend,
 									since: table.verifiedOwnershipCursor,
 									ownerDigest: table.retainedOwnerDigest,
 									change: table.assignmentChange,
@@ -4547,7 +4553,7 @@ export async function pushLookupTablesJson(
 									since,
 									work: workbookWorkerRestoreBudget,
 									cancel: waveDeadline,
-									authorizeSend: () => withAppTx(authorizeRetained),
+									authorizeSend: () => withAppTx(authorizeLookupSend),
 								},
 							);
 							if ("success" in current)
@@ -4569,7 +4575,7 @@ export async function pushLookupTablesJson(
 								definition: table.definition,
 								rows: table.rows,
 								fixtureWitness: table.fixtureWitness,
-								authorize: authorizeRetained,
+								authorize: authorizeLookupSend,
 								cancel: bounded ? waveDeadline : undefined,
 							});
 						},
@@ -5304,6 +5310,20 @@ async function pushLocations(
 		recorded,
 		readBackFailed: read.failed,
 	};
+}
+
+function mediaStopWarning(error: unknown): string {
+	if (error instanceof HqConnectionChangedError)
+		return MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING;
+	if (error instanceof DeploymentEndedError)
+		return MEDIA_NOT_SENT_AFTER_STOP_WARNING;
+	if (error instanceof DeploymentError) {
+		if (error.code === "not_found" || error.code === "not_permitted")
+			return MEDIA_NOT_SENT_AFTER_ACCESS_WARNING;
+		if (error.code === "stale")
+			return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
+	}
+	throw error;
 }
 
 /**

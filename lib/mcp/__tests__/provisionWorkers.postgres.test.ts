@@ -1111,6 +1111,39 @@ it("answers the browser the account made before the app was deleted mid-call, wi
 	});
 });
 
+it("does not retry a throttled username search after disconnect", async () => {
+	await seed();
+	await withHttpPeer(async (peer) => {
+		peer
+			.get(HOST)
+			.intercept({
+				path: (path) => path.startsWith(SEARCH),
+				method: "GET",
+			})
+			.reply(async () => {
+				await deleteCommCareSettings(ACTOR);
+				return {
+					statusCode: 429,
+					data: "",
+					responseOptions: { headers: { "retry-after": "0" } },
+				};
+			});
+		await asUser(async (client) => {
+			expect(body(await call(client), true)).toMatchObject({
+				error_type: "permission_denied",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+		});
+		expect(
+			peer
+				.getCallHistory()
+				?.calls()
+				.map((call) => call.method),
+		).toEqual(["GET"]);
+	});
+	await expectSettledAccounts([]);
+});
+
 it("stops before sending usernames if the HQ connection ends during key decryption", async () => {
 	await seed();
 	vi.mocked(decrypt).mockImplementationOnce(async () => {

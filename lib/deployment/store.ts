@@ -3932,10 +3932,10 @@ export async function admitAppWrite(
 	});
 }
 
-/** An import may wait for a throttle window or a final save-counter read.
+/** A send may wait on a throttle window, a save-counter read or media checks.
  * Recheck the grant and deployment under the original fence, without
  * opening another write or consuming the publish's confirmations again. */
-export async function recheckImportAuthority(
+export async function recheckPublishAuthority(
 	scope: DeploymentScope,
 	target: DeploymentTargetKey,
 	fence: DeploymentFence,

@@ -265,9 +265,19 @@ export async function resolveHqTarget(
 export async function getHqCredentials(
 	userId: string,
 	requested?: string,
+	/** A second pass may only use the connection the first pass resolved. */
+	expectedDigest?: string,
 ): Promise<HqCredentialsResult> {
 	const target = await resolveHqTarget(userId, requested);
 	if (!target.ok) return target;
+	const connectionDigest = hqConnectionDigest(
+		target.username,
+		target.connectionEpoch,
+		target.server,
+		target.domain.name,
+	);
+	if (expectedDigest !== undefined && expectedDigest !== connectionDigest)
+		return { ok: false, error: "not_configured" };
 	return {
 		ok: true,
 		creds: {
@@ -276,12 +286,7 @@ export async function getHqCredentials(
 			server: target.server,
 		},
 		domain: target.domain,
-		connectionDigest: hqConnectionDigest(
-			target.username,
-			target.connectionEpoch,
-			target.server,
-			target.domain.name,
-		),
+		connectionDigest,
 	};
 }
 

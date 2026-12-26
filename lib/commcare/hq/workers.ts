@@ -189,6 +189,7 @@ export async function findHqMobileWorkers(
 	creds: CommCareCredentials,
 	domain: string,
 	usernames: readonly string[],
+	authorizeSend?: () => Promise<void>,
 ): Promise<readonly HqMobileWorker[] | CommCareApiError> {
 	if (!isValidDomainSlug(domain)) return INVALID_DOMAIN_SLUG;
 	if (usernames.length === 0) return [];
@@ -220,6 +221,7 @@ export async function findHqMobileWorkers(
 
 	const response = await readHqJson(creds, hqPathOf(url), "worker search", {
 		maxBytes: HQ_WORKER_SEARCH_MAX_BYTES,
+		authorizeSend,
 	});
 	if ("success" in response) return response;
 	const body = response.data;

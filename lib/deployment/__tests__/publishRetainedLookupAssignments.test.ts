@@ -96,7 +96,10 @@ function journalOf(
 	};
 }
 
-function writerOver(journal: LookupJsonJournal) {
+function writerOver(
+	journal: LookupJsonJournal,
+	authorize: () => Promise<void> = async () => {},
+) {
 	return retainedLookupAssignmentWriter({
 		creds: { username: "publisher", apiKey: "key" } as CommCareCredentials,
 		key: {
@@ -106,7 +109,7 @@ function writerOver(journal: LookupJsonJournal) {
 			tableId: "table" as LookupTableId,
 		},
 		desired: { definition: {} as never, rows: [] },
-		authorize: async () => {},
+		authorize,
 		change: {
 			directoryDigest: "directory",
 			rows: [],
@@ -149,6 +152,25 @@ function ownershipReads(times: number) {
 				),
 		);
 }
+
+it("settles a workbook as unsent when the connection ended before the ownership read released it", async () => {
+	ownershipReads(0);
+	const recorded: Recorded = [];
+	const lost = new Error("Connection changed");
+	let active = true;
+	const journal = journalOf(recorded, () => {
+		active = false;
+		return "sending";
+	});
+	const writer = writerOver(journal, async () => {
+		if (!active) throw lost;
+	});
+	await expect(
+		writer.updateAssignments(NATIVE, DESTINATION, async () => null, {}),
+	).rejects.toBe(lost);
+	expect(uploadLookupTableWorkbook).not.toHaveBeenCalled();
+	expect(recorded).toEqual(["dispatch", "settle:not-applied"]);
+});
 
 it("keeps the workbook's hold through a long ownership read and sends it once the hold starts again", async () => {
 	ownershipReads(3);

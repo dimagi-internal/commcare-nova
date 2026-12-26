@@ -2867,6 +2867,41 @@ describe("the placements a publish records", () => {
 		]);
 	});
 
+	it("won't use a replacement key on the same server and space when retrying a moved head", async () => {
+		const app = heldPlacementApp();
+		await seed(app.doc);
+		const head = await reloadHead();
+		await edit([{ kind: "setAppName", name: "Renamed" }]);
+		vi.mocked(encrypt).mockResolvedValueOnce("replacement-key");
+		await withPeer(async (peer) => {
+			let before: string[] = [];
+			await expect(
+				publishHead({
+					head,
+					reloadHead: async () => {
+						before = allRequests(peer);
+						await saveCommCareSettings(ACTOR, {
+							expectedEpoch: await readCommCareConnectionEpoch(ACTOR),
+							username: "account",
+							server: TARGET.server,
+							apiKey: "other-key",
+							approvedDomains: [{ name: TARGET.domain, displayName: "Clinic" }],
+						});
+						return reloadHead();
+					},
+				}),
+			).rejects.toMatchObject({
+				code: "not_permitted",
+				message: expect.stringContaining("CommCare HQ connection changed"),
+			});
+			expect(allRequests(peer)).toEqual(before);
+			expect(requests(peer)).toEqual([]);
+			expect(decrypt).not.toHaveBeenCalledWith("replacement-key");
+		});
+		expect(await changeKinds()).toEqual([{ seq: 1, kind: "autosave" }]);
+		expect(await state()).toBeNull();
+	});
+
 	it("a head moved once reads the head again, preflights and sends", async () => {
 		const app = heldPlacementApp();
 		await seed(app.doc);
@@ -5201,6 +5236,73 @@ describe("a table only CommCare HQ's JSON resources can carry", () => {
 			);
 		});
 	});
+
+	it.each([200, 429])(
+		"does not send a journaled lookup write after the key is disconnected during its permission check (%s)",
+		async (statusCode) => {
+			const doc = await seed(await typesDocument());
+			await withPeer(async (peer) => {
+				const hq = jsonLookupPeer(peer, {
+					readOnly: true,
+					stopsBeforeRestore: true,
+				});
+				let disconnected = false;
+				let retried = false;
+				peer
+					.get(HOST)
+					.intercept({
+						path: (path) => path.startsWith("/a/clinic/api/device-log/v1/?"),
+						method: "GET",
+					})
+					.reply(async () => {
+						if (disconnected) retried = true;
+						const pending = await h
+							.db()
+							.selectFrom("hq_remote_writes")
+							.select("id")
+							.where("write_kind", "=", "lookup-json")
+							.where(openRemoteWrite)
+							.executeTakeFirst();
+						if (pending) {
+							await deleteCommCareSettings(ACTOR);
+							disconnected = true;
+							if (statusCode === 429)
+								return {
+									statusCode,
+									data: "",
+									responseOptions: { headers: { "retry-after": "0" } },
+								};
+						}
+						return { statusCode: 200, data: '{"objects":[]}' };
+					})
+					.persist();
+				accepted(peer, 201);
+				serve(peer, SOURCE, "source-shell");
+				expect(refusal(await publish(doc))).toMatchObject({
+					phase: "resources",
+					failure: { code: "app_not_ready" },
+				});
+				expect(disconnected).toBe(true);
+				expect(retried).toBe(false);
+				expect(hq.writes).toEqual([]);
+				expect(
+					await h
+						.db()
+						.selectFrom("lookup_json_operations")
+						.select("state")
+						.execute(),
+				).toEqual([{ state: "not-applied" }]);
+				expect(
+					await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where(openRemoteWrite)
+						.execute(),
+				).toEqual([]);
+			});
+		},
+	);
 
 	it("rechecks the HQ data grant before the next journaled row write", async () => {
 		const doc = await seed(await typesDocument());

@@ -347,17 +347,32 @@ export async function provisionWorkers(
 	}
 	/* Here every problem is a level the caller confirmed for these workers.
 	 * An unrelated level sent on the same call is never recorded. */
-	const levelsToRecord = workerLevelsToConfirm(problems).map(
+	let levelsToRecord = workerLevelsToConfirm(problems).map(
 		(level) => level.code,
 	);
 	/* Recorded once every problem Nova can know of has passed, before CommCare
 	 * HQ is asked anything: a call refused here stores none, so the caller
 	 * sends them again, and a call that meets a username clash after this
 	 * does not ask the person about the levels a second time. */
+	let found: Awaited<ReturnType<typeof findHqMobileWorkers>>;
 	try {
-		await recordWorkerLevelConfirmations(input.scope, target, levelsToRecord, {
-			expectedEndings: deployment.deployment.endings,
-		});
+		found = await findHqMobileWorkers(
+			creds,
+			domain,
+			workers.map((worker) => completeWorkerUsername(worker.username, domain)),
+			async () => {
+				// Every retry needs the grant. Only the first request records levels.
+				await recordWorkerLevelConfirmations(
+					input.scope,
+					target,
+					levelsToRecord,
+					{
+						expectedEndings: deployment.deployment.endings,
+					},
+				);
+				levelsToRecord = [];
+			},
+		);
 	} catch (error) {
 		if (error instanceof DeploymentEndedError)
 			return refused(publishingStoppedRefusal(domain));
@@ -366,11 +381,6 @@ export async function provisionWorkers(
 		throw error;
 	}
 
-	const found = await findHqMobileWorkers(
-		creds,
-		domain,
-		workers.map((worker) => completeWorkerUsername(worker.username, domain)),
-	);
 	if ("success" in found) {
 		return refused({
 			code: "hq_worker_state_unknown",

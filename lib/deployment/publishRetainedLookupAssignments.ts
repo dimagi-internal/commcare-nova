@@ -285,6 +285,17 @@ export function retainedLookupAssignmentWriter(input: {
 				stop: { kind: dispatch === "expired" ? "checkpoint" : "busy" },
 			};
 
+		// The dispatch renewed the hold. The ownership read that preceded
+		// it may have outlived the publisher's credential or connection.
+		try {
+			await withAppTx(authorize);
+		} catch (error) {
+			await journal.settle(operationId, { kind: "not-applied" }, answered);
+			throw error;
+		}
+		if (!nativeAssignmentIntervalIsOpen(destination))
+			return unsent({ kind: "rewrite-window" });
+
 		const uploaded = await uploadLookupTableWorkbook(
 			creds,
 			domain,

@@ -2835,9 +2835,11 @@ The `interval` kind covers both relative-interval and threshold-flag UX through 
 
 ## CommCare HQ upload
 
-`importApp` rechecks the publisher's grant after any 429 wait and after a
-successful save-counter check, before sending the app. If that grant ends,
-the publisher settles its hold as unsent.
+`importApp` rechecks the publisher's grant before every final counter read
+and after a successful one, before sending the app. The username search
+and lookup write permission check use the same `readHqJson` authorization
+hook. A retry after a 429 or a lost connection checks again. If that grant
+ends, the publisher settles an unsent hold.
 
 `importApp` creates an app, or — given the optional HQ app id — updates that
 app in place: HQ's import endpoint takes an `app_id` multipart field

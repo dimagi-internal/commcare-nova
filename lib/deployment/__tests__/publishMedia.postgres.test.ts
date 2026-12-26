@@ -35,6 +35,7 @@ import {
 	isSaveCounterPath,
 	withHqPeer,
 } from "@/__tests__/helpers/hqSaveCounter";
+import { withHttpPeer } from "@/__tests__/helpers/httpPeer";
 import {
 	type RetainedPublishRead,
 	replyRetained,
@@ -571,6 +572,78 @@ it.each(["refresh", "take"] as const)(
 				[WIRE]: "acknowledged-image",
 				[other]: "hq-sign",
 			});
+		});
+	},
+);
+
+it.each(["import", "media"] as const)(
+	"releases an unsent %s when the publisher disconnects during its final destination check",
+	async (stage) => {
+		const doc = await seed(withImage(clinicVisitsDocument()));
+		await withHttpPeer(async (peer) => {
+			let disconnected = false;
+			let retry = false;
+			request(peer, `/a/clinic/apps/view/${HQ_APP}/current_version/`)
+				.reply(async () => {
+					const pending = await h
+						.db()
+						.selectFrom("hq_remote_writes")
+						.select("id")
+						.where("write_kind", "=", stage)
+						.where(openRemoteWrite)
+						.executeTakeFirst();
+					if (disconnected) retry = true;
+					if (pending && !disconnected) {
+						await deleteCommCareSettings(ACTOR);
+						disconnected = true;
+						if (stage === "import")
+							return {
+								statusCode: 429,
+								data: "",
+								responseOptions: { headers: { "retry-after": "0" } },
+							};
+					}
+					return {
+						statusCode: 200,
+						data: JSON.stringify({
+							currentVersion: saves.at(HQ_APP),
+							latestBuild: null,
+							latestReleasedBuild: null,
+						}),
+					};
+				})
+				.persist();
+			accepted(peer, 201);
+			serve(peer, "source-shell");
+			if (stage === "import") {
+				await expect(publish(doc)).rejects.toMatchObject({
+					code: "not_permitted",
+					message: expect.stringContaining("CommCare HQ connection changed"),
+				});
+				expect(requests(peer)).toEqual([`POST ${IMPORT}`, `GET ${SOURCE}`]);
+			} else {
+				accepted(peer, 200);
+				serve(peer, "source-live");
+				const outcome = await publish(doc);
+				expect(outcome).toMatchObject({
+					landed: true,
+					warnings: expect.arrayContaining([
+						MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING,
+					]),
+				});
+				expect(requests(peer)).not.toContain(`POST ${MEDIA}`);
+				expect((await readAppBaseline(SCOPE, TARGET))?.origin).toBe("push");
+			}
+			expect(disconnected).toBe(true);
+			expect(retry).toBe(false);
+			expect(
+				await h
+					.db()
+					.selectFrom("hq_remote_writes")
+					.select("id")
+					.where(openRemoteWrite)
+					.execute(),
+			).toEqual([]);
 		});
 	},
 );
