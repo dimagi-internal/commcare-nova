@@ -198,43 +198,42 @@ it.each(["session", "api-key", "oauth"] as const)(
 			);
 		expect((await authorize())[0]).toBe(kind);
 		let deadline: Date;
-		await expect(
-			whileBlocked(
-				database,
-				async (pg) => {
-					deadline = (
-						await pool.query<{ until: Date }>(
-							"SELECT clock_timestamp() + interval '1.5 seconds' AS until",
+		await whileBlocked(
+			database,
+			async (pg) => {
+				deadline = (
+					await pool.query<{ until: Date }>(
+						"SELECT clock_timestamp() + interval '1.5 seconds' AS until",
+					)
+				).rows[0].until;
+				if (grant.kind === "oauth") grant.expiresAt = deadline.getTime() / 1000;
+				else if (grant.kind === "session")
+					await pool.query(
+						`UPDATE auth_session SET "expiresAt"=$1 WHERE id='own'`,
+						[deadline],
+					);
+				else
+					await pool.query(
+						`UPDATE auth_apikey SET "expiresAt"=$1 WHERE id='key'`,
+						[deadline],
+					);
+				await pg.query(holdSql);
+			},
+			async () => {
+				await expect(authorize()).rejects.toMatchObject({ code: "not_found" });
+			},
+			async (settled, pg) => {
+				expect(settled).toBe(false);
+				const expired = async () =>
+					(
+						await pg.query<{ expired: boolean }>(
+							"SELECT clock_timestamp() >= $1 AS expired",
+							[deadline],
 						)
-					).rows[0].until;
-					if (grant.kind === "oauth")
-						grant.expiresAt = deadline.getTime() / 1000;
-					else if (grant.kind === "session")
-						await pool.query(
-							`UPDATE auth_session SET "expiresAt"=$1 WHERE id='own'`,
-							[deadline],
-						);
-					else
-						await pool.query(
-							`UPDATE auth_apikey SET "expiresAt"=$1 WHERE id='key'`,
-							[deadline],
-						);
-					await pg.query(holdSql);
-				},
-				authorize,
-				async (settled, pg) => {
-					expect(settled).toBe(false);
-					const expired = async () =>
-						(
-							await pg.query<{ expired: boolean }>(
-								"SELECT clock_timestamp() >= $1 AS expired",
-								[deadline],
-							)
-						).rows[0].expired;
-					expect(await expired()).toBe(false);
-					await expect.poll(expired, { timeout: 5000 }).toBe(true);
-				},
-			),
-		).rejects.toMatchObject({ code: "not_found" });
+					).rows[0].expired;
+				expect(await expired()).toBe(false);
+				await expect.poll(expired, { timeout: 5000 }).toBe(true);
+			},
+		);
 	},
 );
