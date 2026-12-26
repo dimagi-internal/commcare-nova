@@ -432,6 +432,13 @@ export function createExtractionCondenser(
 				onProgress: args.onProgress,
 				onUsage: (usage) => recordUsage(modelId, subGenerationTokens(usage)),
 			});
+			// Partial usage on an interrupted call is still billed above. Only
+			// publish a completed document when both token counts were reported.
+			if (r.object && (!r.usage?.inputTokens || !r.usage.outputTokens)) {
+				throw new Error(
+					"Nova couldn't confirm the cost of reading this document. You can try again in a moment.",
+				);
+			}
 			return { object: r.object, truncated: r.finishReason === "length" };
 		},
 	};

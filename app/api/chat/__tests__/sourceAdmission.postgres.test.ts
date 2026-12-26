@@ -714,6 +714,19 @@ it("reuses a result published after a concurrent cache miss and bills only the w
 	});
 });
 
+it("keeps a valid extract unpublished if the provider omits its usage receipt", async () => {
+	await withPreparationPeer(async (peer) => {
+		const extraction = peer.response();
+		extraction.text(validExtraction);
+		extraction.finish({ omitUsage: true });
+		const response = await startPreparation();
+		expect(await response.text()).toContain('"status":"failed"');
+		expect(peer.requests).toHaveLength(1);
+		expect(writeTextObject).not.toHaveBeenCalled();
+		expect(await getMonthlyUsage(USER)).toBeNull();
+	});
+});
+
 it("keeps a successful response unpublished if its usage write fails", async () => {
 	await h
 		.pool()

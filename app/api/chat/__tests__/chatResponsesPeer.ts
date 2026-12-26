@@ -233,12 +233,15 @@ export class ModelResponse {
 		this.socket?.end();
 	}
 
-	finish(): void {
+	finish(options?: { omitUsage?: boolean }): void {
 		if (this.ended) return;
 		this.endText();
 		this.event({
 			type: "response.completed",
-			response: { usage, incomplete_details: null },
+			response: {
+				usage: options?.omitUsage ? undefined : usage,
+				incomplete_details: null,
+			},
 		});
 		this.ended = true;
 		this.socket?.end();
