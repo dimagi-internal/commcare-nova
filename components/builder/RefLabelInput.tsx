@@ -23,6 +23,7 @@ import {
 	useCallback,
 	useEffect,
 	useId,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -49,6 +50,7 @@ import { CommcareRef } from "@/lib/tiptap/commcareRefNode";
 import {
 	captureProseComposition,
 	dismissProseSuggestion,
+	focusProseEditor,
 	proseEditorOwnsFocus,
 	prosePickerIsOpen,
 } from "@/lib/tiptap/proseReferenceEditing";
@@ -69,7 +71,6 @@ interface RefLabelInputProps {
 	dataFieldId?: string;
 	multiline?: boolean;
 	autoFocus?: boolean;
-	selectAll?: boolean;
 	/** Content rendered right-aligned in the label row (e.g. a toggle). */
 	labelRight?: React.ReactNode;
 	/** The text's prose slot, where a calculated value is parsed, checked and
@@ -124,7 +125,6 @@ export function RefLabelInput({
 	dataFieldId,
 	multiline,
 	autoFocus,
-	selectAll,
 	labelRight,
 	proseSlot,
 	placeholder,
@@ -144,14 +144,12 @@ export function RefLabelInput({
 	onChangeRef.current = onChange;
 	const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 	const savedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-	const selectAllTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
 	/* Clean up pending timers on unmount to prevent stale state updates. */
 	useEffect(
 		() => () => {
 			clearTimeout(debounceRef.current);
 			clearTimeout(savedTimerRef.current);
-			clearTimeout(selectAllTimerRef.current);
 		},
 		[],
 	);
@@ -246,19 +244,6 @@ export function RefLabelInput({
 		}
 	}, [editor, value, focused, provider, currentFormUuid]);
 
-	/* Auto-focus and selectAll on mount. */
-	useEffect(() => {
-		if (!editor) return;
-		if (autoFocus) {
-			editor.commands.focus();
-			if (selectAll) {
-				editor.commands.selectAll();
-			} else {
-				editor.commands.focus("end");
-			}
-		}
-	}, [editor, autoFocus, selectAll]);
-
 	/**
 	 * Commit the current editor content as the new label value. Sets the
 	 * committedRef flag to prevent the subsequent blur event from double-saving.
@@ -330,7 +315,7 @@ export function RefLabelInput({
 	const commitRef = useRef(commit);
 	commitRef.current = commit;
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!editor) return;
 
 		const handleFocus = () => {
@@ -339,13 +324,6 @@ export function RefLabelInput({
 			committedRef.current = false;
 			savedValueRef.current = valueRef.current;
 			setFocused(true);
-			if (selectAll) {
-				clearTimeout(selectAllTimerRef.current);
-				selectAllTimerRef.current = setTimeout(
-					() => editor.commands.selectAll(),
-					0,
-				);
-			}
 		};
 
 		const handleBlur = ({ event }: { event: FocusEvent }) => {
@@ -368,7 +346,11 @@ export function RefLabelInput({
 			editor.off("focus", handleFocus);
 			editor.off("blur", handleBlur);
 		};
-	}, [editor, selectAll]);
+	}, [editor]);
+
+	useLayoutEffect(() => {
+		if (editor && autoFocus) focusProseEditor(editor);
+	}, [editor, autoFocus]);
 
 	/* Derive styling classes matching EditableText. */
 	const baseCls =

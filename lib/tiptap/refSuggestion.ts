@@ -153,9 +153,9 @@ export function createRefSuggestion(
 		}) => {
 			if ("kind" in props && props.kind === "namespace") {
 				/* Namespace stage: replace the partial with "#<namespace>/" to re-trigger suggestion. */
+				editor.view.focus();
 				editor
 					.chain()
-					.focus()
 					.deleteRange(range)
 					.insertContent(`#${props.namespace}/`)
 					.run();

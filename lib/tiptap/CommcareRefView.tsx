@@ -55,7 +55,8 @@ export function CommcareRefView({
 				const position = getPos();
 				if (position === undefined) return;
 				event.preventDefault();
-				editor.chain().focus().setNodeSelection(position).run();
+				editor.view.focus();
+				editor.commands.setNodeSelection(position);
 			}}
 		>
 			{atom.kind === "value" ? (

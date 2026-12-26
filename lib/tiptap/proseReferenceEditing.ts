@@ -1,4 +1,4 @@
-import type { Editor, Range } from "@tiptap/core";
+import { type Editor, type Range, resolveFocusPosition } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import { NodeSelection, PluginKey, type Transaction } from "@tiptap/pm/state";
 import { exitSuggestion } from "@tiptap/suggestion";
@@ -12,6 +12,26 @@ import type { ReferenceProvider } from "@/lib/references/provider";
 import type { Reference } from "@/lib/references/types";
 
 export const proseSuggestionKey = new PluginKey("proseReferences");
+
+/** Place the cursor and focus the mounted editor together. Tiptap's
+ * focus command queues another frame, which can take the keyboard back
+ * from the reference picker or the next field. */
+export function focusProseEditor(
+	editor: Editor,
+	clickPosition?: { x: number; y: number } | null,
+) {
+	const { view } = editor;
+	const hit = clickPosition
+		? view.posAtCoords({ left: clickPosition.x, top: clickPosition.y })
+		: null;
+	const { tr } = view.state;
+	const selection = resolveFocusPosition(tr.doc, hit?.pos ?? "end");
+	if (selection && !tr.selection.eq(selection)) {
+		view.dispatch(tr.setSelection(selection));
+	}
+	view.focus();
+	editor.commands.scrollIntoView();
+}
 
 /** An input method can use Escape or Enter to edit a candidate. Stop the
  * key before editor shortcuts or an enclosing popover see it, leaving the
@@ -135,13 +155,15 @@ export function editProseReference(
 ) {
 	const changed = editor
 		.chain()
-		.focus()
 		.command(({ tr }) => {
 			closeHistory(tr);
 			edit(tr);
 			return true;
 		})
 		.run();
-	editor.view.dispatch(closeHistory(editor.state.tr));
+	// Return the keyboard as part of this choice. A queued focus can run
+	// after the author has already clicked the next field.
+	editor.view.focus();
+	editor.view.dispatch(closeHistory(editor.state.tr).scrollIntoView());
 	return changed;
 }

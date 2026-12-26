@@ -2108,6 +2108,10 @@ cancels wording. Suggestion keymaps precede editor commit shortcuts, which prece
 StarterKit's block splitting. Both menus show names plus full paths and empty
 results. The suggestion list keeps focus in the editor; the explicit picker
 moves it into a search input and returns it on dismissal.
+While the canvas editor is loading, another interaction cancels the pending
+activation. Once mounted, both editors place the caret and take focus together.
+Choosing a reference returns focus in the same interaction. A later frame
+must never reclaim the keyboard from the picker or another field.
 
 Menu and form settings expose a localized badge or a calculated badge.
 The calculation editor takes the item's navigation slot. It offers a count
