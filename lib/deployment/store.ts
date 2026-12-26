@@ -1791,7 +1791,10 @@ export async function readHqAppClaims(input: {
 				FROM auth_member AS owner_member
 				LEFT JOIN auth_user AS owner_user ON owner_user.id = owner_member."userId"
 				WHERE owner_member."organizationId" = app.project_id
-					AND 'owner' = ANY(string_to_array(owner_member.role, ','))
+					AND EXISTS (
+						SELECT FROM string_to_table(owner_member.role, ',') AS part(value)
+						WHERE part.value ~ '^[[:space:]]*owner[[:space:]]*$'
+					)
 				ORDER BY owner_user.name COLLATE "C", owner_member."userId" COLLATE "C"
 			) AS owner_names
 		FROM app_deployment_resources AS mapping

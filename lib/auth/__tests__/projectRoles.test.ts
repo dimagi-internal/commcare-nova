@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+	highestProjectRole,
 	roleAllowsApp,
 	roleCanManageProject,
 	roleIsOwner,
@@ -74,3 +75,13 @@ it.each([
 		expect(roleIsOwner(role)).toBe(ownership);
 	},
 );
+
+it.each([
+	["viewer, admin", "admin"],
+	["admin, owner ", "owner"],
+	[" editor ,viewer", "editor"],
+	["member", "viewer"],
+	["viewer, owner-extra", "viewer"],
+] as const)("shows the highest recognized role for %s", (stored, visible) => {
+	expect(highestProjectRole(stored)).toBe(visible);
+});

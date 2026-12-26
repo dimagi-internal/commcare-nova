@@ -78,6 +78,18 @@ function storedProjectRoles(role: string): ProjectRole[] {
 		.filter((r): r is ProjectRole => Object.hasOwn(PROJECT_ROLES, r));
 }
 
+/** The roster shows the strongest effective role. Better Auth's default
+ * member role has the same permissions as viewer. */
+export function highestProjectRole(
+	role: string,
+): Exclude<ProjectRole, "member"> {
+	const parts = storedProjectRoles(role);
+	for (const candidate of ["owner", "admin", "editor"] as const) {
+		if (parts.includes(candidate)) return candidate;
+	}
+	return "viewer";
+}
+
 /** App-level capabilities gated by the `app` resource. */
 export type AppCapability = (typeof statement)["app"][number];
 
