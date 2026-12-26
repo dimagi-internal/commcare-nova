@@ -24,6 +24,7 @@ import {
 	sql,
 	type Transaction,
 } from "kysely";
+import mediaBucketPolicy from "@/config/media-bucket-policy.json";
 import { roleAllowsApp } from "@/lib/auth/projectRoles";
 import { selectedSourceDocumentsSchema } from "@/lib/chat/selectedSources";
 import { collectThreadAttachments } from "@/lib/chat/threadAttachments";
@@ -40,10 +41,12 @@ import {
 	mediaFormatLabel,
 	mediaFormatPlaysOn,
 	mediaFormatValueSchema,
+	PENDING_OBJECT_PREFIX,
 	pendingGcsObjectKeyFor,
 	UNPLAYABLE_MEDIA_FORMAT,
 } from "@/lib/domain/multimedia";
 import type { Platform } from "@/lib/domain/platforms";
+import { log } from "@/lib/logger";
 import { playsOnEvery } from "@/lib/media/platformPlayback";
 import {
 	type AppDatabase,
@@ -228,6 +231,38 @@ export function toWireMediaAsset(record: MediaAssetRecord): WireMediaAsset {
 }
 
 /**
+ * Use the same prefix and lifetime as the bucket and allow a further day
+ * for the five-minute signed PUT, a late upload and confirmation. The
+ * Project/status/time index provides the oldest rows first. Skip locked
+ * attempts so a confirmation or deduplication already in progress wins.
+ * The bucket alone owns deletion of abandoned bytes.
+ */
+async function reapExpiredPendingUploads(
+	db: Kysely<AppDatabase>,
+	projectId: string,
+) {
+	const lifetime = mediaBucketPolicy.lifecycle.rule.find(
+		(rule) =>
+			rule.action.type === "Delete" &&
+			rule.condition.matchesPrefix.includes(PENDING_OBJECT_PREFIX),
+	)?.condition.age;
+	if (lifetime === undefined || !Number.isSafeInteger(lifetime) || lifetime < 1)
+		return;
+
+	await sql`WITH expired AS MATERIALIZED (
+		SELECT id FROM media_assets
+		WHERE project_id = ${projectId} AND status = 'pending'
+			AND created_at < current_timestamp - ${lifetime + 1} * interval '1 day'
+			AND gcs_object_key = ${PENDING_OBJECT_PREFIX} || project_id || '/' || id::text || extension
+		ORDER BY created_at, id
+		LIMIT 32 FOR UPDATE SKIP LOCKED
+	)
+	DELETE FROM media_assets AS attempt USING expired
+	WHERE attempt.id = expired.id AND attempt.status = 'pending'
+		AND attempt.project_id = ${projectId}`.execute(db);
+}
+
+/**
  * Create a `pending` asset row. Returns the assigned `assetId` plus the GCS
  * object key the caller should write bytes to. The signed PUT URL is minted
  * separately (in `lib/storage/media.ts`) after this row exists, so the row is
@@ -238,11 +273,9 @@ export function toWireMediaAsset(record: MediaAssetRecord): WireMediaAsset {
  * clean bytes to the content-hash final key. MCP uploads may pass a final
  * `gcsObjectKey` because their bytes are already validated before storage.
  *
- * Failure between this call and the eventual confirm leaves a `pending` row
- * behind. It is harmless: the library list filters pending rows out, and the
- * validator gate rejects any blueprint that references one. The row is born
- * referenced by no app (no `media_asset_refs` rows), so the deletion guard
- * reads an empty candidate set from the start.
+ * An abandoned browser attempt is hidden from the library and cannot
+ * be attached to an app. Future uploads in the same Project retire its
+ * metadata in small batches once its confirmation window has passed.
  */
 export async function createPendingAsset(
 	args: {
@@ -268,6 +301,15 @@ export async function createPendingAsset(
 		args.gcsObjectKey ??
 		pendingGcsObjectKeyFor(args.project_id, assetId, args.extension);
 	const db = lockedDb ?? (await getAppDb());
+	if (args.gcsObjectKey === undefined && lockedDb === undefined) {
+		// Maintenance runs outside the upload's own write. A transient sweep
+		// failure need not prevent the user from starting an upload.
+		await reapExpiredPendingUploads(db, args.project_id).catch(
+			(error: unknown) => {
+				log.warn("[media] Could not retire expired upload attempts", { error });
+			},
+		);
+	}
 	await db
 		.insertInto("media_assets")
 		.values({
