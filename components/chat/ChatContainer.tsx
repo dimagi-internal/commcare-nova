@@ -1550,7 +1550,10 @@ export function ChatContainer({
 					!controller.signal.aborted &&
 					// An automatic refresh may replace this Chat without changing
 					// the conversation the user is navigating away from.
-					activeChatRef.current?.id === chat.id &&
+					// A refresh of that same conversation must still own its Chat.
+					(threadId === chat.id
+						? activeChatRef.current === chat
+						: activeChatRef.current?.id === chat.id) &&
 					selection === threadSelectionRef.current &&
 					currentRead() &&
 					current?.accessPhase === "authorized" &&
