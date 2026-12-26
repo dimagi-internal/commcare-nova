@@ -148,6 +148,54 @@ export function threadActivationNeedsIncompleteSeed(args: {
 	);
 }
 
+/** Progress is distinct from the target of a send. An app conversation
+ * can restore only its own known materialized design. A committed review
+ * invitation must restore Continue even if the progress frame was missed. */
+export function threadActivationProgress(args: {
+	designSessionId?: string | null;
+	materializedAppId: string | null;
+	known?: Pick<
+		DesignProgressState,
+		"designSessionId" | "materializedAppId"
+	> | null;
+	buildUnfinished: boolean;
+	resume: boolean;
+	redrive: boolean;
+	inputRound?: InputRound | null;
+	expiredBuildPause?: boolean;
+	resumableDesignSessionIds: ReadonlySet<string>;
+}) {
+	const designSessionId =
+		args.designSessionId ??
+		(args.buildUnfinished &&
+		args.materializedAppId &&
+		args.known?.materializedAppId === args.materializedAppId
+			? args.known.designSessionId
+			: null);
+	if (!designSessionId) return null;
+	const scope = { designSessionId, materializedAppId: args.materializedAppId };
+	if (!designSessionScopeTracksProgress(scope, args.buildUnfinished))
+		return null;
+	if (!args.resume && !args.redrive) {
+		if (args.inputRound?.state === "pending") {
+			return {
+				scope,
+				stage:
+					args.inputRound.kind === "review"
+						? ("review-paused" as const)
+						: ("needs-input" as const),
+			};
+		}
+		if (
+			args.expiredBuildPause === true ||
+			threadActivationNeedsIncompleteSeed({ ...args, designSessionId })
+		) {
+			return { scope, stage: "incomplete" as const };
+		}
+	}
+	return { scope, stage: null };
+}
+
 /** The request-level duplicate/clawback semantics for an interrupted turn.
  * Ordinary chat re-drives use the SDK's regenerate trigger; a design build
  * must preserve its accumulated answered-question message, so its explicit
@@ -387,8 +435,8 @@ export function chatCallbackCanPublish(
 	);
 }
 
-/** A thread doc as the LOADERS return it: the stored shape plus two derived
- *  stamps. `resume_interrupted`: the row holds a live-stream marker whose app
+/** A thread doc as the LOADERS return it: the stored shape plus derived
+ *  stamps. A reaped build pause offers explicit resume only. `resume_interrupted`: the row holds a live-stream marker whose app
  *  no live run holds (a run killed mid-turn); level-triggered server-side (it
  *  stands until a re-drive's run retires the marker), consumed once per
  *  activation here. `run_paused`: the app's current holder is this thread's
@@ -397,6 +445,7 @@ export function chatCallbackCanPublish(
 export type LoadedThreadDoc = ThreadDoc & {
 	resume_interrupted?: boolean;
 	run_paused?: boolean;
+	expired_build_pause?: boolean;
 };
 
 /** Whether a loaded thread's interrupted turn should auto-re-drive. Barrier
@@ -456,6 +505,7 @@ export function authoritativeThreadActivationOptions(
 		| "active_stream_id"
 		| "resume_interrupted"
 		| "run_paused"
+		| "expired_build_pause"
 		| "messages"
 		| "design_session_id"
 	> & { input_round?: InputRound | null },
@@ -470,6 +520,7 @@ export function authoritativeThreadActivationOptions(
 		holderNonce: thread.holder_nonce,
 		inputRound: thread.input_round ?? null,
 		legacyInputPause: thread.input_round == null && thread.run_paused === true,
+		expiredBuildPause: thread.expired_build_pause === true,
 		resume,
 		redrive,
 		buildResume: (resume || redrive) && buildUnfinished,

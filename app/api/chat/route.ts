@@ -285,19 +285,18 @@ export async function POST(req: Request) {
 	 * real mode isn't loaded yet. The authoritative charge is derived from
 	 * the app row's own status once the app is created/loaded (`appReady` /
 	 * `cost` below) and re-checked inside the claim transaction. */
-	/* A typed continuation after waitForInput replaces this actor's paused hold
-	 * inside the locked claim transaction. Do not compare the balance with the
-	 * gross charge first: the transaction refunds the old marker and checks the
-	 * net debit atomically. The raw transcript shape plus the run capability
-	 * keeps this exception narrow; neither is authoritative, so the later claim
-	 * still proves every fact before generation. */
+	/* A chargeable answer to an input round (or a legacy waitForInput)
+	 * replaces this actor's paused hold. Checking gross balance before the
+	 * refund rejects an affordable answer. The locked claim verifies the
+	 * invitation, actor, holder and net debit before any generation. */
 	const replacesPausedHold =
 		parsed.data.redrive !== true &&
 		parsed.data.runId !== undefined &&
 		parsed.data.holderNonce !== undefined &&
 		(parsed.data.appId !== undefined ||
 			parsed.data.designSessionId !== undefined) &&
-		typedMessageResumesDesignWait(messages);
+		(parsed.data.inputRoundId !== undefined ||
+			typedMessageResumesDesignWait(messages));
 	const { chargeable, preflightCost } = creditGateDecision({
 		rawMessages: messages,
 		existingApp: parsed.data.appId !== undefined,
@@ -1785,6 +1784,7 @@ export async function POST(req: Request) {
 					 * reserved nothing. Every other terminal path: the drain-end finally,
 					 * `failRun`, the paused arm: is a POST that owns or continues the
 					 * holding run, so it defaults true. */
+					let heldApp = opts?.heldApp ?? true;
 					const pauseCommitFailed = paused && !committedInputRound;
 					if (pauseCommitFailed) {
 						paused = false;
@@ -1797,27 +1797,46 @@ export async function POST(req: Request) {
 							recoverable: true,
 							raw: "pause_commit_failed",
 						};
-						if (foldMessageId) {
-							try {
-								await clawBackThreadResponse({
-									target,
+						// A lost commit acknowledgement may hide a successful pause,
+						// even one already answered on a new stream under this very
+						// run and nonce. Retiring the original marker under the target
+						// and thread locks proves no answer can still consume it.
+						let retired = false;
+						try {
+							retired = await clawBackThreadResponse({
+								target,
+								threadId,
+								streamId,
+								pauseOwner: { runId: effectiveRunId, holderNonce },
+								messageId: foldMessageId ?? responseMessageId,
+								revertTo: foldSeed,
+							});
+						} catch (error) {
+							log.error(
+								"[chat] pause cleanup uncertain; leaving settlement to the current holder or reaper",
+								error,
+								{ threadId, streamId },
+							);
+						}
+						if (!retired) {
+							heldApp = false;
+							// Fetch fresh authorized state, never republish the old invitation.
+							writer.write({
+								type: "data-input-round-reconciliation",
+								data: {
+									code: "input_round_stale",
 									threadId,
-									streamId,
-									messageId: foldMessageId,
-									revertTo: foldSeed,
-								});
-							} catch (error) {
-								log.error(
-									"[chat] pause failure transcript cleanup failed; retaining interruption marker",
-									error,
-									{ threadId, streamId },
-								);
-							}
+									inputRound: null,
+									activeStreamId: null,
+								},
+								transient: true,
+							});
 						}
 					}
-					let heldApp = opts?.heldApp ?? true;
 					if (failure) usage.markRunFailed();
-					await usage.flush();
+					await usage.flush({
+						deferReservationRefund: pauseCommitFailed && !heldApp,
+					});
 					if (failure && heldApp) {
 						/* Failed-run terminal write: use the target that currently owns the
 						 * hold. A pre-app failure has no app to settle; a session that
@@ -2686,6 +2705,18 @@ export async function POST(req: Request) {
 				// construction. The route owns claims, billing and stream settlement.
 				if (designSessionRun !== undefined && !appReady) {
 					const design = designSessionRun;
+					if (target.kind === "app") {
+						// Progress belongs to the bound design, but this conversation's
+						// sends, retained sources and transcript still address the app.
+						writer.write({
+							type: "data-build-session",
+							data: {
+								designSessionId: design.designSessionId,
+								materializedAppId: target.appId,
+							},
+							transient: true,
+						});
+					}
 					/* The orchestration's cancellation seam. The run deliberately
 					 * ignores browser disconnects (it drains server-side), so
 					 * nothing fires this mid-run; aborting when the branch settles

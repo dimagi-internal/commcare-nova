@@ -1849,6 +1849,8 @@ describe("server-derived build-vs-edit mode", () => {
 		const wire = await responseText(response);
 		expect(wire).not.toContain('"fatal":true');
 
+		expect(wire).toContain('"type":"data-build-session"');
+		expect(wire).not.toContain('"type":"data-design-session"');
 		/* The stale EDIT claim rejected against the locked build-shaped row and
 		 * the retry adopted BUILD at the build rate. */
 		const firstClaim = claimAndReserveRunMock.mock.calls[0];

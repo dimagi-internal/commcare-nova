@@ -941,11 +941,19 @@ state, and holder state. The transcript keeps its original target. Pause and
 failure settlement resolve the current holder after orchestration, since the
 first save can transfer the run and its reservation to the app in that same
 request. The route holds `finish` until the commit. A failed pause
-closes honestly through the failure/cleanup path and publishes no pending receipt.
+closes through the failure/cleanup path and publishes no pending receipt.
+A free answer inherits the same run and nonce on a different stream. After
+an ambiguous pause acknowledgement, only the writer that retires its original
+marker under the thread lock may settle the hold. A stale or uncertain writer
+records its usage and leaves the reservation to the current holder or reaper.
+A reaped app pause projects `expired_build_pause` in place of the expired
+invitation so a reload can resume the saved build.
 Continuation checks the exact pending invitation under actor, target, and thread
 locks before renewing or replacing the holder, then admits history and consumes
 the invitation in the same transaction. Chargeable text and attachment answers
-include their reservation replacement in that transaction too. A holder nonce or an answered transcript alone grants
+include their reservation replacement in that transaction too. For a server
+round the locked net debit decides affordability, even if the balance before
+the refund is below the edit price. A holder nonce or an answered transcript alone grants
 no new continuation. Duplicate/stale requests return reconciliation without
 changing history or holder state. Question answers must match the stored calls
 and input; message and review invitations require new user input. Legacy clients

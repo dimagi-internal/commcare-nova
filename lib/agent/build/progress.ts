@@ -52,9 +52,9 @@ export function deriveInterruptedMaterializedBuildStage(
 	session: StageFoldSession,
 	head: OrchestrationHead | null,
 ): DesignBuildStage {
-	return head?.state.kind === "finished" ||
-		head?.state.kind === "failed" ||
-		head?.state.kind === "awaiting-input"
+	// An errored app has no pending invitation. In particular, a reaped
+	// pause keeps its old orchestration head but loses the answering holder.
+	return head?.state.kind === "finished" || head?.state.kind === "failed"
 		? deriveDesignBuildStage(session, head)
 		: "incomplete";
 }

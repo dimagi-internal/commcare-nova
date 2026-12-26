@@ -286,7 +286,7 @@ export default async function BuilderPage({
 	const materializedStage =
 		materializedDesign === null
 			? null
-			: (app.status === "error"
+			: (app.status === "error" || initialThread?.expired_build_pause === true
 					? deriveInterruptedMaterializedBuildStage
 					: deriveDesignBuildStage)(materializedDesign, materializedHead);
 	if (

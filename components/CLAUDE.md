@@ -156,6 +156,10 @@ On refresh and every thread switch, a loaded conversation keeps its stored
 design-session id, including a null id for an app thread. An app thread can
 continue a build and show its progress while still addressing the app. Only a
 page without a loaded conversation can seed its id from the design itself.
+An app thread receives `data-build-session` for progress only. A reload or
+reconnect restores its own progress without changing the target of a send.
+An expired build pause offers Resume build with the saved plan. Its previous
+invitation can no longer accept an answer.
 
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible

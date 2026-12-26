@@ -28,6 +28,7 @@ import {
 	rememberDesignBuildResumeEligibility,
 	retireProjectAttachmentRefs,
 	threadActivationNeedsIncompleteSeed,
+	threadActivationProgress,
 	threadResumeHealPath,
 	threadResumeHealTarget,
 	trailingDesignWaitsForInput,
@@ -370,6 +371,7 @@ describe("authoritative thread activation", () => {
 			holderNonce: "00000000-0000-4000-8000-000000000001",
 			inputRound: null,
 			legacyInputPause: false,
+			expiredBuildPause: false,
 			resume: true,
 			redrive: false,
 			buildResume: true,
@@ -645,6 +647,69 @@ describe("new-app Project handoff", () => {
 });
 
 describe("post-resume transcript healing", () => {
+	it("restores an app-owned build without changing its send target or confusing a reaped pause for a pending review", () => {
+		const known = { designSessionId: "bound", materializedAppId: "app" };
+		const thread = {
+			run_id: "run",
+			design_session_id: null,
+			active_stream_id: null,
+			messages: [],
+		};
+		const idle = authoritativeThreadActivationOptions(thread, true);
+		const input = {
+			...idle,
+			known,
+			materializedAppId: "app",
+			resumableDesignSessionIds: new Set(["bound"]),
+		};
+		expect(idle.designSessionId).toBeNull();
+		expect(threadActivationProgress(input)).toEqual({
+			scope: known,
+			stage: "incomplete",
+		});
+		expect(threadActivationProgress({ ...input, known: undefined })).toBeNull();
+		expect(
+			threadActivationProgress({ ...input, materializedAppId: "other" }),
+		).toBeNull();
+		expect(
+			threadActivationProgress({ ...input, buildUnfinished: false }),
+		).toBeNull();
+		expect(threadActivationProgress({ ...input, resume: true })).toEqual({
+			scope: known,
+			stage: null,
+		});
+		const pending = authoritativeThreadActivationOptions(
+			{
+				...thread,
+				run_paused: true,
+				input_round: {
+					id: "review",
+					kind: "review",
+					state: "pending",
+					assistantMessageId: "message",
+					toolCallIds: [],
+					acceptedStreamId: null,
+				},
+			},
+			true,
+		);
+		expect(threadActivationProgress({ ...input, ...pending })).toEqual({
+			scope: known,
+			stage: "review-paused",
+		});
+		const expired = authoritativeThreadActivationOptions(
+			{ ...thread, expired_build_pause: true },
+			true,
+		);
+		expect(expired.redrive).toBe(false);
+		expect(
+			threadActivationProgress({
+				...input,
+				...expired,
+				resumableDesignSessionIds: new Set(),
+			}),
+		).toEqual({ scope: known, stage: "incomplete" });
+	});
 	it("uses the design-session authority before an app exists", () => {
 		const target = threadResumeHealTarget(undefined, "design-1");
 		expect(target).toEqual({ kind: "design-session", id: "design-1" });

@@ -158,6 +158,8 @@ export type LoadedThreadMeta = ThreadMeta & { resume_interrupted?: boolean };
 export type LoadedThread = ThreadDoc & {
 	resume_interrupted?: boolean;
 	run_paused?: boolean;
+	/** A reaped build has no live invitation, but can be resumed explicitly. */
+	expired_build_pause?: boolean;
 };
 
 /** First user text in the incoming history, truncated for the thread list. */
@@ -1067,15 +1069,19 @@ export async function clawBackThreadResponse(args: {
 	target: ThreadTarget;
 	threadId: string;
 	streamId: string;
+	/** During an ambiguous pause failure a free answer may already own the
+	 * same run and nonce on a different stream. Only a successful retirement
+	 * of this exact stream authorizes the caller to settle the reservation. */
+	pauseOwner?: { runId: string; holderNonce: string };
 	/** The message id the run's fold owns — the only id this write may touch. */
 	messageId: string;
 	/** Pre-run seed for a continuation; absent means delete the message. */
 	revertTo?: UIMessage;
-}): Promise<void> {
+}): Promise<boolean> {
 	const now = new Date().toISOString();
-	await withAppTx(async (tx) => {
+	return withAppTx(async (tx) => {
 		const authority = await lockGenerationTargetAuthority(tx, args.target);
-		if (!authority) return;
+		if (!authority) return false;
 		await lockThreadIdentity(tx, args.threadId);
 		/* Inline for the row-lock scanner, as above. */
 		const rowQuery = tx
@@ -1083,6 +1089,8 @@ export async function clawBackThreadResponse(args: {
 			.select([
 				threadMessagesSql().as("messages"),
 				"active_stream_id",
+				"active_holder_nonce",
+				"run_id",
 				"clawed_back_ids",
 			])
 			.where("thread_id", "=", args.threadId)
@@ -1091,8 +1099,13 @@ export async function clawBackThreadResponse(args: {
 			? rowQuery.where("app_id", "=", args.target.appId)
 			: rowQuery.where("design_session_id", "=", args.target.designSessionId)
 		).executeTakeFirst();
-		if (!row) return;
-		if (row.active_stream_id !== args.streamId) return;
+		if (!row || row.active_stream_id !== args.streamId) return false;
+		if (
+			args.pauseOwner &&
+			(row.run_id !== args.pauseOwner.runId ||
+				row.active_holder_nonce !== args.pauseOwner.holderNonce)
+		)
+			return false;
 		const revertTo =
 			args.revertTo && args.revertTo.id === args.messageId
 				? stripAssistantAttachmentMetadata(args.revertTo, {
@@ -1130,6 +1143,7 @@ export async function clawBackThreadResponse(args: {
 				),
 			})
 			.execute();
+		return true;
 	});
 }
 
@@ -1256,6 +1270,7 @@ async function reconcileDeadMarkers<
  * design-session target with a bound app (materialized) reads the APP's
  * holder — run authority delegated exactly as the writers delegate it. */
 interface TargetHolderProjection {
+	expiredBuildRunId?: string | null;
 	live: boolean;
 	paused: boolean;
 	holderIdentity: import("./runLiveness").RunHolderIdentity | null;
@@ -1272,7 +1287,7 @@ async function readTargetHolderProjection(
 	if (target.kind === "app") {
 		const app = await db
 			.selectFrom("apps")
-			.select([...LEASE_COLUMNS])
+			.select([...LEASE_COLUMNS, "error_type"])
 			.where("id", "=", target.appId)
 			.executeTakeFirst();
 		if (!app) return null;
@@ -1284,6 +1299,10 @@ async function readTargetHolderProjection(
 					? (app.res_user_id ?? app.owner)
 					: null;
 		return {
+			expiredBuildRunId:
+				app.status === "error" && app.error_type === "paused_timeout"
+					? app.run_id
+					: null,
 			live: lease.live,
 			paused: lease.paused,
 			holderIdentity: lease.holderIdentity,
@@ -1451,6 +1470,10 @@ export async function loadThread(
 		...projected,
 		...(reconciled.resume_interrupted ? { resume_interrupted: true } : {}),
 		...(runPaused ? { run_paused: true } : {}),
+		...(holder?.expiredBuildRunId === doc.run_id &&
+		reconciled.input_round?.state === "pending"
+			? { expired_build_pause: true }
+			: {}),
 	};
 }
 

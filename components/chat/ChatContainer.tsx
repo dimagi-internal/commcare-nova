@@ -148,7 +148,7 @@ import {
 	rememberDesignBuildResumeEligibility,
 	retireProjectAttachmentRefs,
 	shouldAutoRedrive,
-	threadActivationNeedsIncompleteSeed,
+	threadActivationProgress,
 	threadResumeHealPath,
 	threadResumeHealTarget,
 	trailingTypedDesignWaitContinuation,
@@ -548,6 +548,20 @@ function createChatInstance(
 			const sessionApi = sessionStoreRef.current;
 			if (!docApi || !sessionApi) return;
 
+			// An app thread continuing an unfinished build needs the design's
+			// progress frames, while its subsequent sends still address the app.
+			if (type === "data-build-session") {
+				const scope = parseDesignSessionScope(data);
+				if (
+					scope?.materializedAppId &&
+					scope.materializedAppId === sessionApi.getState().appId
+				) {
+					sessionApi.getState().markBuildUnfinished();
+					designProgressStore.getState().beginSession(scope);
+				}
+				return;
+			}
+
 			/* The turn's design-session scope always refreshes durable thread
 			 * lineage. It activates design progress only while the accepted build is
 			 * unfinished: an ordinary edit of the materialized, completed app still
@@ -915,6 +929,7 @@ export function ChatContainer({
 				holderNonce?: string;
 				inputRound?: InputRound | null;
 				legacyInputPause?: boolean;
+				expiredBuildPause?: boolean;
 				resume?: boolean;
 				buildResume?: boolean;
 				buildUnfinished?: boolean;
@@ -941,39 +956,31 @@ export function ChatContainer({
 				resumableDesignSessionIdsRef.current,
 				priorProgress,
 			);
+			const progress = threadActivationProgress({
+				designSessionId: opts?.designSessionId,
+				materializedAppId: sessionStoreRef.current?.getState().appId ?? null,
+				known:
+					activeChatRef.current?.id === init.threadId
+						? priorProgress
+						: initialThread?.thread_id === init.threadId
+							? initialDesignSession
+							: undefined,
+				buildUnfinished: opts?.buildUnfinished === true,
+				resume: opts?.resume === true,
+				redrive: opts?.redrive === true,
+				inputRound: opts?.inputRound,
+				expiredBuildPause: opts?.expiredBuildPause,
+				resumableDesignSessionIds: resumableDesignSessionIdsRef.current,
+			});
 			designProgressStore.getState().reset();
-			if (opts?.designSessionId) {
-				const materializedAppId =
-					sessionStoreRef.current?.getState().appId ?? null;
-				if (
-					threadActivationNeedsIncompleteSeed({
-						designSessionId: opts.designSessionId,
-						buildUnfinished: opts.buildUnfinished === true,
-						resume: opts.resume === true,
-						redrive: opts.redrive === true,
-						resumableDesignSessionIds: resumableDesignSessionIdsRef.current,
-					})
-				) {
-					designProgressStore.getState().seedSession({
-						designSessionId: opts.designSessionId,
-						materializedAppId,
-						stage: "incomplete",
-						revision: 0,
-					});
-				} else if (
-					designSessionScopeTracksProgress(
-						{
-							designSessionId: opts.designSessionId,
-							materializedAppId,
-						},
-						opts.buildUnfinished === true,
-					)
-				) {
-					designProgressStore.getState().beginSession({
-						designSessionId: opts.designSessionId,
-						materializedAppId,
-					});
-				}
+			if (progress?.stage) {
+				designProgressStore.getState().seedSession({
+					...progress.scope,
+					stage: progress.stage,
+					revision: 0,
+				});
+			} else if (progress) {
+				designProgressStore.getState().beginSession(progress.scope);
 			}
 			return createChatInstance(
 				init,
@@ -997,7 +1004,14 @@ export function ChatContainer({
 				refreshInputRound,
 			);
 		},
-		[designProgressStore, projectToast, refreshInputRound, scopeEpoch],
+		[
+			designProgressStore,
+			initialThread?.thread_id,
+			initialDesignSession,
+			projectToast,
+			refreshInputRound,
+			scopeEpoch,
+		],
 	);
 
 	/* The session store is recreated inside `BuilderSessionProvider` on every

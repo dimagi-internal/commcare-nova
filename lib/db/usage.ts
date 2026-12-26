@@ -528,7 +528,14 @@ export class UsageAccumulator {
 	 * the independent refund writer swallow their own errors so finalization
 	 * never blocks on observability failures.
 	 */
-	async flush(): Promise<void> {
+	async flush(
+		options: {
+			/** A pause with an ambiguous acknowledgement may have handed the
+			 * reservation to an answering stream on the very same nonce. Preserve
+			 * all spend accounting and leave settlement to that stream or reaper. */
+			deferReservationRefund?: boolean;
+		} = {},
+	): Promise<void> {
 		if (this._finalized) return;
 		this._finalized = true;
 
@@ -616,6 +623,7 @@ export class UsageAccumulator {
 		// which on a run that actually did work is the wrong-refund symptom of a
 		// flush that captured an empty accumulator.
 		const reservationBooked =
+			!options.deferReservationRefund &&
 			this.seed.didReserve &&
 			!!this.seed.reservedAmount &&
 			!!this.seed.chargePeriod;

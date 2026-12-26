@@ -53,6 +53,7 @@ export async function commitThreadInputPause(args: {
 			.select([
 				"input_round",
 				"active_stream_id",
+				"run_id",
 				"active_holder_nonce",
 				"app_id",
 				"design_session_id",
@@ -64,15 +65,24 @@ export async function commitThreadInputPause(args: {
 				? existing?.app_id === args.target.appId
 				: existing?.design_session_id === args.target.designSessionId;
 		if (
-			sameTarget &&
-			existing?.active_stream_id === null &&
-			existing.active_holder_nonce === args.holderNonce &&
+			!sameTarget ||
+			existing?.run_id !== args.runId ||
+			existing.active_holder_nonce !== args.holderNonce
+		)
+			throw new RunHolderLostError("superseded");
+		if (
+			existing.active_stream_id === null &&
 			existing.input_round?.id === round.id &&
 			existing.input_round.state === "pending"
 		) {
 			committedRound = inputRoundSchema.parse(existing.input_round);
 			return false as const;
 		}
+		// The target writer already holds the authority lock. A free answer
+		// renews that same holder, so reject an older stream before its
+		// orchestration callback can append a second pause.
+		if (existing.active_stream_id !== args.streamId)
+			throw new RunHolderLostError("superseded");
 		await args.commitState?.(tx);
 		await persistResponseSnapshot(
 			{

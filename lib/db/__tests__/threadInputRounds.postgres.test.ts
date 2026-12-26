@@ -70,10 +70,7 @@ const answered: UIMessage = {
 	),
 };
 
-async function seed(
-	kind: "app" | "design-session",
-	pauseKind: "questions" | "message" | "review" = "questions",
-) {
+async function startTurn(kind: "app" | "design-session") {
 	const period = getCurrentPeriod();
 	await h.seedCreditMonth(ACTOR, period, {
 		allowance: 1000,
@@ -123,6 +120,14 @@ async function seed(
 		messages: [user],
 		expectedProjectId: PROJECT,
 	});
+	return { target, period };
+}
+
+async function seed(
+	kind: "app" | "design-session",
+	pauseKind: "questions" | "message" | "review" = "questions",
+) {
+	const { target, period } = await startTurn(kind);
 	const round = await commitThreadInputPause({
 		target,
 		threadId: THREAD,
@@ -180,13 +185,13 @@ async function snapshot(target: GenerationTarget) {
 
 for (const kind of ["app", "design-session"] as const)
 	describe(`${kind} input round`, () => {
-		it("commits the pending invitation, final response and pause together; a failed state commit changes nothing", async () => {
+		it("publishes only the committed invitation and replays only the exact receipt", async () => {
 			const { target, round } = await seed(kind);
 			const before = await snapshot(target);
 			expect(before.thread.active_stream_id).toBeNull();
 			expect(before.thread.input_round).toEqual(round);
 			expect(before.holder.awaiting_input).toBe(true);
-			await expect(
+			const retry = (origin: string) =>
 				commitThreadInputPause({
 					target,
 					threadId: THREAD,
@@ -199,18 +204,26 @@ for (const kind of ["app", "design-session"] as const)
 					responseMessage: question,
 					pause: {
 						kind: "questions",
-						origin: "durable-call-origin",
+						origin,
 						toolCallIds: ["question-call"],
 					},
 					commitState: async () => {
 						throw new Error("Committed pause state must not append twice");
 					},
-				}),
-			).resolves.toEqual(round);
+				});
+			await expect(retry("durable-call-origin")).resolves.toEqual(round);
+			await expect(retry("different-origin")).rejects.toMatchObject({
+				outcome: "superseded",
+			});
 			expect(await snapshot(target)).toEqual(before);
 			expect((await loadThread(target, THREAD, ACTOR))?.input_round).toEqual(
 				round,
 			);
+		});
+
+		it("rolls back a failed state commit on the active stream", async () => {
+			const { target } = await startTurn(kind);
+			const before = await snapshot(target);
 			await expect(
 				commitThreadInputPause({
 					target,
