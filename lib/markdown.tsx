@@ -32,28 +32,11 @@
  */
 
 import Markdown, { type MarkdownToJSX, RuleType } from "markdown-to-jsx";
-import { Fragment, type ReactNode, useMemo } from "react";
+import { useMemo } from "react";
 import { isInlinePicture } from "@/lib/links/inlinePicture";
 import { isOpenableAddress } from "@/lib/links/openableAddress";
 
 export type RenderRule = NonNullable<MarkdownToJSX.Options["renderRule"]>;
-
-export function composeRenderRules(
-	...rules: (MarkdownToJSX.Options["renderRule"] | undefined)[]
-): MarkdownToJSX.Options["renderRule"] {
-	const defined = rules.filter(Boolean) as RenderRule[];
-	if (defined.length === 0) return undefined;
-	if (defined.length === 1) return defined[0];
-	return (next, node, renderChildren, state) => {
-		let i = 0;
-		const chain = (): ReactNode => {
-			if (i >= defined.length) return next();
-			const rule = defined[i++];
-			return rule(chain, node, renderChildren, state);
-		};
-		return chain();
-	};
-}
 
 /* ---------------------------------------------------------------------------
  * Chat security overrides
@@ -142,22 +125,21 @@ const RAW_HTML_TAGS = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g;
  * newlines in their text for the preview's CSS break-spaces. */
 function labelTextRule(
 	rendering: LabelMarkdownRendering,
+	chipRule?: RenderRule,
 ): RenderRule | undefined {
 	if (rendering.html === "literal" && rendering.singleNewline === "break")
-		return undefined;
+		return chipRule;
 	return (next, node, renderChildren, state) => {
 		if (node.type !== RuleType.text) return next();
 		let text = node.text;
-		if (rendering.html === "dropped") text = text.replace(RAW_HTML_TAGS, "");
+		// A tag between soft breaks keeps them separate until it is dropped.
 		if (rendering.singleNewline === "space")
 			text = text.replace(/\n+/g, (run) => (run.length === 1 ? " " : run));
-		// A chip can share this node with a soft break. Pass the adjusted
-		// text through the renderer so the chip still gets its turn.
-		return text === node.text ? (
-			next()
-		) : (
-			<Fragment key={state.key}>{renderChildren({ ...node, text })}</Fragment>
-		);
+		if (rendering.html === "dropped") text = text.replace(RAW_HTML_TAGS, "");
+		// Give chips and their fallback the same cleaned text. Rendering it
+		// as a child would run this rule again and strip newly adjacent text.
+		if (chipRule === undefined) return text;
+		return chipRule(() => text, { ...node, text }, renderChildren, state);
 	};
 }
 
@@ -239,17 +221,6 @@ export function labelMarkdownOptions(
 	return options;
 }
 
-/** Compose a chip-detecting renderRule on top of existing options. */
-export function withChipInjection(
-	baseOptions: MarkdownToJSX.Options,
-	chipRule: RenderRule,
-): MarkdownToJSX.Options {
-	return {
-		...baseOptions,
-		renderRule: composeRenderRules(baseOptions.renderRule, chipRule),
-	};
-}
-
 /* ---------------------------------------------------------------------------
  * Wrapper components
  * ------------------------------------------------------------------------ */
@@ -270,9 +241,9 @@ interface PreviewMarkdownProps {
 	 * Use when the markdown content lives inside a <span> or other inline context.
 	 */
 	inline?: boolean;
-	/** A text-node rule layered on the label's own (`withChipInjection`):
-	 *  `LabelContent`'s reference chips. Keep its identity stable across
-	 *  renders, as markdown-to-jsx re-parses on a new options object. */
+	/** `LabelContent`'s reference chips read the runtime's formatted text.
+	 *  Keep the rule stable across renders, as markdown-to-jsx re-parses
+	 *  on a new options object. */
 	textRule?: RenderRule;
 }
 
@@ -286,8 +257,11 @@ export function PreviewMarkdown({
 }: PreviewMarkdownProps) {
 	const base = labelMarkdownOptions(rendering, inline);
 	const options = useMemo(
-		() => (textRule === undefined ? base : withChipInjection(base, textRule)),
-		[base, textRule],
+		() =>
+			textRule === undefined
+				? base
+				: { ...base, renderRule: labelTextRule(rendering, textRule) },
+		[base, rendering, textRule],
 	);
 	return <Markdown options={options}>{children}</Markdown>;
 }

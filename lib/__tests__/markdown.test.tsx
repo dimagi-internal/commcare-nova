@@ -1,14 +1,10 @@
-import Markdown, { type MarkdownToJSX, RuleType } from "markdown-to-jsx";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
 	ChatMarkdown,
-	composeRenderRules,
 	type LabelMarkdownRendering,
-	labelMarkdownOptions,
 	PREVIEW_LABEL_RENDERING,
 	PreviewMarkdown,
-	withChipInjection,
 } from "../markdown";
 import { LabelContent } from "../references/LabelContent";
 
@@ -230,14 +226,23 @@ describe("a label's text on the builder's page", () => {
 	});
 
 	it("holds the same policy with reference chips layered on", () => {
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), (next) =>
-			next(),
-		);
 		const output = html(
-			<Markdown options={options}>
-				{"https://bare.example [x](file:///etc) ![p](https://a.example/p.png)"}
-			</Markdown>,
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={WEB_APPS}
+				label={{
+					parts: [
+						{ kind: "case-ref", caseType: "case", property: "region" },
+						{
+							kind: "text",
+							text: " https://bare.example [x](file:///etc) ![p](https://a.example/p.png)",
+						},
+					],
+				}}
+			/>,
 		);
+		expect(output).toContain('data-reference-repair="case-ref"');
 		expect(output).not.toContain("<a");
 		expect(output).not.toContain("<img");
 	});
@@ -259,6 +264,15 @@ describe("breaks behavior", () => {
 		expect(label("line 1\nline 2")).toContain("<br/>");
 	});
 
+	it("classifies soft breaks before dropping Android's inline tags", () => {
+		const output = html(
+			<PreviewMarkdown inline rendering={ANDROID}>
+				{"First\n<b>\nSecond\n</b>\nThird"}
+			</PreviewMarkdown>,
+		);
+		expect(output).toContain("First  Second  Third");
+	});
+
 	it("joins only soft breaks on Android, keeping hard breaks and blank lines in inline choices", () => {
 		const text = "First\nSecond  \nThird\n\nFourth";
 		for (const rendering of [WEB_APPS, ANDROID]) {
@@ -276,89 +290,7 @@ describe("breaks behavior", () => {
 	});
 });
 
-/* ---------------------------------------------------------------------------
- * composeRenderRules
- * ------------------------------------------------------------------------ */
-
-describe("composeRenderRules", () => {
-	/** Helper: a renderRule that matches text containing a marker and replaces it. */
-	function markerRule(
-		marker: string,
-		replacement: string,
-	): NonNullable<MarkdownToJSX.Options["renderRule"]> {
-		return (next, node, _renderChildren, state) => {
-			if (
-				node.type === RuleType.text &&
-				typeof node.text === "string" &&
-				node.text.includes(marker)
-			) {
-				return (
-					<span key={state.key}>{node.text.replace(marker, replacement)}</span>
-				);
-			}
-			return next();
-		};
-	}
-
-	it("returns undefined when no rules are provided", () => {
-		expect(composeRenderRules()).toBeUndefined();
-	});
-
-	it("returns the single rule when only one is provided", () => {
-		const rule = markerRule("x", "y");
-		expect(composeRenderRules(rule)).toBe(rule);
-	});
-
-	it("first rule takes priority when both match", () => {
-		const composed = composeRenderRules(
-			markerRule("hello", "FIRST"),
-			markerRule("hello", "SECOND"),
-		);
-		expect(composed).toBeDefined();
-		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
-		);
-		expect(output).toContain("FIRST");
-		expect(output).not.toContain("SECOND");
-	});
-
-	it("falls through to second rule when first does not match", () => {
-		const composed = composeRenderRules(
-			markerRule("NOMATCH", "FIRST"),
-			markerRule("hello", "SECOND"),
-		);
-		expect(composed).toBeDefined();
-		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
-		);
-		expect(output).toContain("SECOND");
-	});
-
-	it("falls through to default rendering when no rules match", () => {
-		const composed = composeRenderRules(
-			markerRule("NOMATCH1", "FIRST"),
-			markerRule("NOMATCH2", "SECOND"),
-		);
-		expect(composed).toBeDefined();
-		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
-		);
-		expect(output).toContain("hello world");
-	});
-
-	it("filters out undefined rules", () => {
-		const rule = markerRule("hello", "MATCH");
-		const composed = composeRenderRules(undefined, rule, undefined);
-		/* Should simplify to the single rule. */
-		expect(composed).toBe(rule);
-	});
-});
-
-/* ---------------------------------------------------------------------------
- * withChipInjection
- * ------------------------------------------------------------------------ */
-
-describe("withChipInjection", () => {
+describe("reference chips in a label", () => {
 	it("applies the runtime's soft break rule on both sides of a reference chip", () => {
 		// Without a provider the typed reference draws its repair chip. The
 		// chip consumes its text node, so a text-only break rule missed both.
@@ -384,15 +316,20 @@ describe("withChipInjection", () => {
 		}
 	});
 
-	it("preserves breaks behavior when chip rule does not match", () => {
-		const chipRule: NonNullable<MarkdownToJSX.Options["renderRule"]> = (next) =>
-			next();
-
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), chipRule);
-		const output = html(
-			<Markdown options={options}>{"line 1\nline 2"}</Markdown>,
-		);
-		expect(output).toContain("<br/>");
+	it("keeps the runtime's formatting when the text has no reference", () => {
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<LabelContent
+					className=""
+					isEditMode
+					rendering={rendering}
+					label={{ parts: [{ kind: "text", text: "First\nSecond" }] }}
+				/>,
+			);
+			expect(output).toContain(
+				rendering === WEB_APPS ? "First<br/>Second" : "First Second",
+			);
+		}
 	});
 });
 
@@ -439,6 +376,15 @@ describe("PreviewMarkdown's label rendering", () => {
 		expect(output).not.toContain("<img");
 		expect(output).not.toContain("&lt;b&gt;");
 		expect(visibleText(output)).toBe("a b x c");
+	});
+
+	it("keeps literal angle brackets exposed by dropping Android's inline tags", () => {
+		const output = html(
+			<PreviewMarkdown inline rendering={ANDROID}>
+				{"Use &lt;<b>name</b>&gt;"}
+			</PreviewMarkdown>,
+		);
+		expect(output).toContain("Use &lt;name&gt;");
 	});
 
 	it("drops raw HTML and still breaks lines where the runtime breaks them", () => {
