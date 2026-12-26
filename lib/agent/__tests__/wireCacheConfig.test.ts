@@ -1,6 +1,7 @@
 /** The actual Solutions Architect factory, prompt composition, provider and SDK
  * send to a native loopback Responses peer. This proves outbound settings and
  * stable input prefixes; it makes no claim about a live provider cache hit. */
+import type { ServerResponse } from "node:http";
 import type { ModelMessage } from "ai";
 import { describe, expect, it, vi } from "vitest";
 import { MODEL_ROLES } from "@/lib/models";
@@ -9,7 +10,12 @@ import { buildAppStateMessage, markStablePrefixBoundary } from "../prompts";
 import { createSolutionsArchitect } from "../solutionsArchitect";
 import { expectAdmittedDoc, surveyFixture } from "./admittedFixture";
 import { makeTestContext } from "./fixtures";
-import { withResponsesPeer } from "./responsesPeer";
+import {
+	beginAcceptedResponse,
+	endFailedResponse,
+	respondWithObject,
+	withResponsesPeer,
+} from "./responsesPeer";
 
 // This suite does no tool work. A step still refreshes its run lease, whose
 // persistence is covered separately; retain every model/request owner.
@@ -42,6 +48,37 @@ interface CapturedBody {
 		parameters?: unknown;
 		defer_loading?: boolean;
 	}>;
+}
+
+function editTurn(
+	transport: typeof globalThis.fetch,
+	doc = expectAdmittedDoc(surveyFixture()),
+) {
+	const { ctx, usage } = makeTestContext({ appId: doc.appId, transport });
+	const agent = createSolutionsArchitect(ctx, {
+		invoke: async () => {
+			throw new Error("This provider-wire check does not invoke tools.");
+		},
+		snapshot: async () => ({
+			mode: "canonical",
+			doc,
+			revision: 0,
+			canonicalSeq: 0,
+			projectId: ctx.projectId,
+		}),
+		status: async () => ({
+			workId: "wire-check",
+			appId: doc.appId,
+			projectId: ctx.projectId,
+			revision: null,
+			pendingChanges: 0,
+			stale: false,
+			savedRevision: 0,
+			app: appOverview(doc),
+			diagnostics: null,
+		}),
+	});
+	return { agent, ctx, usage };
 }
 
 async function captureEditTurns(
@@ -112,33 +149,8 @@ async function captureEditTurns(
 				});
 				const appState = buildAppStateMessage(doc);
 				if (!appState) throw new Error("Admitted app has no state message");
-				const { ctx, usage } = makeTestContext({ appId: "a-probe", transport });
+				const { agent, ctx, usage } = editTurn(transport, doc);
 				try {
-					const agent = createSolutionsArchitect(ctx, {
-						invoke: async () => {
-							throw new Error(
-								"This provider-wire check does not invoke tools.",
-							);
-						},
-						snapshot: async () => ({
-							mode: "canonical",
-							doc,
-							revision: 0,
-							canonicalSeq: 0,
-							projectId: ctx.projectId,
-						}),
-						status: async () => ({
-							workId: "wire-check",
-							appId: doc.appId,
-							projectId: ctx.projectId,
-							revision: null,
-							pendingChanges: 0,
-							stale: false,
-							savedRevision: 0,
-							app: appOverview(doc),
-							diagnostics: null,
-						}),
-					});
 					const result = await agent.generate({
 						messages: [...markStablePrefixBoundary(history), appState],
 					});
@@ -162,6 +174,80 @@ async function captureEditTurns(
 }
 
 describe("actual SA edit-turn Responses wire", () => {
+	it("charges both attempts of one edit step without exposing the failed response", async () => {
+		let first: ServerResponse | undefined;
+		let requests = 0;
+		await withResponsesPeer(
+			(request, response) => {
+				request.resume();
+				requests++;
+				if (first) return respondWithObject(response, "Ready.");
+				first = response;
+				beginAcceptedResponse(response);
+			},
+			async (_provider, transport) => {
+				const { agent, ctx, usage } = editTurn(transport);
+				try {
+					const result = await agent.stream({ prompt: "Review this app." });
+					const parts = [];
+					for await (const part of result.stream) {
+						// The SDK exposes response metadata as step start only after
+						// the provider hands off the accepted stream.
+						if (part.type === "start-step" && first && !first.writableEnded)
+							endFailedResponse(first);
+						parts.push(part);
+					}
+					expect(await result.text).toBe("Ready.");
+					expect(parts.some((part) => part.type === "raw")).toBe(false);
+					expect(JSON.stringify(parts)).not.toContain("private-provider-data");
+					expect(usage.snapshot()).toMatchObject({
+						inputTokens: 19,
+						outputTokens: 9,
+						cacheReadTokens: 6,
+						cacheWriteTokens: 1,
+						stepCount: 1,
+					});
+					expect(
+						usage.costBreakdown()[MODEL_ROLES.followUpEditor.modelId],
+					).toMatchObject({ calls: 2 });
+				} finally {
+					await ctx.stopRunLeaseHeartbeat();
+				}
+			},
+		);
+		expect(requests).toBe(2);
+	});
+
+	it("charges a terminal refusal with usage even when no edit step completes", async () => {
+		let requests = 0;
+		await withResponsesPeer(
+			(request, response) => {
+				request.resume();
+				requests++;
+				response.writeHead(200, { "content-type": "text/event-stream" });
+				endFailedResponse(response, "insufficient_quota");
+			},
+			async (_provider, transport) => {
+				const { agent, ctx, usage } = editTurn(transport);
+				try {
+					const result = await agent.stream({ prompt: "Review this app." });
+					const errors = [];
+					for await (const part of result.stream)
+						if (part.type === "error") errors.push(part.error);
+					expect(errors).toHaveLength(1);
+					expect(usage.snapshot()).toMatchObject({
+						inputTokens: 8,
+						outputTokens: 2,
+						stepCount: 0,
+					});
+				} finally {
+					await ctx.stopRunLeaseHeartbeat();
+				}
+			},
+		);
+		expect(requests).toBe(1);
+	});
+
 	it("rejects an empty question round and lets the actual SDK repair it without pausing", async () => {
 		const bodies = await captureEditTurns(true);
 		expect(bodies).toHaveLength(3);

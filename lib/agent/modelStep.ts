@@ -12,6 +12,7 @@ import {
 } from "ai";
 import { projectModelHistoryFromNewestCompaction } from "@/lib/chat/compaction";
 import { type ReasoningEffort, reasoningProviderOptions } from "@/lib/models";
+import { modelAttemptUsage } from "./modelAttemptUsage";
 import { AgentModelStepError } from "./modelStepError";
 
 export interface AgentModelStep {
@@ -64,8 +65,9 @@ export function productionModelStep(
 	}) => {
 		signal.throwIfAborted();
 		const base = reasoningProviderOptions(reasoningEffort, { promptCacheKey });
+		const attempts = modelAttemptUsage(model);
 		const result = streamText({
-			model,
+			model: attempts.model,
 			instructions: system,
 			// Only this durable orchestrator supplies system messages in history.
 			// SDK 7 requires an explicit opt-in to preserve their tail position.
@@ -97,6 +99,14 @@ export function productionModelStep(
 			result.finishReason,
 		] as const;
 		const settled = Promise.allSettled(pending);
+		async function failure(cause: unknown) {
+			const values = await settled;
+			return new AgentModelStepError(
+				cause,
+				attempts.takeFailure() ??
+					(values[3].status === "fulfilled" ? values[3].value : undefined),
+			);
+		}
 		try {
 			for await (const part of result.stream) {
 				if (
@@ -112,19 +122,11 @@ export function productionModelStep(
 				}
 			}
 		} catch (error) {
-			const values = await settled;
-			throw new AgentModelStepError(
-				error,
-				values[3].status === "fulfilled" ? values[3].value : undefined,
-			);
+			throw await failure(error);
 		}
 		const values = await settled;
 		const failed = values.find((value) => value.status === "rejected");
-		if (failed?.status === "rejected")
-			throw new AgentModelStepError(
-				failed.reason,
-				values[3].status === "fulfilled" ? values[3].value : undefined,
-			);
+		if (failed?.status === "rejected") throw await failure(failed.reason);
 		const [
 			toolCalls,
 			text,

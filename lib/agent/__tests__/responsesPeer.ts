@@ -131,6 +131,40 @@ export function respondWithObject(
 	response.end();
 }
 
+export function beginAcceptedResponse(response: ServerResponse): void {
+	response.writeHead(200, {
+		"content-type": "text/event-stream",
+		"retry-after-ms": "0",
+	});
+	response.write(
+		'data: {"type":"response.created","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.in_progress","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
+	);
+}
+
+export function endFailedResponse(
+	response: ServerResponse,
+	code = "server_is_overloaded",
+): void {
+	const event = {
+		type: "response.failed",
+		sequence_number: 2,
+		response: {
+			error: { code, message: "Please try again." },
+			usage: {
+				input_tokens: 8,
+				output_tokens: 2,
+				input_tokens_details: { cached_tokens: 3, cache_write_tokens: 1 },
+				output_tokens_details: { reasoning_tokens: 1 },
+				unrecognized: "private-provider-data",
+			},
+		},
+	};
+	response.end(`data: ${JSON.stringify(event)}\n\n`);
+}
+
 /** An immediate error can be thrown while OpenAI is still opening the
  * request. Wait for the real provider to hand off the accepted stream so
  * the error reaches the SDK before the first output, without a timer. */
@@ -145,13 +179,7 @@ export function withAcceptedStreamFailure<T>(
 			request.resume();
 			if (first) return onRetry(response);
 			first = response;
-			response.writeHead(200, {
-				"content-type": "text/event-stream",
-				"retry-after-ms": "0",
-			});
-			response.write(
-				'data: {"type":"response.in_progress","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
-			);
+			beginAcceptedResponse(response);
 		},
 		(provider) =>
 			run(
@@ -161,11 +189,7 @@ export function withAcceptedStreamFailure<T>(
 						specificationVersion: "v4",
 						async wrapStream({ doStream }) {
 							const result = await doStream();
-							if (first && !first.writableEnded) {
-								first.end(
-									'data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"server_is_overloaded","message":"Please try again."}}}\n\n',
-								);
-							}
+							if (first && !first.writableEnded) endFailedResponse(first);
 							return result;
 						},
 					},

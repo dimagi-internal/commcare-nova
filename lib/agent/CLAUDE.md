@@ -75,9 +75,11 @@ a model call; preparation or retry remains available in the Library.
 
 The upload route supplies `createExtractionCondenser` with a required monthly
 usage writer for the initiating editor. The shared structured stream joins
-its SDK result promises and delivers one token receipt even when a provider
-error precedes that receipt. Standalone preparation awaits the write before
-publishing an extract. Embedded preparation reports to the run's meter only.
+its SDK result promises and records the reported tokens for each attempt
+separately, including an accepted failure that the SDK retries. Standalone
+preparation waits for the preceding write before retrying and requires the
+final attempt's own receipt before publication. Embedded preparation reports
+to the run's meter only.
 
 Successful admission copies the exact model-readable text or image into
 immutable `thread_source_contents`, once per thread/revision, with an immutable
@@ -280,7 +282,10 @@ Leave `streamRetries` unset. Once reasoning, text or tool output starts,
 only the ordinary edit route may restart a turn from current private work.
 For SDK failures, `modelFailureCause` selects the final attempt for both
 classification and diagnostics. Keep provider payloads out of conversation
-events and inspect request IDs only on HTTP errors.
+events and inspect request IDs only on HTTP errors. `modelAttemptUsage` observes
+decoded OpenAI failure events and keeps only numerical usage. A superseded
+attempt contributes its reported cost without advancing the step counter.
+The last attempt owns the result and its usage, including on a durable step.
 
 Stable instructions and definitions precede changing app state. Ordinary edit
 turns place a request-local cache boundary before the volatile app snapshot;

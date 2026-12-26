@@ -25,6 +25,7 @@ import {
 	ChangeSetWorkspaceRevisionStaleError,
 } from "./change-set/errors";
 import type { GenerationContext } from "./generationContext";
+import { modelAttemptUsage } from "./modelAttemptUsage";
 import { novaOpenAITools } from "./openaiProvider";
 import { buildSolutionsArchitectPrompt } from "./prompts";
 import {
@@ -221,8 +222,13 @@ export function createSolutionsArchitect(
 	// answer is available after publication or deliberate discard; pending
 	// edits require another tool step or a question for the user.
 
+	const modelId = MODEL_ROLES.followUpEditor.modelId;
+	// Superseded requests have a cost but don't add a completed tool step.
+	const attempts = modelAttemptUsage(ctx.model(modelId), (usage) =>
+		ctx.trackSubGeneration(usage, modelId),
+	);
 	const agent = new ToolLoopAgent({
-		model: ctx.model(MODEL_ROLES.followUpEditor.modelId),
+		model: attempts.model,
 		// The prompt is static and contributes no per-app bytes, so the
 		// provider's exact-prefix cache survives doc mutations. The current
 		// blueprint summary rides the per-turn message the route appends
@@ -254,6 +260,8 @@ export function createSolutionsArchitect(
 				),
 			};
 		},
+		onStepError: attempts.settleFailure,
+		onAbort: attempts.settleFailure,
 		onStepEnd: (step) => {
 			/* Delegate step-level fan-out (usage + conversation events +
 			 * tool-call counting) to the shared handler on GenerationContext.
@@ -266,7 +274,7 @@ export function createSolutionsArchitect(
 			 * handler can log the error instead of dropping it. */
 			ctx.handleAgentStep(
 				{
-					usage: step.usage,
+					usage: attempts.takeFailure() ?? step.usage,
 					finishReason: step.finishReason,
 					text: step.text,
 					reasoningText: step.reasoningText,
@@ -283,7 +291,7 @@ export function createSolutionsArchitect(
 					),
 				},
 				"Solutions Architect",
-				MODEL_ROLES.followUpEditor.modelId,
+				modelId,
 			);
 		},
 		tools: sharedTools,

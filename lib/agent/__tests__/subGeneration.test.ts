@@ -391,7 +391,7 @@ it("finishes an enabled local diagnostic write before returning malformed output
 	}
 });
 
-it("retries a temporary stream error before output and meters the completed extraction once", async () => {
+it("meters a replaced stream and a completed extraction once each before returning the final receipt", async () => {
 	let retries = 0;
 	const tracked: unknown[] = [];
 	const result = await withAcceptedStreamFailure(
@@ -407,13 +407,58 @@ it("retries a temporary stream error before output and meters the completed extr
 	);
 	expect(retries).toBe(1);
 	expect(result.object).toEqual({ answer: "yes" });
+	expect(result.usage).toMatchObject({ inputTokens: 11, outputTokens: 7 });
 	expect(tracked).toEqual([
-		expect.objectContaining({ inputTokens: 11, outputTokens: 7 }),
+		{
+			inputTokens: 8,
+			outputTokens: 2,
+			totalTokens: 10,
+			inputTokenDetails: {
+				noCacheTokens: 4,
+				cacheReadTokens: 3,
+				cacheWriteTokens: 1,
+			},
+			outputTokenDetails: { textTokens: 1, reasoningTokens: 1 },
+		},
+		result.usage,
+	]);
+});
+
+it("joins the interrupted receipt write on abort before another request can start", async () => {
+	const controller = new AbortController();
+	const writeFailure = new Error("Usage write failed.");
+	const tracked: unknown[] = [];
+	let retries = 0;
+	const outcome = withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			retries++;
+			respondWithObject(response, '{"answer":"yes"}');
+		},
+		(model) =>
+			streamObjectWith({
+				model,
+				schema,
+				system: "Extract",
+				prompt: "Question",
+				abortSignal: controller.signal,
+				async onUsage(usage) {
+					tracked.push(usage);
+					controller.abort();
+					throw writeFailure;
+				},
+			}),
+	);
+	await expect(outcome).rejects.toBe(writeFailure);
+	expect(retries).toBe(0);
+	expect(tracked).toEqual([
+		expect.objectContaining({ inputTokens: 8, outputTokens: 2 }),
 	]);
 });
 
 it("shares the retry budget with HTTP errors and reports the final attempt", async () => {
 	let retries = 0;
+	const tracked: unknown[] = [];
 	const failure = await withAcceptedStreamFailure(
 		MODEL,
 		(response) => {
@@ -425,7 +470,7 @@ it("shares the retry budget with HTTP errors and reports the final attempt", asy
 			});
 			response.end('{"error":{"message":"Not available."}}');
 		},
-		(model) => runStructuredWith(model, args, () => {}),
+		(model) => runStructuredWith(model, args, (usage) => tracked.push(usage)),
 	).then(
 		() => {
 			throw new Error("Exhausted retries produced a result");
@@ -433,6 +478,9 @@ it("shares the retry budget with HTTP errors and reports the final attempt", asy
 		(error: unknown) => error,
 	);
 	expect(retries).toBe(2);
+	expect(tracked).toEqual([
+		expect.objectContaining({ inputTokens: 8, outputTokens: 2 }),
+	]);
 	expect(modelFailureDiagnostics(failure)).toEqual({
 		providerStatus: 429,
 		providerRequestId: "retry-2",
