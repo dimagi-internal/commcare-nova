@@ -1001,7 +1001,7 @@ describe("design-session build turns", () => {
 				expect(reopened).toMatchObject({
 					input_round: null,
 					active_stream_id: null,
-					expired_build_pause: true,
+					expired_build_pause: "message",
 				});
 				expect(reopened?.holder_nonce).toBeUndefined();
 				const saved = await loadDesignSession(session.id);

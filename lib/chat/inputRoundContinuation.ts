@@ -1,23 +1,70 @@
 import type { UIMessage } from "ai";
 import type { InputRound } from "./inputRound";
 
-/** Client ownership of one server-issued invitation. Transcript shape never
- * grants continuation: it only proves all answers for that invitation exist. */
-export function createInputRoundContinuation(
-	initial: InputRound | null,
-	legacyInputPause = false,
-) {
-	let round = initial;
+export type InputRoundActivation = {
+	runId?: string;
+	holderNonce?: string;
+	inputRound?: InputRound | null;
+	legacyInputPause?: boolean;
+	expiredBuildPause?: InputRound["kind"];
+};
+
+/** Status is shared, but only the actor receiving the private holder nonce
+ * can answer a pending invitation. Keep both on the Chat instance so a thread
+ * switch or replay cannot inherit a prior run's authority. */
+export function createInputRoundContinuation(initial: InputRoundActivation) {
+	let round = initial.inputRound ?? null;
+	let legacyInputPause = initial.legacyInputPause === true;
+	let expiredBuildPause = initial.expiredBuildPause;
+	let runId = expiredBuildPause ? undefined : initial.runId;
+	let holderNonce = runId ? initial.holderNonce : undefined;
 	let suspended = false;
 	const attempted = new Set<string>();
-	const acceptsAnswer = (toolCallId: string) =>
-		!suspended &&
-		round?.state === "pending" &&
-		round.kind === "questions" &&
-		round.toolCallIds.includes(toolCallId);
+	const actionableRound = () =>
+		!suspended && holderNonce && round?.state === "pending" ? round : null;
+	const acceptsAnswer = (toolCallId: string) => {
+		const invitation = actionableRound();
+		return (
+			invitation?.kind === "questions" &&
+			invitation.toolCallIds.includes(toolCallId)
+		);
+	};
 	return {
+		get runId() {
+			return runId;
+		},
+		get requestIdentity() {
+			return { runId, holderNonce, inputRoundId: actionableRound()?.id };
+		},
+		beginRun(id: string) {
+			// Even a same-run replay must prove ownership afresh. Only the
+			// answering actor gets the private frame following data-run-id.
+			runId = id;
+			holderNonce = undefined;
+			legacyInputPause = false;
+			expiredBuildPause = undefined;
+			if (round?.state === "pending") round = null;
+		},
+		receiveHolder(nonce: string) {
+			if (runId) holderNonce = nonce;
+		},
 		get round() {
 			return round;
+		},
+		get actionableRound() {
+			return actionableRound();
+		},
+		get observingPause() {
+			return !holderNonce && (round?.state === "pending" || legacyInputPause);
+		},
+		get canContinueReview() {
+			return (
+				actionableRound()?.kind === "review" ||
+				(!suspended && round === null && expiredBuildPause === "review")
+			);
+		},
+		get expiredBuildPause() {
+			return expiredBuildPause;
 		},
 		get requiresReconciliation() {
 			return suspended;
@@ -25,12 +72,14 @@ export function createInputRoundContinuation(
 		get awaitsTypedMessage() {
 			return (
 				!suspended &&
+				!!holderNonce &&
 				((round?.state === "pending" && round.kind === "message") ||
 					(round === null && legacyInputPause))
 			);
 		},
 		adopt(next: InputRound | null) {
 			legacyInputPause = false;
+			expiredBuildPause = undefined;
 			// A cold replay can include the old pending receipt before its
 			// consumption. Never downgrade an already-consumed invitation.
 			if (round?.id === next?.id && round?.state === "consumed") return;
@@ -38,7 +87,8 @@ export function createInputRoundContinuation(
 		},
 		acceptsAnswer,
 		markSubmitted() {
-			if (round?.state === "pending") attempted.add(round.id);
+			const invitation = actionableRound();
+			if (invitation) attempted.add(invitation.id);
 		},
 		suspend() {
 			suspended = true;
@@ -48,10 +98,11 @@ export function createInputRoundContinuation(
 			if (acceptsAnswer(toolCallId) && round) attempted.delete(round.id);
 		},
 		claimAutomatic(messages: readonly UIMessage[]): boolean {
-			if (suspended || !answeredInputRound(messages, round) || !round)
+			const invitation = actionableRound();
+			if (!invitation || !answeredInputRound(messages, invitation))
 				return false;
-			if (attempted.has(round.id)) return false;
-			attempted.add(round.id);
+			if (attempted.has(invitation.id)) return false;
+			attempted.add(invitation.id);
 			return true;
 		},
 	};

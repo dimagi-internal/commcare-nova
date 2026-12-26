@@ -158,8 +158,9 @@ export type LoadedThreadMeta = ThreadMeta & { resume_interrupted?: boolean };
 export type LoadedThread = ThreadDoc & {
 	resume_interrupted?: boolean;
 	run_paused?: boolean;
-	/** A reaped build has no live invitation, but can be resumed explicitly. */
-	expired_build_pause?: boolean;
+	/** A reaped build has no live invitation. The kind selects the explicit
+	 * recovery action without returning an old nonce or round id. */
+	expired_build_pause?: InputRound["kind"];
 };
 
 /** First user text in the incoming history, truncated for the thread list. */
@@ -1270,7 +1271,8 @@ async function reconcileDeadMarkers<
  * design-session target with a bound app (materialized) reads the APP's
  * holder — run authority delegated exactly as the writers delegate it. */
 interface TargetHolderProjection {
-	expiredBuildRunId?: string | null;
+	expiredBuildHolder?: { runId: string | null; nonce: string | null };
+	expiredDesignPause?: boolean;
 	live: boolean;
 	paused: boolean;
 	holderIdentity: import("./runLiveness").RunHolderIdentity | null;
@@ -1299,10 +1301,10 @@ async function readTargetHolderProjection(
 					? (app.res_user_id ?? app.owner)
 					: null;
 		return {
-			expiredBuildRunId:
+			expiredBuildHolder:
 				app.status === "error" && app.error_type === "paused_timeout"
-					? app.run_id
-					: null,
+					? { runId: app.run_id, nonce: app.run_holder_nonce }
+					: undefined,
 			live: lease.live,
 			paused: lease.paused,
 			holderIdentity: lease.holderIdentity,
@@ -1321,12 +1323,16 @@ async function readTargetHolderProjection(
 	}
 	const session = await db
 		.selectFrom("design_sessions")
-		.select([...DESIGN_SESSION_LEASE_COLUMNS])
+		.select([...DESIGN_SESSION_LEASE_COLUMNS, "last_error_type"])
 		.where("id", "=", target.designSessionId)
 		.executeTakeFirst();
 	if (!session) return null;
 	const lease = designSessionLeaseState(session as DesignSessionLeaseRow);
 	return {
+		// Pre-app settlement clears both run and nonce on the session. The
+		// conversation still holds the retired invitation, never a capability.
+		expiredDesignPause:
+			session.run_id === null && session.last_error_type === "paused_timeout",
 		live: lease.live,
 		paused: lease.paused,
 		holderIdentity: lease.holderIdentity,
@@ -1489,9 +1495,13 @@ export async function loadThread(
 		...projected,
 		...(reconciled.resume_interrupted ? { resume_interrupted: true } : {}),
 		...(runPaused ? { run_paused: true } : {}),
-		...(holder?.expiredBuildRunId === doc.run_id &&
+		...(storedHolderNonce !== null &&
+		row.active_stream_id === null &&
+		(holder?.expiredDesignPause ||
+			(holder?.expiredBuildHolder?.runId === doc.run_id &&
+				holder.expiredBuildHolder.nonce === storedHolderNonce)) &&
 		reconciled.input_round?.state === "pending"
-			? { expired_build_pause: true }
+			? { expired_build_pause: reconciled.input_round.kind }
 			: {}),
 	};
 }

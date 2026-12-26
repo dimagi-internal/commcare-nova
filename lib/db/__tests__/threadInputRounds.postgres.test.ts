@@ -11,6 +11,7 @@ import {
 	completeAndSettleRun,
 	reacquireLease,
 } from "../apps";
+import { refundStaleDesignSessionRun, refundStaleGeneration } from "../credits";
 import {
 	claimAndReserveDesignSessionRun,
 	completeAndSettleDesignSessionRun,
@@ -775,7 +776,60 @@ for (const kind of ["app", "design-session"] as const)
 			expect(loaded?.run_paused).not.toBe(true);
 			expect(loaded?.holder_nonce).toBeUndefined();
 			expect(loaded?.input_round).toBeNull();
+			expect(loaded?.expired_build_pause).toBeUndefined();
 		});
+
+		it.each(["review", "questions", "message"] as const)(
+			"shares %s status without private control and retains only its recovery kind after a timeout",
+			async (pause) => {
+				const { target, round } = await seed(kind, pause);
+				const owner = await loadThread(target, THREAD, ACTOR);
+				expect(owner).toMatchObject({
+					input_round: round,
+					run_paused: true,
+					holder_nonce: NONCE,
+				});
+				expect(owner?.expired_build_pause).toBeUndefined();
+				const holder = { mode: "build" as const, runId: RUN, nonce: NONCE };
+				if (target.kind === "app") {
+					await h.seedProjectMember("teammate", PROJECT, "editor");
+					const observer = await loadThread(target, THREAD, "teammate");
+					expect(observer).toMatchObject({
+						input_round: round,
+						run_paused: true,
+					});
+					expect(observer?.holder_nonce).toBeUndefined();
+					await h
+						.db()
+						.updateTable("apps")
+						.set({ updated_at: new Date(0) })
+						.where("id", "=", target.appId)
+						.execute();
+					expect(await refundStaleGeneration(target.appId, holder)).toBe(
+						"reaped",
+					);
+				} else {
+					await h
+						.db()
+						.updateTable("design_sessions")
+						.set({ run_lease_expires_at: new Date(0) })
+						.where("id", "=", target.designSessionId)
+						.execute();
+					expect(
+						await refundStaleDesignSessionRun(target.designSessionId, holder),
+					).toBe("reaped");
+				}
+				const expired = await loadThread(target, THREAD, ACTOR);
+				expect(expired).toMatchObject({
+					input_round: null,
+					active_stream_id: null,
+					expired_build_pause: pause,
+				});
+				expect(expired?.holder_nonce).toBeUndefined();
+				expect(expired?.run_paused).toBeUndefined();
+				expect(expired?.resume_interrupted).toBeUndefined();
+			},
+		);
 
 		it("refuses incomplete answers and mismatched question identity before touching the holder", async () => {
 			const { target, round } = await seed(kind);

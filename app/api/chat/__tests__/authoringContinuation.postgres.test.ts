@@ -210,16 +210,16 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 						params: Promise.resolve({ streamId: decodeURIComponent(match[1]) }),
 					});
 				};
-				let runId: string | undefined,
-					holderNonce: string | undefined,
-					designSessionId: string | undefined;
-				const continuation = createInputRoundContinuation(null);
+				let designSessionId: string | undefined;
+				const continuation = createInputRoundContinuation({});
 				let chat: Chat<UIMessage>;
 				const chatTransport = new NovaChatTransport(
 					{
 						api: "/api/chat",
 						fetch: routedFetch,
 						prepareSendMessagesRequest: ({ api, messages }) => {
+							const { runId, holderNonce, inputRoundId } =
+								continuation.requestIdentity;
 							continuation.markSubmitted();
 							return {
 								api,
@@ -233,10 +233,7 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 									// and conversation, including after a transport reconnect.
 									holderNonce: holderNonce?.toUpperCase(),
 									designSessionId: designSessionId?.toUpperCase(),
-									inputRoundId:
-										continuation.round?.state === "pending"
-											? continuation.round.id
-											: undefined,
+									inputRoundId,
 								},
 							};
 						},
@@ -251,9 +248,10 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 					onError: (error) => errors.push(error),
 					onData: ({ type, data }) => {
 						const value = data as Record<string, unknown>;
-						if (type === "data-run-id") runId = value.runId as string;
+						if (type === "data-run-id")
+							continuation.beginRun(value.runId as string);
 						if (type === "data-holder-nonce")
-							holderNonce = value.holderNonce as string;
+							continuation.receiveHolder(value.holderNonce as string);
 						if (type === "data-design-session")
 							designSessionId = value.designSessionId as string;
 						if (type === "data-input-round")
@@ -393,9 +391,11 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 				expect(await snapshot()).toEqual(before);
 				// A cold SDK instance consumes the real idle reconnect response. A
 				// saved answered card does not turn that finish into another POST.
-				const hydrated = createInputRoundContinuation(
-					loaded?.input_round ?? null,
-				);
+				const hydrated = createInputRoundContinuation({
+					inputRound: loaded?.input_round,
+					runId: loaded?.run_id,
+					holderNonce: loaded?.holder_nonce,
+				});
 				let reloaded: Chat<UIMessage>;
 				reloaded = new Chat({
 					id: THREAD,

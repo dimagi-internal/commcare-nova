@@ -158,8 +158,13 @@ continue a build and show its progress while still addressing the app. Only a
 page without a loaded conversation can seed its id from the design itself.
 An app thread receives `data-build-session` for progress only. A reload or
 reconnect restores its own progress without changing the target of a send.
-An expired build pause offers Resume build with the saved plan. Its previous
-invitation can no longer accept an answer.
+The private run nonce enables the response controls. Other Project editors
+can read the shared conversation and pause status. After a timeout the old
+invitation can no longer accept an answer. Continue starts another review
+turn. Resume build renews an unanswered card in place or starts a new turn
+after the architect reaches its work limit. The live session app id decides
+whether a workflow has been saved, including a tab still mounted on its
+original new-app page.
 
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible

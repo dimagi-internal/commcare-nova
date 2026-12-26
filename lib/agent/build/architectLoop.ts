@@ -126,7 +126,7 @@ export interface ArchitectLoopArgs {
 		message: ModelMessage;
 	}[];
 	/** UI framing belongs to the outer architect, never nested peer requests. */
-	onStepStart?(): void;
+	onStepStart?(firstRecoveredCall?: ArchitectToolCall): void;
 	onStepEnd?(): void;
 	onStepAbort?(error?: unknown): void;
 	/** Refresh recovery context once per run, after replaying outstanding effects. */
@@ -219,8 +219,10 @@ export async function runArchitectLoop(args: ArchitectLoopArgs): Promise<{
 		);
 	}
 
-	const dispatchOutstanding = async (): Promise<boolean> => {
-		for (const call of unansweredToolCalls(messages)) {
+	const dispatchOutstanding = async (
+		calls = unansweredToolCalls(messages),
+	): Promise<boolean> => {
+		for (const call of calls) {
 			args.signal.throwIfAborted();
 			const outcome = hasKey(closingKey)
 				? {
@@ -252,10 +254,11 @@ export async function runArchitectLoop(args: ArchitectLoopArgs): Promise<{
 		}
 		return true;
 	};
-	if (unansweredToolCalls(messages).length > 0) {
-		args.onStepStart?.();
+	const outstanding = unansweredToolCalls(messages);
+	if (outstanding.length > 0) {
+		args.onStepStart?.(outstanding[0]);
 		try {
-			const completed = await dispatchOutstanding();
+			const completed = await dispatchOutstanding(outstanding);
 			args.onStepEnd?.();
 			if (!completed)
 				return { contextId: opened.id, kind: "awaiting-input", text: "" };

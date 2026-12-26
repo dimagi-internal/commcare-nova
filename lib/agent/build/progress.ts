@@ -1,3 +1,4 @@
+import type { InputRound } from "@/lib/chat/inputRound";
 import type { DesignSessionDoc } from "@/lib/db/designSessions";
 import {
 	type DesignSessionLeaseRow,
@@ -42,6 +43,12 @@ export function deriveDesignBuildStage(
 			? authoringStage(head.state)
 			: "needs-input";
 	if (
+		session.last_error_type === "paused_timeout" &&
+		head?.state.kind === "awaiting-input" &&
+		head.state.reviewCheckpoint
+	)
+		return "review-paused";
+	if (
 		session.last_error_type !== null ||
 		designSessionLeaseState(session).reapableStaleRun
 	)
@@ -51,10 +58,11 @@ export function deriveDesignBuildStage(
 export function deriveInterruptedMaterializedBuildStage(
 	session: StageFoldSession,
 	head: OrchestrationHead | null,
+	expiredPause?: InputRound["kind"],
 ): DesignBuildStage {
-	// An errored app has no pending invitation. In particular, a reaped
-	// pause keeps its old orchestration head but loses the answering holder.
-	return head?.state.kind === "finished" || head?.state.kind === "failed"
-		? deriveDesignBuildStage(session, head)
-		: "incomplete";
+	if (head?.state.kind === "finished" || head?.state.kind === "failed")
+		return deriveDesignBuildStage(session, head);
+	// A reaped review requires a fresh Continue turn, even though the old
+	// invitation and the authority to answer it have both expired.
+	return expiredPause === "review" ? "review-paused" : "incomplete";
 }

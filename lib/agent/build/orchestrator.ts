@@ -431,9 +431,46 @@ export async function runBuildOrchestration(
 				: role === "peer"
 					? "design-review"
 					: "translation";
+		// A deliberate re-drive seeds both SDK folds with the trailing assistant
+		// message. The SDK only updates tools in the current step. Re-emitting
+		// the same outstanding question in a new step would duplicate its card.
+		// Recover the durable call through normal authorization and dispatch,
+		// renewing only its invitation when the original card is still present.
+		const questionInSeed = (call: ArchitectToolCall) => {
+			const seed = args.messages.at(-1);
+			if (
+				call.toolName !== "askQuestions" ||
+				seed?.role !== "assistant" ||
+				seed.id !== args.responseMessageId
+			)
+				return false;
+			const matches = seed.parts.filter(
+				(part) =>
+					part.type === "tool-askQuestions" &&
+					part.toolCallId === call.toolCallId,
+			);
+			const card = matches[0];
+			if (
+				card?.type !== "tool-askQuestions" ||
+				card.state !== "input-available"
+			)
+				return false;
+			if (
+				matches.length !== 1 ||
+				canonicalJsonDigest(card.input) !==
+					canonicalJsonDigest(askQuestionsInputSchema.parse(call.input))
+			)
+				throw new PlanConflictError(
+					"The saved question card no longer matches this question.",
+				);
+			return true;
+		};
 		const commonLoop = (role: "architect" | "peer" | "translator") => ({
 			...(role === "architect" && {
-				onStepStart: startStep,
+				onStepStart: (firstRecoveredCall?: ArchitectToolCall) => {
+					if (!firstRecoveredCall || !questionInSeed(firstRecoveredCall))
+						startStep();
+				},
 				onStepEnd: finishStep,
 				onStepAbort: (error?: unknown) => {
 					if (error instanceof ReviewPaused) finishStep();
@@ -581,12 +618,13 @@ export async function runBuildOrchestration(
 						return { kind: "result" as const, output: answers };
 					}
 				}
-			args.writer.write({
-				type: "tool-input-available",
-				toolCallId: call.toolCallId,
-				toolName: "askQuestions",
-				input,
-			});
+			if (!questionInSeed(call))
+				args.writer.write({
+					type: "tool-input-available",
+					toolCallId: call.toolCallId,
+					toolName: "askQuestions",
+					input,
+				});
 			pendingQuestion = call;
 			return { kind: "awaiting-input" as const };
 		};

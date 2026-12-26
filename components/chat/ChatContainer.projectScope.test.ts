@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
+import { createInputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
 import { mutationCommitVerdict } from "@/lib/doc/commitVerdicts";
 import {
 	hydratePersistedBlueprint,
@@ -12,6 +13,7 @@ import { asMediaAssetId } from "@/lib/domain/multimedia";
 import {
 	adoptTranscriptKeepingRicherLocal,
 	authoritativeThreadActivationOptions,
+	buildContinuationAction,
 	chatCallbackCanPublish,
 	chatGenerationCanWrite,
 	chatRequestIsRedrive,
@@ -371,7 +373,7 @@ describe("authoritative thread activation", () => {
 			holderNonce: "00000000-0000-4000-8000-000000000001",
 			inputRound: null,
 			legacyInputPause: false,
-			expiredBuildPause: false,
+			expiredBuildPause: undefined,
 			resume: true,
 			redrive: false,
 			buildResume: true,
@@ -697,8 +699,46 @@ describe("post-resume transcript healing", () => {
 			scope: known,
 			stage: "review-paused",
 		});
+		const session = { appId: "app", buildUnfinished: true };
+		const paused = { stage: "review-paused" as const, failure: null };
+		expect(
+			buildContinuationAction(
+				paused,
+				session,
+				"ready",
+				createInputRoundContinuation(pending),
+			),
+		).toBeNull();
+		const owned = createInputRoundContinuation({
+			...pending,
+			holderNonce: "private",
+		});
+		const deliberate = buildContinuationAction(paused, session, "ready", owned);
+		expect(deliberate).toEqual({
+			kind: "review",
+			message: { text: "Please continue the unfinished peer review." },
+			options: undefined,
+		});
+		expect(owned.requestIdentity.inputRoundId).toBe("review");
+		const afterTimeout = authoritativeThreadActivationOptions(
+			{ ...thread, expired_build_pause: "review" },
+			true,
+		);
+		expect(threadActivationProgress({ ...input, ...afterTimeout })?.stage).toBe(
+			"review-paused",
+		);
+		const fresh = createInputRoundContinuation(afterTimeout);
+		expect(buildContinuationAction(paused, session, "ready", fresh)).toEqual(
+			deliberate,
+		);
+		expect(JSON.stringify(fresh.requestIdentity)).toBe("{}");
+		expect(
+			buildContinuationAction(paused, session, "streaming", fresh),
+		).toBeNull();
+		fresh.beginRun("new-review");
+		expect(buildContinuationAction(paused, session, "ready", fresh)).toBeNull();
 		const expired = authoritativeThreadActivationOptions(
-			{ ...thread, expired_build_pause: true },
+			{ ...thread, expired_build_pause: "questions" },
 			true,
 		);
 		expect(expired.redrive).toBe(false);
@@ -709,6 +749,52 @@ describe("post-resume transcript healing", () => {
 				resumableDesignSessionIds: new Set(),
 			}),
 		).toEqual({ scope: known, stage: "incomplete" });
+		const incomplete = { stage: "incomplete" as const, failure: null };
+		// A /build/new tab promotes in place without a new page seed. Its
+		// live app ID decides whether Resume is offered for a saved workflow.
+		expect(
+			buildContinuationAction(
+				incomplete,
+				session,
+				"ready",
+				createInputRoundContinuation(idle),
+			),
+		).toMatchObject({ kind: "build", options: { body: { redrive: true } } });
+		const preApp = { buildUnfinished: true };
+		expect(
+			buildContinuationAction(
+				incomplete,
+				preApp,
+				"ready",
+				createInputRoundContinuation(idle),
+			),
+		).toBeNull();
+		for (const live of [session, preApp]) {
+			expect(
+				buildContinuationAction(
+					incomplete,
+					live,
+					"ready",
+					createInputRoundContinuation(expired),
+				),
+			).toEqual({
+				kind: "questions",
+				message: undefined,
+				options: { body: { redrive: true } },
+			});
+		}
+		const exhausted = createInputRoundContinuation({
+			...expired,
+			expiredBuildPause: "message",
+		});
+		expect(
+			buildContinuationAction(incomplete, session, "ready", exhausted),
+		).toEqual({
+			kind: "build",
+			message: { text: "Please continue building the app." },
+			options: undefined,
+		});
+		expect(JSON.stringify(exhausted.requestIdentity)).toBe("{}");
 	});
 	it("uses the design-session authority before an app exists", () => {
 		const target = threadResumeHealTarget(undefined, "design-1");

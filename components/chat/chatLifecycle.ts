@@ -3,7 +3,8 @@
 import type { ChatStatus } from "ai";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
 import type { InputRound } from "@/lib/chat/inputRound";
-import type { ThreadDoc } from "@/lib/db/types";
+import type { InputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
+import type { LoadedThread } from "@/lib/db/threads";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import {
 	blueprintDocSchema,
@@ -76,18 +77,6 @@ export function designProgressTracksBuildFailure(
 	);
 }
 
-/** Continue is a new durable user turn; reconnect never grants more review work. */
-export function designReviewCanContinue(
-	progress: Pick<DesignProgressState, "stage">,
-	status: ChatStatus,
-): boolean {
-	return (
-		progress.stage === "review-paused" &&
-		status !== "submitted" &&
-		status !== "streaming"
-	);
-}
-
 /** A sealed recoverable build failure has no live stream marker to re-drive
  * automatically, while the ordinary composer must stay frozen so a message
  * cannot revise the accepted contract. Offer one explicit continuation that
@@ -104,6 +93,54 @@ export function designBuildCanResume(
 		status !== "submitted" &&
 		status !== "streaming"
 	);
+}
+
+/** Use the same decision at render and click time. A peer checkpoint and
+ * an exhausted architect turn both require a fresh user turn. Questions
+ * instead need to renew the invitation on the same assistant message. */
+export function buildContinuationAction(
+	progress: Pick<DesignProgressState, "failure" | "stage">,
+	session: { appId?: string | null; buildUnfinished: boolean },
+	status: ChatStatus,
+	continuation: InputRoundContinuation | undefined,
+) {
+	if (
+		!continuation ||
+		continuation.observingPause ||
+		continuation.requiresReconciliation ||
+		status === "submitted" ||
+		status === "streaming"
+	)
+		return null;
+	if (continuation.canContinueReview && progress.stage === "review-paused") {
+		return {
+			kind: "review" as const,
+			message: { text: "Please continue the unfinished peer review." },
+			options: undefined,
+		};
+	}
+	const expired = continuation.expiredBuildPause;
+	if (
+		continuation.round?.state === "pending" ||
+		expired === "review" ||
+		!designBuildCanResume(
+			progress,
+			session.buildUnfinished && (!!session.appId || expired === "questions"),
+			status,
+		)
+	)
+		return null;
+	if (expired === "message")
+		return {
+			kind: "build" as const,
+			message: { text: "Please continue building the app." },
+			options: undefined,
+		};
+	return {
+		kind: expired === "questions" ? ("questions" as const) : ("build" as const),
+		message: undefined,
+		options: { body: { redrive: true } },
+	};
 }
 
 /** Remember only durable/recoverable resume eligibility while a conversation
@@ -162,7 +199,7 @@ export function threadActivationProgress(args: {
 	resume: boolean;
 	redrive: boolean;
 	inputRound?: InputRound | null;
-	expiredBuildPause?: boolean;
+	expiredBuildPause?: InputRound["kind"];
 	resumableDesignSessionIds: ReadonlySet<string>;
 }) {
 	const designSessionId =
@@ -186,8 +223,10 @@ export function threadActivationProgress(args: {
 						: ("needs-input" as const),
 			};
 		}
+		if (args.expiredBuildPause === "review")
+			return { scope, stage: "review-paused" as const };
 		if (
-			args.expiredBuildPause === true ||
+			args.expiredBuildPause ||
 			threadActivationNeedsIncompleteSeed({ ...args, designSessionId })
 		) {
 			return { scope, stage: "incomplete" as const };
@@ -442,11 +481,7 @@ export function chatCallbackCanPublish(
  *  activation here. `run_paused`: the app's current holder is this thread's
  *  run AND it is parked awaiting an askQuestions answer: the ACTUAL pause
  *  posture, which transcript shape alone cannot reveal. */
-export type LoadedThreadDoc = ThreadDoc & {
-	resume_interrupted?: boolean;
-	run_paused?: boolean;
-	expired_build_pause?: boolean;
-};
+export type LoadedThreadDoc = LoadedThread;
 
 /** Whether a loaded thread's interrupted turn should auto-re-drive. Barrier
  *  persistence means a dead run's transcript can end on a PARTIAL assistant
@@ -520,7 +555,7 @@ export function authoritativeThreadActivationOptions(
 		holderNonce: thread.holder_nonce,
 		inputRound: thread.input_round ?? null,
 		legacyInputPause: thread.input_round == null && thread.run_paused === true,
-		expiredBuildPause: thread.expired_build_pause === true,
+		expiredBuildPause: thread.expired_build_pause,
 		resume,
 		redrive,
 		buildResume: (resume || redrive) && buildUnfinished,

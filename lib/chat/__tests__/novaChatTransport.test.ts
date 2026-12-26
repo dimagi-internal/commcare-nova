@@ -58,7 +58,11 @@ function sse(parts: unknown[]) {
 
 describe("continuation through Nova's installed SDK transport", () => {
 	it("does not recursively POST an answered card after a successful unframed reply", async () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			runId: "run",
+			holderNonce: "private",
+			inputRound: round,
+		});
 		const requests: unknown[] = [];
 		const transport = new NovaChatTransport<UIMessage>(
 			{
@@ -77,7 +81,7 @@ describe("continuation through Nova's installed SDK transport", () => {
 					]);
 				},
 				prepareSendMessagesRequest: ({ messages }) => ({
-					body: { messages, inputRoundId: continuation.round?.id },
+					body: { messages, ...continuation.requestIdentity },
 				}),
 			},
 			() => chat.messages,
@@ -107,7 +111,11 @@ describe("continuation through Nova's installed SDK transport", () => {
 	});
 
 	it("consumes authority through transient data even when text has no step boundaries", async () => {
-		const continuation = createInputRoundContinuation(round);
+		const continuation = createInputRoundContinuation({
+			runId: "run",
+			holderNonce: "private",
+			inputRound: round,
+		});
 		let calls = 0;
 		const transport = new NovaChatTransport<UIMessage>(
 			{
