@@ -521,7 +521,7 @@
 			],
 			"webApps": {
 				"executed": "browser-playback",
-				"note": "Accepted in the same two headers. WebKit on macOS refuses a BITMAPV4HEADER whose colour space is sRGB or Windows, which Nova refuses for that reason; every other engine decodes it.",
+				"note": "Accepted in the same two headers. The original macOS WebKit run refused the 24-bit sRGB BITMAPV4HEADER fixture. WebKit 26.6 and 27.2 decoded it on macOS 27.3.1. V4 remains outside the verified set.",
 				"reading": "runs"
 			}
 		},

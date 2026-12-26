@@ -16,13 +16,11 @@
  *   - a 124-byte `BITMAPV5HEADER` at 32 bits per pixel, compression
  *     `BI_BITFIELDS`, colour space `LCS_sRGB`.
  *
- * Both need one plane, a width and a height above 0, and the pixel array
- * (its offset and its size) inside the file. Every other header,
- * compression, depth or colour space is a variant Nova does not accept: a
- * 108-byte `BITMAPV4HEADER`, which WebKit on macOS refuses when its colour
- * space is sRGB or Windows; RLE, whose stream size the reader cannot hold to
- * the file without decoding it; and the 12-byte core header. The reader reads
- * the header and the sizes it states, never a pixel.
+ * Both need one plane, a positive width and height and a pixel array inside
+ * the file. The 108-byte `BITMAPV4HEADER` has inconsistent WebKit results.
+ * RLE needs decoding to check that its stream fits inside the file. These
+ * variants and the 12-byte core header remain outside the accepted set.
+ * The reader checks the header and the sizes it states, never a pixel.
  */
 
 /** What the reader found in a file. */

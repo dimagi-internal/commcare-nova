@@ -216,6 +216,13 @@ assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow
   Chromium 160. The XPath harness uses the page predicate, the accessibility checks inspect roles and
   names, and Nova's session fixtures set the cookie path explicitly. The editor proof supplies the root
   origin. No fixed snapshot, cookie default or retry setting needed relaxation.
+- On macOS 27.3.1 arm64, WebKit 26.6 from Playwright 1.63.0 and WebKit 27.2 from both 1.65.2
+  and 1.66.0 decoded the same 8 × 8 [24-bit sRGB V4 BMP](../../lib/media/__tests__/bmpFixtures.ts).
+  Each showed eight colors across the first row. The older macOS refusal in the
+  [media record](../../lib/commcare/surface/media-formats.json) could not be reproduced on this host,
+  even with the recorded Playwright version. This evidence establishes no new guarantee for HQ,
+  Android or other Web Apps clients. Keep the upload refusals for unsupported variants and check
+  every pixel of the generated 1-bit, 4-bit and V5 images in Chromium and WebKit.
 - [Testcontainers and its PostgreSQL module 12.2.2 to 12.2.3](https://github.com/testcontainers/testcontainers-node/releases/tag/v12.2.3)
   replace Archiver with tar-stream. Remove the override scoped to Testcontainers 12.2.2 and
   archiver-utils 5.0.2. Keep the digest-pinned Postgres image, real migrations, per-test databases and

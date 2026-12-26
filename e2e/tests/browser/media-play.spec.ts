@@ -12,18 +12,15 @@
  * fails here: a reading of `unavailable` means some browser in the bar does
  * not play it, which one engine playing it would not contradict.
  *
- * On macOS, WebKit also refuses a 24-bit `BITMAPV4HEADER` BMP in sRGB, the
- * reason Nova refuses that header. Linux WebKit decodes it, so that case runs
- * only where the spec runs on a Mac.
+ * Browsers can also decode variants outside the upload contract. The
+ * validator tests own those refusals. Check the actual pixels of the BMPs
+ * Nova accepts here so a decoder drawing an empty image cannot pass.
  */
 
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
-import {
-	BUILT_BMPS,
-	bmpV4Srgb24,
-} from "../../../lib/media/__tests__/bmpFixtures";
+import { BUILT_BMPS } from "../../../lib/media/__tests__/bmpFixtures";
 import { expect, test } from "../../lib/fixtures";
 
 const FIXTURES = resolve("lib/media/__tests__/fixtures");
@@ -47,34 +44,25 @@ const PLAYED: readonly (readonly [string, string, "audio" | "video"])[] = [
 	["pattern-h264-main-aac.mp4", "video/mp4", "video"],
 ];
 
-/** Every image Web Apps is held to show, by the name it is served under, with its MIME type. */
-const DECODED: ReadonlyMap<string, { bytes: Buffer; mime: string }> = new Map<
-	string,
-	{ bytes: Buffer; mime: string }
->([
-	...(
-		[
-			["pattern-8.bmp", "image/bmp"],
-			["pattern-16.bmp", "image/bmp"],
-			["pattern-24.bmp", "image/bmp"],
-			["pattern-32.bmp", "image/bmp"],
-			["pattern.png", "image/png"],
-			["pattern.jpg", "image/jpeg"],
-			["pattern.gif", "image/gif"],
-			["pattern.webp", "image/webp"],
-			["pattern.avif", "image/avif"],
-			["pattern-png.ico", "image/vnd.microsoft.icon"],
-			["pattern-bmp.ico", "image/vnd.microsoft.icon"],
-		] as const
-	).map(
+/** Committed images. The generated BMPs have their own pixel checks below. */
+const DECODED = new Map(
+	[
+		["pattern-8.bmp", "image/bmp"],
+		["pattern-16.bmp", "image/bmp"],
+		["pattern-24.bmp", "image/bmp"],
+		["pattern-32.bmp", "image/bmp"],
+		["pattern.png", "image/png"],
+		["pattern.jpg", "image/jpeg"],
+		["pattern.gif", "image/gif"],
+		["pattern.webp", "image/webp"],
+		["pattern.avif", "image/avif"],
+		["pattern-png.ico", "image/vnd.microsoft.icon"],
+		["pattern-bmp.ico", "image/vnd.microsoft.icon"],
+	].map(
 		([name, mime]) =>
 			[name, { bytes: readFileSync(join(FIXTURES, name)), mime }] as const,
 	),
-	...BUILT_BMPS.filter((built) => built.accepted).map(
-		(built) =>
-			[built.name, { bytes: built.build(), mime: "image/bmp" }] as const,
-	),
-]);
+);
 
 /** Serve `files` with their MIME types, answering byte-range requests. */
 async function serve(
@@ -131,7 +119,7 @@ async function serve(
 	};
 }
 
-test("every format Web Apps plays plays to its end, and every image decodes", async ({
+test("Web Apps media plays to the end and image files decode", async ({
 	page,
 }) => {
 	const files = new Map<string, { bytes: Buffer; mime: string }>([
@@ -201,29 +189,67 @@ test("every format Web Apps plays plays to its end, and every image decodes", as
 	}
 });
 
-test("WebKit on macOS refuses a BITMAPV4HEADER BMP in sRGB, the header Nova refuses", async ({
+test("the accepted BMP palettes and bitfields draw their checkerboard and color bars", async ({
 	page,
-	browserName,
 }) => {
-	test.skip(
-		browserName !== "webkit" || process.platform !== "darwin",
-		"Only WebKit on macOS refuses this header; Linux WebKit and every other engine decode it.",
+	const files = new Map(
+		BUILT_BMPS.filter(({ accepted }) => accepted).map(
+			({ name, build }) =>
+				[name, { bytes: build(), mime: "image/bmp" }] as const,
+		),
 	);
-	const server = await serve(
-		new Map([["v4.bmp", { bytes: bmpV4Srgb24(), mime: "image/bmp" }]]),
-	);
+	const server = await serve(files);
 	try {
 		await page.goto(server.origin);
-		const outcome = await page.evaluate(
-			() =>
-				new Promise<string>((settle) => {
+		const decoded = await page.evaluate(
+			async (names) => {
+				const pixels: Record<string, number[]> = {};
+				for (const name of names) {
 					const image = new Image();
-					image.onload = () => settle(`decoded at ${image.naturalWidth}`);
-					image.onerror = () => settle("refused");
-					image.src = "/v4.bmp";
-				}),
+					image.src = `/${encodeURIComponent(name)}`;
+					await image.decode();
+					if (image.naturalWidth !== 8 || image.naturalHeight !== 8)
+						throw new Error(`Expected an 8 by 8 image for ${name}.`);
+					const canvas = document.createElement("canvas");
+					canvas.width = image.naturalWidth;
+					canvas.height = image.naturalHeight;
+					const context = canvas.getContext("2d");
+					if (!context) throw new Error("Missing 2D canvas.");
+					context.drawImage(image, 0, 0);
+					const { data } = context.getImageData(
+						0,
+						0,
+						canvas.width,
+						canvas.height,
+					);
+					pixels[name] = Array.from(data);
+				}
+				return pixels;
+			},
+			[...files.keys()],
 		);
-		expect(outcome).toBe("refused");
+
+		const white = [255, 255, 255, 255];
+		const black = [0, 0, 0, 255];
+		const bars = [
+			white,
+			[255, 255, 0, 255],
+			[0, 255, 255, 255],
+			[0, 255, 0, 255],
+			[255, 0, 255, 255],
+			[255, 0, 0, 255],
+			[0, 0, 255, 255],
+			black,
+		];
+		const checkerboard = Array.from({ length: 8 }, (_, y) =>
+			Array.from({ length: 8 }, (_, x) => ((x + y) % 2 === 0 ? black : white)),
+		);
+		const stripes = Array.from({ length: 8 }, () => bars).flat(2);
+		expect(decoded).toEqual({
+			"pattern-1.bmp": checkerboard.flat(2),
+			"pattern-4.bmp": stripes,
+			"pattern-v5-srgb-32.bmp": stripes,
+		});
 	} finally {
 		await page.goto("about:blank");
 		await server.close();
