@@ -20,10 +20,12 @@
  * rather than this suite's idea of it.
  */
 
-import type { UIMessageChunk } from "ai";
+import type { UIMessage, UIMessageChunk } from "ai";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
+import { NovaChat } from "@/lib/chat/novaChat";
+import { NovaChatTransport } from "@/lib/chat/novaChatTransport";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 
 const { requireSessionMock, readSessionMock } = vi.hoisted(() => ({
@@ -245,17 +247,7 @@ describe("WorkflowChatTransport against the real resume route", () => {
 		expect(received).toEqual(FULL);
 	});
 
-	it("windows a cold thread resume client-side: the full replay folds into a seeded transcript without duplication, and transient data replays whole", async () => {
-		/* The barrier-persistence resume shape: every completed step is already
-		 * in the thread transcript the client hydrated, so `NovaChatTransport`
-		 * (the ChatContainer class) cold-resumes with a FULL replay
-		 * (`startIndex=0`) and drops the already-hydrated steps' content
-		 * client-side, windowed on its own copy of the message the replay's
-		 * `start` chunk names — while
-		 * transient `data-*` chunks (events, receipts) pass through from chunk
-		 * 0, because they live nowhere but this log. Folding what's left into
-		 * a message seeded from the barrier transcript must not duplicate the
-		 * completed step's parts. */
+	it("keeps the saved first step once and delivers the next step and receipts on a cold thread resume", async () => {
 		const { appId } = await createExplicitBlankApp(USER, "project-1", "run-3", {
 			status: "generating",
 		});
@@ -297,9 +289,7 @@ describe("WorkflowChatTransport against the real resume route", () => {
 			terminal: true,
 		});
 
-		/* The barrier-persisted transcript's trailing assistant message: what
-		 * the client's Chat seeds its resume fold with, and what the transport
-		 * windows the replay against. */
+		// Consume the same barrier snapshot that a fresh page receives.
 		const seeded = {
 			id: "a1",
 			role: "assistant" as const,
@@ -323,66 +313,47 @@ describe("WorkflowChatTransport against the real resume route", () => {
 		const requests: string[] = [];
 		const routedFetch: typeof fetch = async (input, init) => {
 			const url = new URL(String(input), "http://localhost");
-			requests.push(`GET ${url.pathname}${url.search}`);
+			requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
 			const streamId = url.pathname.split("/")[3];
 			return GET(new Request(url, init), {
 				params: Promise.resolve({ streamId }),
 			});
 		};
 
-		const { NovaChatTransport } = await import("@/lib/chat/novaChatTransport");
-		const transport = new NovaChatTransport(
-			{
-				api: "/api/chat",
-				fetch: routedFetch,
-			},
-			() => hydrated.messages,
-		);
-		const stream = await transport.reconnectToStream({
-			chatId: "thread-3",
-			metadata: undefined,
-			headers: undefined,
-			body: undefined,
-		});
-		expect(stream).not.toBeNull();
-		expect(requests).toEqual(["GET /api/chat/thread-3/stream?startIndex=0"]);
-
-		const received = await readAll(stream);
-
-		/* The transient receipts and the identity-bearing `start` replayed from
-		 * chunk 0; step 1's content — the hydrated step — did not. */
-		expect(received.map((c) => c.type)).toEqual([
-			"data-seed-steps",
-			"data-run-id",
-			"start",
-			"start-step",
-			"text-start",
-			"text-delta",
-			"text-end",
-			"finish",
-		]);
-
-		const { readUIMessageStream } = await import("ai");
-		let folded: { parts: { type: string; text?: string }[] } | undefined;
-		const refeed = new ReadableStream<UIMessageChunk>({
-			start(controller) {
-				for (const chunk of received) controller.enqueue(chunk);
-				controller.close();
+		const receipts: unknown[] = [];
+		const chat: NovaChat<UIMessage> = new NovaChat<UIMessage>({
+			id: "thread-3",
+			messages: hydrated.messages as UIMessage[],
+			transport: new NovaChatTransport(
+				{ api: "/api/chat", fetch: routedFetch },
+				() => chat.messages,
+			),
+			onData(part) {
+				receipts.push(part);
 			},
 		});
-		await readUIMessageStream({ message: seeded, stream: refeed }).pipeTo(
-			new WritableStream({
-				write(snapshot) {
-					folded = snapshot;
+		try {
+			await chat.resumeStream();
+			expect(chat.status).toBe("ready");
+			expect(requests).toEqual(["GET /api/chat/thread-3/stream?startIndex=0"]);
+			expect(receipts).toEqual([
+				{ type: "data-seed-steps", data: { steps: 0 }, transient: true },
+				{ type: "data-run-id", data: { runId: "run-3" }, transient: true },
+			]);
+			expect(chat.messages).toEqual([
+				{ id: "m1", role: "user", parts: [] },
+				{
+					...seeded,
+					parts: [
+						...seeded.parts,
+						{ type: "step-start" },
+						{ type: "text", text: "Step two", state: "done" },
+					],
 				},
-			}),
-		);
-
-		/* One "Step one." (from the seed), one "Step two" (from the replay) —
-		 * nothing duplicated, nothing lost. */
-		expect(
-			folded?.parts.map((p) => (p.type === "text" ? p.text : p.type)),
-		).toEqual(["step-start", "Step one.", "step-start", "Step two"]);
+			]);
+		} finally {
+			await chat.stop();
+		}
 	});
 
 	it("resolves a thread with nothing in flight to a clean, terminating no-op", async () => {

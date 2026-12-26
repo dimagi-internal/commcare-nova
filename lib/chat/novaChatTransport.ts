@@ -8,7 +8,8 @@
  * through the hydrated-step skip filter, which reads the live Chat state at
  * the replay's `start` chunk — the moment the stream declares which message
  * it grows — so the window is always the client's own truth about that exact
- * message.
+ * message. NovaChat projects that saved prefix alongside the SDK's fresh
+ * response. A cold SDK parser cannot recover it on its own.
  *
  * The transport's INTERNAL recovery — a POST whose response broke before the
  * `finish` chunk — deliberately does not pass through here: that client built
@@ -51,6 +52,11 @@ type WorkflowSend<UI_MESSAGE extends UIMessage> =
 type WorkflowReconnect<UI_MESSAGE extends UIMessage> =
 	WorkflowChatTransport<UI_MESSAGE>["reconnectToStream"];
 
+type ReplayStart<M extends UIMessage> = {
+	signal?: AbortSignal;
+	seed?: M;
+};
+
 /** Run after the workflow transport has consumed terminal framing, so a
  * refused request is not mistaken for a broken connection and reconnected.
  * Keep draining through finish: settlement/refund and target identity precede
@@ -77,13 +83,17 @@ function sourceRejectionFilter() {
 export class NovaChatTransport<
 	UI_MESSAGE extends UIMessage,
 > extends WorkflowChatTransport<UI_MESSAGE> {
-	private readonly hydratedMessages: () => readonly unknown[];
+	// Start the SDK parser with an empty suffix even for a provider tool
+	// that the SDK could otherwise carry over from the last message.
+	readonly resumeStreamIsReplay = true;
+	private readonly hydratedMessages: () => readonly UI_MESSAGE[];
+	private replay?: ReplayStart<UI_MESSAGE>;
 
 	constructor(
 		options: WorkflowChatTransportOptions<UI_MESSAGE>,
 		/** The Chat's CURRENT messages — read per replay, never captured:
 		 *  the filter must window on what the client holds at that moment. */
-		hydratedMessages: () => readonly unknown[],
+		hydratedMessages: () => readonly UI_MESSAGE[],
 	) {
 		const request = options.fetch ?? globalThis.fetch.bind(globalThis);
 		super({
@@ -113,9 +123,20 @@ export class NovaChatTransport<
 		this.hydratedMessages = hydratedMessages;
 	}
 
+	/** The first write of a replay names the assistant it replaces. Take its
+	 * saved prefix once, never on a subsequent tool update or a new POST. */
+	takeReplaySeed(messageId: string): UI_MESSAGE | undefined {
+		const replay = this.replay;
+		this.replay = undefined;
+		if (!replay || replay.signal?.aborted || replay.seed?.id !== messageId)
+			return;
+		return replay.seed;
+	}
+
 	override async sendMessages(
 		options: Parameters<WorkflowSend<UI_MESSAGE>>[0],
 	): ReturnType<WorkflowSend<UI_MESSAGE>> {
+		this.replay = undefined;
 		return (await super.sendMessages(options)).pipeThrough(
 			sourceRejectionFilter(),
 		);
@@ -124,12 +145,20 @@ export class NovaChatTransport<
 	override async reconnectToStream(
 		options: Parameters<WorkflowReconnect<UI_MESSAGE>>[0],
 	): ReturnType<WorkflowReconnect<UI_MESSAGE>> {
+		const replay: ReplayStart<UI_MESSAGE> = {
+			signal: options.abortSignal,
+		};
+		this.replay = replay;
 		const stream = await super.reconnectToStream(options);
 		if (!stream) return stream;
-		return stream
-			.pipeThrough(sourceRejectionFilter())
-			.pipeThrough(
-				createHydratedStepSkipFilter<UIMessageChunk>(this.hydratedMessages),
-			);
+		return stream.pipeThrough(sourceRejectionFilter()).pipeThrough(
+			createHydratedStepSkipFilter<UIMessageChunk>((messageId) => {
+				const messages = this.hydratedMessages();
+				replay.seed = messages.find(
+					(message) => message.role === "assistant" && message.id === messageId,
+				);
+				return messages;
+			}),
+		);
 	}
 }

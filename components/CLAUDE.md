@@ -170,6 +170,12 @@ An explicit restart carries the current expired checkpoint fingerprint.
 Once a renewed invitation arrives, its answers carry only the new live
 identity, even if the SDK reused the recovery request options.
 
+The builder pairs `NovaChat` with `NovaChatTransport`. On a cold reconnect the
+SDK builds a fresh response. The transport skips steps already in the saved
+message named by the stream, and the Chat keeps that exact prefix in each
+snapshot. This includes answers from an earlier stream. A new assistant id
+starts fresh even if the preceding message was another assistant response.
+
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
 question tool part alone grants no interaction: cards and the typed-answer

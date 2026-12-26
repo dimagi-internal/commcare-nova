@@ -809,6 +809,11 @@ fixtures whose asserted properties do not exist on the stored record type.
 Question-card and transcript models own state; browser checks still own the
 actual focus and Motion binding.
 
+Cold chat reconnect tests start a fresh `NovaChat` with its real transport and
+call `resumeStream()`. Check the visible message during replay, at finish and
+in the next POST. A manually seeded `readUIMessageStream` cannot establish
+what the React SDK replaces on a page reload.
+
 
 Form evaluation tests run the production engine in its isolated Node worker.
 `npm test` and `npm run test:changed` build the Preview worker assets first.

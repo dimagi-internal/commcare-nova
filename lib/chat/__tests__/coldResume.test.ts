@@ -1,0 +1,271 @@
+import {
+	type ChatInit,
+	createUIMessageStream,
+	createUIMessageStreamResponse,
+	type UIMessage,
+	type UIMessageChunk,
+} from "ai";
+import { expect, it } from "vitest";
+import { messageMetadataSchema } from "../attachmentRefs";
+import { NovaChat } from "../novaChat";
+import { NovaChatTransport } from "../novaChatTransport";
+
+function response(...chunks: UIMessageChunk[]) {
+	return createUIMessageStreamResponse({
+		headers: { "x-workflow-run-id": "stream" },
+		stream: createUIMessageStream({
+			execute({ writer }) {
+				for (const chunk of chunks) writer.write(chunk);
+				writer.write({ type: "finish" });
+			},
+		}),
+	});
+}
+
+function coldChat(
+	messages: UIMessage[],
+	fetch: typeof globalThis.fetch,
+	callbacks: Pick<ChatInit<UIMessage>, "onData" | "onFinish"> = {},
+): NovaChat<UIMessage> {
+	const chat: NovaChat<UIMessage> = new NovaChat<UIMessage>({
+		id: "thread",
+		messages,
+		messageMetadataSchema,
+		transport: new NovaChatTransport({ fetch }, () => chat.messages),
+		...callbacks,
+	});
+	return chat;
+}
+
+function text(text: string): UIMessageChunk[] {
+	return [
+		{ type: "text-start", id: "text" },
+		{ type: "text-delta", id: "text", delta: text },
+		{ type: "text-end", id: "text" },
+	];
+}
+
+const saved: UIMessage = {
+	id: "assistant",
+	role: "assistant",
+	metadata: { model: "architect" },
+	parts: [
+		{ type: "step-start" },
+		{
+			type: "reasoning",
+			id: "reason",
+			text: "Checking the workflow",
+			state: "done",
+			providerMetadata: { openai: { itemId: "reason" } },
+		},
+		{
+			type: "tool-askQuestions",
+			toolCallId: "team",
+			state: "output-available",
+			input: { header: "Team", questions: [{ question: "Who?", options: [] }] },
+			output: { "0": "Nurses" },
+		},
+		{ type: "step-start" },
+		{ type: "text", text: "Saved step", state: "done" },
+	],
+};
+
+it("keeps prior answers and saved steps in the replay and an immediate answer POST before any refresh", async () => {
+	const snapshots: UIMessage[][] = [];
+	const finished: UIMessage[] = [];
+	const posts: UIMessage[][] = [];
+	const methods: string[] = [];
+	const input = {
+		header: "Location",
+		questions: [{ question: "Where?", options: [] }],
+	};
+	const chat = coldChat(
+		[saved],
+		async (_url, init) => {
+			methods.push(init?.method ?? "GET");
+			if (init?.method === "POST") {
+				posts.push(JSON.parse(String(init.body)).messages);
+				return response(
+					{ type: "start", messageId: saved.id },
+					...text("After answer"),
+				);
+			}
+			return response(
+				{ type: "data-seed-steps", data: { steps: 1 }, transient: true },
+				{
+					type: "start",
+					messageId: saved.id,
+					messageMetadata: { contextVersion: "current" },
+				},
+				{ type: "start-step" },
+				...text("Saved step"),
+				{ type: "finish-step" },
+				{ type: "data-progress", data: { phase: "old" }, transient: true },
+				{ type: "start-step" },
+				...text("New step"),
+				{ type: "data-progress", data: { phase: "new" }, transient: true },
+				{
+					type: "tool-input-available",
+					toolName: "askQuestions",
+					toolCallId: "where",
+					input,
+				},
+				{ type: "finish-step" },
+			);
+		},
+		{
+			onData(part) {
+				if (part.type === "data-progress") snapshots.push(chat.messages);
+			},
+			onFinish({ message }) {
+				finished.push(message);
+			},
+		},
+	);
+	try {
+		await chat.resumeStream();
+		expect(chat.status).toBe("ready");
+		expect(methods).toEqual(["GET"]);
+		const initial = {
+			...saved,
+			metadata: { model: "architect", contextVersion: "current" },
+		};
+		const updated = {
+			...initial,
+			parts: [
+				...saved.parts,
+				{ type: "step-start" },
+				{ type: "text", text: "New step", state: "done" },
+			],
+		};
+		expect(snapshots).toEqual([[initial], [updated]]);
+		const question = { type: "tool-askQuestions", toolCallId: "where", input };
+		const pending = {
+			...updated,
+			parts: [...updated.parts, { ...question, state: "input-available" }],
+		};
+		expect(chat.messages).toEqual([pending]);
+		expect(finished).toEqual([pending]);
+
+		const output = { "0": "Clinics" };
+		await chat.addToolOutput({
+			tool: "askQuestions",
+			toolCallId: "where",
+			output,
+		});
+		await chat.sendMessage();
+		expect(chat.status).toBe("ready");
+		expect(methods).toEqual(["GET", "POST"]);
+		const parts = [
+			...updated.parts,
+			{ ...question, state: "output-available", output },
+		];
+		expect(posts).toEqual([[{ ...updated, parts }]]);
+		expect(chat.messages).toEqual([
+			{
+				...updated,
+				parts: [
+					...parts,
+					{ type: "text", text: "After answer", state: "done" },
+				],
+			},
+		]);
+	} finally {
+		await chat.stop();
+	}
+});
+
+it.each(["assistant", "newer"])(
+	"replays %s by id and keeps the last notice despite retained user text",
+	async (messageId) => {
+		const retained: UIMessage = {
+			id: "later",
+			role: "user",
+			parts: [{ type: "text", text: "Local note" }],
+		};
+		const chat = coldChat([saved, retained], async () =>
+			response(
+				{
+					type: "data-seed-steps",
+					data: { steps: messageId === saved.id ? 1 : 0 },
+					transient: true,
+				},
+				{ type: "start", messageId },
+				{ type: "start-step" },
+				...text("Saved step"),
+				{ type: "finish-step" },
+				// Edit turns can append their limit notice outside the final SDK step.
+				...text("Turn limit reached"),
+			),
+		);
+		try {
+			await chat.resumeStream();
+			expect(chat.status).toBe("ready");
+			const notice = {
+				type: "text",
+				text: "Turn limit reached",
+				state: "done",
+			};
+			expect(chat.messages).toEqual(
+				messageId === saved.id
+					? [{ ...saved, parts: [...saved.parts, notice] }, retained]
+					: [
+							saved,
+							retained,
+							{
+								id: messageId,
+								role: "assistant",
+								parts: [
+									{ type: "step-start" },
+									{ type: "text", text: "Saved step", state: "done" },
+									notice,
+								],
+							},
+						],
+			);
+		} finally {
+			await chat.stop();
+		}
+	},
+);
+
+it("stops during replay without publishing a late suffix or carrying its prefix into another request", async () => {
+	let stopping: Promise<void> | undefined;
+	const chat = coldChat(
+		[saved],
+		async (_url, init) =>
+			init?.method === "POST"
+				? response({ type: "start", messageId: saved.id }, ...text("Continued"))
+				: response(
+						{ type: "data-seed-steps", data: { steps: 2 }, transient: true },
+						{ type: "start", messageId: saved.id },
+						{ type: "data-stop", data: {}, transient: true },
+						...text("Late"),
+					),
+		{
+			onData({ type }) {
+				if (type === "data-stop") stopping = chat.stop();
+			},
+		},
+	);
+	try {
+		await chat.resumeStream();
+		await stopping;
+		expect(stopping).toBeDefined();
+		expect(chat.messages).toEqual([saved]);
+		await chat.sendMessage();
+		expect(chat.status).toBe("ready");
+		expect(chat.messages).toEqual([
+			{
+				...saved,
+				parts: [
+					...saved.parts,
+					{ type: "text", text: "Continued", state: "done" },
+				],
+			},
+		]);
+	} finally {
+		await stopping;
+		await chat.stop();
+	}
+});

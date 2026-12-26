@@ -30,7 +30,7 @@
  *    any thread just continues it: the full history rides every POST.
  */
 "use client";
-import { Chat, useChat } from "@ai-sdk/react";
+import { type Chat, useChat } from "@ai-sdk/react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { v4 as uuidv4 } from "uuid";
@@ -60,6 +60,7 @@ import {
 	type InputRoundActivation,
 	type InputRoundContinuation,
 } from "@/lib/chat/inputRoundContinuation";
+import { NovaChat } from "@/lib/chat/novaChat";
 import {
 	InputRoundReconciliationError,
 	NovaChatTransport,
@@ -322,7 +323,7 @@ function createChatInstance(
 	 * (a heal can re-activate with fresher hydration than `init.messages`),
 	 * but the transport is constructed before the Chat exists, so it reads
 	 * through this box, re-pointed at the instance below. */
-	let hydratedMessages: () => readonly unknown[] = () => init.messages;
+	let hydratedMessages: () => readonly NovaUIMessage[] = () => init.messages;
 	const transport = new NovaChatTransport<NovaUIMessage>(
 		{
 			api: "/api/chat",
@@ -367,7 +368,7 @@ function createChatInstance(
 		() => hydratedMessages(),
 	);
 
-	const instance = new Chat<NovaUIMessage>({
+	const instance = new NovaChat<NovaUIMessage>({
 		/* The thread id IS the chat id: the transport's cold reconnect
 		 * (`resumeStream` → `reconnectToStream({chatId})`) hits
 		 * `/api/chat/{chatId}/stream`, and the endpoint resolves a thread id
