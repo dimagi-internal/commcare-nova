@@ -718,8 +718,11 @@ export async function completeDesignModelStep(args: {
 		...(args.usage !== undefined && { usage: args.usage }),
 	};
 	const eventDigest = canonicalJsonDigest({ stepKey: args.stepKey, ...event });
-	return withAppTx(async (tx) => {
-		let live = !args.accountingOnly;
+	// A refusal during the provider call cannot roll back the cost of
+	// that call. Return it from the transaction and propagate it only after
+	// the accounting evidence has committed, without storing the response.
+	const result = await withAppTx(async (tx) => {
+		let denied: RunHolderLostError | CommitReauthError | null = null;
 		try {
 			await authorize(tx, args.designSessionId, args.authority);
 		} catch (error) {
@@ -730,7 +733,7 @@ export async function completeDesignModelStep(args: {
 				)
 			)
 				throw error;
-			live = false;
+			denied = error;
 		}
 		const context = await tx
 			.selectFrom("design_model_contexts")
@@ -787,7 +790,7 @@ export async function completeDesignModelStep(args: {
 			)
 			.orderBy("generation", "desc")
 			.executeTakeFirstOrThrow();
-		live &&= latest.id === context.id;
+		const live = !args.accountingOnly && !denied && latest.id === context.id;
 		const replayItems = await tx
 			.selectFrom("design_model_context_items")
 			.select(["append_index", "item_digest"])
@@ -813,6 +816,7 @@ export async function completeDesignModelStep(args: {
 					`Completed model step ${args.stepKey} was replayed with different response evidence.`,
 				);
 			}
+			if (denied) return denied;
 			return live && replayItems.length > 0
 				? safePersistedSequence(context.revision, "model context revision")
 				: null;
@@ -909,8 +913,10 @@ export async function completeDesignModelStep(args: {
 				{ userId: admission.actorUserId, period: admission.billingPeriod },
 			);
 		}
-		return live ? revision + durableMessages.length : null;
+		return live ? revision + durableMessages.length : denied;
 	});
+	if (result instanceof Error) throw result;
+	return result;
 }
 
 /** Append payload-free evidence immediately before and after a provider call.
