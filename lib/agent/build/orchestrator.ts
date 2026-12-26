@@ -372,16 +372,18 @@ export async function runBuildOrchestration(
 				authorize: () => runtime.authorize(),
 				signal: args.signal,
 			});
-		const conversation = await openBuildConversationSources(
+		const conversationSources = await openBuildConversationSources(
 			args,
 			runtime.appId,
 			sourceDeps.prepareDocument,
 		);
-		runtime.sourceDocuments = conversation.documents;
+		runtime.sourceDocuments = conversationSources.documents;
 		const sourceMessages = () => {
-			const attachmentMessage = sourceAttachmentsMessage(conversation.material);
+			const attachmentMessage = sourceAttachmentsMessage(
+				conversationSources.material,
+			);
 			return [
-				...conversation.material.requests,
+				...conversationSources.material.requests,
 				...(attachmentMessage
 					? [
 							{
@@ -393,7 +395,8 @@ export async function runBuildOrchestration(
 			];
 		};
 		const turnId =
-			conversation.material.requests.at(-1)?.key ?? args.responseMessageId;
+			conversationSources.material.requests.at(-1)?.key ??
+			args.responseMessageId;
 		const roleConfig = {
 			architect: MODEL_ROLES.architect,
 			peer: MODEL_ROLES.peer,
@@ -630,7 +633,7 @@ export async function runBuildOrchestration(
 				);
 			const current = await runtime.snapshot(true);
 			const review = await beginPlanReview(authority, requestId, {
-				sourceDigest: conversation.material.digest,
+				sourceDigest: conversationSources.material.digest,
 				issuingTurnId: turnId,
 				appSeq: app ? current.canonicalSeq : null,
 				focus,
@@ -681,7 +684,7 @@ export async function runBuildOrchestration(
 							]
 						: []),
 					{
-						key: `review-context:${review.reviewId}:${conversation.material.digest}`,
+						key: `review-context:${review.reviewId}:${conversationSources.material.digest}`,
 						message: {
 							role: "user",
 							content: JSON.stringify({
@@ -689,7 +692,7 @@ export async function runBuildOrchestration(
 								predecessorReviewId: review.review.predecessor_review_id,
 								planRevision: review.plan.revision,
 								appRevision: current.canonicalSeq,
-								sourceDigest: conversation.material.digest,
+								sourceDigest: conversationSources.material.digest,
 								plan: review.plan.markdown,
 								app: await runtime.overview(true),
 								focus: review.review.focus,
@@ -742,13 +745,16 @@ export async function runBuildOrchestration(
 			const plan = await finishPlanReview(authority, review.reviewId, {
 				contextId: peer.contextId,
 				summary: peer.text,
-				sourceDigest: conversation.material.digest,
+				sourceDigest: conversationSources.material.digest,
 			});
 			await emitPlan();
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: conversation.material.digest },
+					: {
+							kind: "planning",
+							sourceDigest: conversationSources.material.digest,
+						},
 			);
 			return {
 				revision: plan.revision,
@@ -791,7 +797,7 @@ export async function runBuildOrchestration(
 				else if (call.toolName === "startBuilding") {
 					const currentReview = await latestPlanReview(
 						authority,
-						conversation.material.digest,
+						conversationSources.material.digest,
 						null,
 					);
 					const review = !currentReview
@@ -850,7 +856,10 @@ export async function runBuildOrchestration(
 			await emitState(
 				runtime.building
 					? { kind: "building", appId: runtime.appId }
-					: { kind: "planning", sourceDigest: conversation.material.digest },
+					: {
+							kind: "planning",
+							sourceDigest: conversationSources.material.digest,
+						},
 			);
 		const system = buildArchitectPrompt();
 		const result = await runArchitectLoop({
@@ -886,18 +895,18 @@ export async function runBuildOrchestration(
 					const snapshot = await runtime.snapshot(true);
 					let review = await latestPlanReview(
 						authority,
-						conversation.material.digest,
+						conversationSources.material.digest,
 						app ? snapshot.canonicalSeq : null,
 					);
 					if (!review) {
 						const planRevision = (await readAppPlan(authority))?.revision ?? 0;
 						await peerReview(
-							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${conversation.material.digest}`,
+							`${app ? "app" : "planning"}-finish:${turnId}:${snapshot.canonicalSeq ?? 0}:${planRevision}:${conversationSources.material.digest}`,
 							app,
 						);
 						review = await latestPlanReview(
 							authority,
-							conversation.material.digest,
+							conversationSources.material.digest,
 							app ? snapshot.canonicalSeq : null,
 						);
 					}
