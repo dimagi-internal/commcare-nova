@@ -2362,6 +2362,9 @@ const TX_RETRY_DELAYS_MS = [50, 150, 400];
 export async function withAppTx<T>(
 	body: (tx: Transaction<AppDatabase>) => Promise<T>,
 	options?: {
+		/** Reuse the session that owns advisory locks across this transaction.
+		 * A second checkout could exhaust the pool or outlive those locks. */
+		readonly lockedDb?: Kysely<AppDatabase>;
 		readonly isolationLevel?: IsolationLevel;
 		/** Absolute wall-clock deadline for this transaction. PostgreSQL 18's
 		 * transaction timeout is the rollback authority; retry attempts consume
@@ -2369,7 +2372,7 @@ export async function withAppTx<T>(
 		readonly deadlineAt?: number;
 	},
 ): Promise<T> {
-	const db = await getAppDb();
+	const db = options?.lockedDb ?? (await getAppDb());
 	for (let attempt = 0; ; attempt++) {
 		let bodyFailure: { error: unknown } | undefined;
 		try {

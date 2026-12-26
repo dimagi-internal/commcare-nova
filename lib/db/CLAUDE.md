@@ -639,8 +639,13 @@ media, and chat data as one transaction. It requires no incompatible live stream
 source-owner membership pairs across both Projects, enforces dual `delete` plus
 owner retention, rejects deleted apps, classifies runs only through
 `runLeaseState`, and requires structural/stored lookup targets to match exactly
-and both be empty. The final transaction locks threads and destination assets,
-remaps authored blueprint assets, keeps retained conversation evidence and provenance ids unchanged, re-tenants all cases,
+and both be empty. The final transaction runs on the session holding the
+sorted media content locks. It locks threads, rechecks the exact authored
+file set, validates source rows, inserts new destination Library rows and
+locks and validates all destination files, including existing duplicates.
+A failed validation rolls back those inserts before a retry. It remaps
+authored blueprint assets, keeps retained conversation evidence and
+provenance ids unchanged, re-tenants all cases,
 purges presence, flips `project_id`, re-tenants the app's materialized design
 sessions and Project-scoped external-action receipts, appends one attributed
 `project-move` change, and

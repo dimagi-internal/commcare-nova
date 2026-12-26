@@ -1,68 +1,40 @@
-// lib/media/moveMedia.ts
-//
-// The media step of moving an app between Projects (`lib/db/moveAppToProject.ts`).
-// Media is Project-scoped — an asset's `project_id` is its only access gate, and
-// the export manifest filters a doc's refs to its Project — so an app's media has
-// to exist in the DESTINATION Project before the move repoints the blueprint at
-// it, or every referenced asset resolves to MEDIA_ASSET_NOT_FOUND there.
-//
-// The model is copy-and-repoint, NOT re-tenant-in-place: for each referenced
-// asset, get-or-create a `ready` copy in the destination Project (deduped by
-// `(project, contentHash)`; else a server-side GCS byte copy + a new ready row),
-// and return an `oldAssetId -> newAssetId` map the move uses to rewrite the
-// blueprint. The source asset + bytes are left untouched, so a sibling app in the
-// source Project that shares the asset is unaffected. Content-addressed GCS keys
-// make the copy idempotent: a re-run dedups on the existing destination row.
-// Every copy holds the source + destination content identities in sorted order
-// while it re-reads the source pair, and a failed metadata publication performs
-// a winner-aware destination cleanup before retrying.
+// A Project move can stage bytes in the private bucket, but only its final
+// reauthorized transaction may give anyone a Library row that names them.
+// Hold the sorted content locks through that commit: another upload or the
+// last-reference cleanup must not replace or remove a staged object between
+// verification and publication. No app, membership or asset row lock spans GCS.
 
 import "server-only";
 
+import { randomUUID } from "node:crypto";
+import type { Kysely } from "kysely";
+import type { CommitMoveResult, ProjectMoveMedia } from "@/lib/db/apps";
 import {
-	createReadyAsset,
-	findReadyAssetByProjectAndHash,
-	findReadyExtractForProjectAndHash,
-	getAssetsInTransaction,
-	installCopiedReadyExtract,
+	findReadyAssetsForMove,
 	loadAssetsByIds,
 	type MediaAssetRecord,
 } from "@/lib/db/mediaAssets";
-import type { MediaAssetExtract } from "@/lib/db/types";
+import type { AppDatabase } from "@/lib/db/pg";
 import {
-	extractGcsObjectKeyFor,
-	extractObjectKeyForAsset,
+	asMediaAssetId,
 	gcsObjectKeyFor,
+	isMediaKind,
 	type MediaAssetId,
 } from "@/lib/domain/multimedia";
 import { log } from "@/lib/logger";
-import { copyAssetObject, getStoredObjectSize } from "@/lib/storage/media";
+import {
+	copyAssetObjectIfAbsent,
+	getStoredObjectMetadata,
+	getStoredObjectSize,
+} from "@/lib/storage/media";
 import { withMediaObjectKeyLocks } from "@/lib/storage/mediaObjectKeyLock";
 import { mapWithConcurrency } from "@/lib/utils/concurrency";
-import {
-	cleanupUnpublishedAssetObject,
-	cleanupUnpublishedExtractObject,
-} from "./assetDeletion";
+import { cleanupUnpublishedAssetObject } from "./assetDeletion";
 
-/**
- * Max asset copies in flight at once. Each copy is one dedup query + (on a miss)
- * one server-side GCS copy + one Postgres write; bounding the fan-out keeps a
- * media-heavy app's move off a serial round-trip-per-asset critical path without
- * opening an unbounded number of GCS operations. Mirrors `manifest.ts`.
- */
 const MEDIA_COPY_CONCURRENCY = 6;
-
-/** Per-asset copy retries (with backoff) before the move aborts. Absorbs a
- *  transient GCS/Postgres blip so it never silently breaks the asset's ref. */
 const MAX_COPY_ATTEMPTS = 3;
 const COPY_RETRY_DELAY_MS = 250;
 
-/**
- * A referenced asset couldn't be copied into the destination after retries (its
- * GCS object is missing/unreadable, or a sustained outage). The move ABORTS on
- * this — nothing has flipped yet — rather than completing with a silently-broken
- * media ref. Recoverable: retry once the asset/outage is resolved.
- */
 export class MediaCopyFailedError extends Error {
 	readonly name = "MediaCopyFailedError";
 	constructor(
@@ -75,197 +47,72 @@ export class MediaCopyFailedError extends Error {
 	}
 }
 
-/**
- * Copy every referenced upload-asset into `toProjectId`, returning a map from
- * each source asset id to its destination id — the input the move's blueprint
- * repoint (`remapAssetRefs`) consumes.
- *
- * Built-in `nova-icon:` refs are dropped up front: they carry no `media_assets`
- * row and one shared deployment-bundled copy serves every Project, so they're
- * Project-agnostic and never appear in the returned map. Every required
- * blueprint ref must resolve to a source-Project `ready` row or the move aborts.
- * Every authored Blueprint and canonical thread attachment ref is required:
- * a missing, foreign, or unready source aborts the move. Event attachment ids
- * are immutable audit receipts and are never part of this live closure.
- *
- * A `ready` asset that CANNOT be copied (its GCS object is missing, or a sustained
- * outage outlasts the per-asset retries) throws {@link MediaCopyFailedError},
- * which aborts the whole move before the flip — far better than completing with a
- * silently-broken, unrecoverable ref. The caller surfaces it as an actionable
- * "couldn't move — a media file couldn't be copied" and nothing has moved.
- */
-export async function copyAssetsIntoProject(args: {
-	/** Every live Blueprint and thread carrier in the source app. */
-	assetIds: readonly MediaAssetId[];
-	fromProjectId: string;
-	toProjectId: string;
-	actorUserId: string;
-}): Promise<Map<MediaAssetId, MediaAssetId>> {
-	const allIds = [...new Set(args.assetIds)].sort();
-	if (allIds.length === 0) return new Map();
-
-	const loaded = await loadAssetsByIds(allIds, args.fromProjectId);
-	const byId = new Map<string, MediaAssetRecord>(
-		loaded.map((row) => [row.id, row]),
-	);
-	for (const assetId of allIds) {
-		const row = byId.get(assetId);
-		if (row === undefined || row.status !== "ready") {
-			throw new MediaCopyFailedError(assetId, {
-				cause: new Error(
-					"The required source asset is missing, foreign to the source Project, or not ready.",
-				),
+/** Only authored Blueprint media moves. A conversation retains its own
+ * evidence, including its document extracts, independently of Library rows. */
+async function loadSources(
+	ids: readonly MediaAssetId[],
+	projectId: string,
+	lockedDb?: Kysely<AppDatabase>,
+): Promise<MediaAssetRecord[]> {
+	const rows = await loadAssetsByIds(ids, projectId, lockedDb);
+	const byId = new Map(rows.map((row) => [row.id, row]));
+	return ids.map((id) => {
+		const source = byId.get(id);
+		if (source?.status !== "ready" || !isMediaKind(source.kind)) {
+			throw new MediaCopyFailedError(id, {
+				cause: new Error("The referenced source file is unavailable."),
 			});
 		}
-	}
-	const rows = allIds
-		.map((id) => byId.get(id))
-		.filter(
-			(row): row is MediaAssetRecord =>
-				row !== undefined && row.status === "ready",
-		);
-	const entries = await mapWithConcurrency(
-		rows,
-		MEDIA_COPY_CONCURRENCY,
-		async (row) => {
-			return await copyOneAsset(row, args);
-		},
-	);
+		return source;
+	});
+}
 
-	return new Map(entries);
+interface CopyTarget {
+	readonly source: MediaAssetRecord;
+	readonly destinationKey: string;
+	readonly destinationId: MediaAssetId;
+	readonly existing: MediaAssetRecord | undefined;
 }
 
 /**
- * Copy one referenced asset into the destination, retrying transient failures.
- * Returns the `[sourceId, destId]` mapping; throws {@link MediaCopyFailedError}
- * if it can't copy after retries (which aborts the whole move BEFORE the flip, so
- * the move never completes with a half-copied, silently-broken media set).
+ * A missing object for an already-held hash can be repaired from the locked
+ * source. Never overwrite an existing generation or change its metadata.
+ * Pin the source generation on copy and verify the resulting length, checksum
+ * and type, including after a storage response was lost.
  */
-async function copyOneAsset(
-	row: MediaAssetRecord,
-	args: {
-		fromProjectId: string;
-		toProjectId: string;
-		actorUserId: string;
-	},
-): Promise<[MediaAssetId, MediaAssetId]> {
-	let lastErr: unknown;
+async function stageCopy(
+	{ source, destinationKey, existing }: CopyTarget,
+	attempted: Set<string>,
+): Promise<void> {
+	let lastError: unknown;
 	for (let attempt = 1; attempt <= MAX_COPY_ATTEMPTS; attempt++) {
-		const destKey = gcsObjectKeyFor(
-			args.toProjectId,
-			row.contentHash,
-			row.extension,
-		);
-		let baseObjectMayNeedCleanup: string | null = null;
-		let extractObjectMayNeedCleanup: ExtractPublicationCleanup | null = null;
 		try {
-			const mapping = await withMediaObjectKeyLocks(
-				[row.gcsObjectKey, destKey],
-				async (lockedDb) => {
-					/* Relocation reads the exact source row only after BOTH content
-					 * identities are held. Extraction publication uses the source
-					 * identity too, so the ready metadata and versioned source object
-					 * cannot change between this re-read and the GCS copy. */
-					const source = await reReadReadySourceAsset(
-						row,
-						args.fromProjectId,
-						lockedDb,
-					);
-					const sourceExtractPair = await readReadySourceExtractPair(
-						source,
-						args.toProjectId,
-					);
-
-					// Re-check dedup under the destination lock. A browser/MCP upload
-					// or another move may have published after the pre-copy scan.
-					const existing = await findReadyAssetByProjectAndHash(
-						args.toProjectId,
-						source.contentHash,
-						lockedDb,
-					);
-					if (existing) {
-						// A ready row is not sufficient evidence that its base pair
-						// is usable: an earlier failed cleanup or manual storage loss
-						// can leave metadata naming a missing object. The destination
-						// Project/hash identity is already locked (extensions collapse
-						// to that identity), so repair from the equally locked immutable
-						// source before returning a mapping. A missing source or copy
-						// failure rejects this attempt instead of adopting broken bytes.
-						if ((await getStoredObjectSize(existing.gcsObjectKey)) === null) {
-							await copyAssetObject(source.gcsObjectKey, existing.gcsObjectKey);
-						}
-						await copyReadyExtractToExisting(
-							sourceExtractPair,
-							existing,
-							lockedDb,
-							(cleanup) => {
-								extractObjectMayNeedCleanup = cleanup;
-							},
-						);
-						return [row.id, existing.id] satisfies [MediaAssetId, MediaAssetId];
+			if (existing) {
+				const size = await getStoredObjectSize(destinationKey);
+				if (size !== null) {
+					if (size !== source.sizeBytes || size !== existing.sizeBytes) {
+						throw new Error("The destination file has an unexpected size.");
 					}
-
-					baseObjectMayNeedCleanup = destKey;
-					await copyAssetObject(source.gcsObjectKey, destKey);
-					if (sourceExtractPair !== null) {
-						extractObjectMayNeedCleanup = cleanupForExtractPair(
-							sourceExtractPair,
-							source,
-							args.toProjectId,
-						);
-						await copyAssetObject(
-							sourceExtractPair.sourceKey,
-							sourceExtractPair.destinationKey,
-						);
-					}
-					const { assetId } = await createReadyAsset(
-						{
-							owner: args.actorUserId,
-							project_id: args.toProjectId,
-							contentHash: source.contentHash,
-							mimeType: source.mimeType,
-							kind: source.kind,
-							extension: source.extension,
-							sizeBytes: source.sizeBytes,
-							gcsObjectKey: destKey,
-							originalFilename: source.originalFilename,
-							displayName: source.displayName,
-							dimensions: source.dimensions,
-							durationMs: source.durationMs,
-							mediaFormat: source.mediaFormat,
-							extract: sourceExtractPair?.extract,
-						},
-						lockedDb,
-					);
-					// Both objects now have committed metadata. Do not treat either
-					// as an unpublished attempt after releasing the content locks.
-					baseObjectMayNeedCleanup = null;
-					extractObjectMayNeedCleanup = null;
-					return [row.id, assetId] satisfies [MediaAssetId, MediaAssetId];
-				},
-			);
-			baseObjectMayNeedCleanup = null;
-			if (extractObjectMayNeedCleanup !== null) {
-				// installCopiedReadyExtract can preserve a higher-version claim that
-				// raced after the destination snapshot. In that case the lower
-				// version we copied is not named by this row. Release the publication
-				// lock before the winner-aware cleanup reacquires it; the cleanup
-				// retains the object if another ready duplicate does name the version.
-				await cleanupFailedMovePublication({
-					assetId: row.id,
-					baseObjectKey: null,
-					extractObject: extractObjectMayNeedCleanup,
-				});
-				extractObjectMayNeedCleanup = null;
+					return;
+				}
 			}
-			return mapping;
-		} catch (err) {
-			lastErr = err;
-			await cleanupFailedMovePublication({
-				assetId: row.id,
-				baseObjectKey: baseObjectMayNeedCleanup,
-				extractObject: extractObjectMayNeedCleanup,
+			const stored = await getStoredObjectMetadata(source.gcsObjectKey);
+			if (!stored || stored.size !== source.sizeBytes) {
+				throw new Error("The source file is missing or incomplete.");
+			}
+			// The write may have landed even if storage loses the response.
+			attempted.add(destinationKey);
+			await copyAssetObjectIfAbsent({
+				sourceGcsObjectKey: source.gcsObjectKey,
+				sourceGeneration: stored.generation,
+				destinationGcsObjectKey: destinationKey,
+				expectedSize: stored.size,
+				expectedChecksum: stored.checksum,
+				expectedContentType: stored.contentType,
 			});
+			return;
+		} catch (error) {
+			lastError = error;
 			if (attempt < MAX_COPY_ATTEMPTS) {
 				await new Promise((resolve) =>
 					setTimeout(resolve, COPY_RETRY_DELAY_MS * attempt),
@@ -273,182 +120,111 @@ async function copyOneAsset(
 			}
 		}
 	}
-	log.error(
-		"[copyAssetsIntoProject] failed to copy asset after retries",
-		lastErr,
-		{
-			assetId: row.id,
-			fromProjectId: args.fromProjectId,
-			toProjectId: args.toProjectId,
-		},
-	);
-	throw new MediaCopyFailedError(row.id, { cause: lastErr });
+	throw new MediaCopyFailedError(source.id, { cause: lastError });
 }
 
-type LockedMediaDb = NonNullable<Parameters<typeof createReadyAsset>[1]>;
+/**
+ * The checked-out session owns both sides of every distinct content identity
+ * in global order. Reuse it for all SQL through commit, even when multiple
+ * moves or uploads contend for the same small connection pool.
+ */
+export async function withStagedProjectMedia(
+	args: {
+		readonly assetIds: readonly MediaAssetId[];
+		readonly fromProjectId: string;
+		readonly toProjectId: string;
+	},
+	commit: (media: ProjectMoveMedia) => Promise<CommitMoveResult>,
+): Promise<CommitMoveResult> {
+	const ids = [...new Set(args.assetIds)].sort();
+	if (ids.length === 0) return commit({ assetIdMap: new Map() });
+	const initial = await loadSources(ids, args.fromProjectId);
+	const keys = initial.flatMap((row) => [
+		row.gcsObjectKey,
+		gcsObjectKeyFor(args.toProjectId, row.contentHash, row.extension),
+	]);
+	const attempted = new Set<string>();
+	try {
+		const committed = await withMediaObjectKeyLocks(keys, async (lockedDb) => {
+			const sources = await loadSources(ids, args.fromProjectId, lockedDb);
+			const existing = await findReadyAssetsForMove(
+				lockedDb,
+				args.toProjectId,
+				[...new Set(sources.map((row) => row.contentHash))],
+			);
+			const targets = new Map<string, CopyTarget>();
+			const assetIdMap = new Map<MediaAssetId, MediaAssetId>();
+			const newCopies = new Map<
+				MediaAssetId,
+				{ contentHash: string; gcsObjectKey: string }
+			>();
+			for (const [index, source] of sources.entries()) {
+				const { contentHash } = source;
+				if (
+					initial[index].contentHash !== contentHash ||
+					initial[index].gcsObjectKey !== source.gcsObjectKey
+				) {
+					throw new MediaCopyFailedError(source.id, {
+						cause: new Error(
+							"The source file changed while it was being moved.",
+						),
+					});
+				}
+				// Multiple historical source ids can name the same content.
+				// Copy once and use the same destination id on every carrier.
+				let target = targets.get(contentHash);
+				if (!target) {
+					const winner = existing.get(contentHash);
+					const destinationKey =
+						winner?.gcsObjectKey ??
+						gcsObjectKeyFor(args.toProjectId, contentHash, source.extension);
+					const destinationId = winner?.id ?? asMediaAssetId(randomUUID());
+					target = { source, destinationKey, destinationId, existing: winner };
+					targets.set(contentHash, target);
+					if (!winner)
+						newCopies.set(destinationId, {
+							contentHash,
+							gcsObjectKey: destinationKey,
+						});
+				}
+				assetIdMap.set(source.id, target.destinationId);
+			}
 
-interface ReadySourceExtractPair {
-	extract: MediaAssetExtract & { status: "ready" };
-	sourceKey: string;
-	destinationKey: string;
-}
-
-interface ExtractPublicationCleanup {
-	gcsObjectKey: string;
-	projectId: string;
-	contentHash: string;
-	version: number;
-}
-
-async function reReadReadySourceAsset(
-	initial: MediaAssetRecord,
-	fromProjectId: string,
-	lockedDb: LockedMediaDb,
-): Promise<MediaAssetRecord> {
-	const assets = await lockedDb
-		.transaction()
-		.execute((tx) => getAssetsInTransaction(tx, [initial.id]));
-	const source = assets.get(initial.id);
-	if (
-		source === undefined ||
-		source.project_id !== fromProjectId ||
-		source.status !== "ready"
-	) {
-		throw new Error(
-			`Source asset ${initial.id} is no longer ready in its source Project.`,
-		);
-	}
-	if (
-		source.contentHash !== initial.contentHash ||
-		source.gcsObjectKey !== initial.gcsObjectKey
-	) {
-		throw new Error(
-			`Ready source asset ${initial.id} changed immutable content identity during relocation.`,
-		);
-	}
-	return source;
-}
-
-async function readReadySourceExtractPair(
-	source: MediaAssetRecord,
-	toProjectId: string,
-): Promise<ReadySourceExtractPair | null> {
-	if (source.extract?.status !== "ready") return null;
-	const sourceKey = extractObjectKeyForAsset(source);
-	if (sourceKey === null) return null;
-	if ((await getStoredObjectSize(sourceKey)) === null) return null;
-	const destinationKey = extractGcsObjectKeyFor(
-		toProjectId,
-		source.contentHash,
-		source.extract.version,
-	);
-	return {
-		extract: source.extract as MediaAssetExtract & { status: "ready" },
-		sourceKey,
-		destinationKey,
-	};
-}
-
-async function copyReadyExtractToExisting(
-	sourcePair: ReadySourceExtractPair | null,
-	destination: MediaAssetRecord,
-	lockedDb: LockedMediaDb,
-	setObjectForCleanup: (cleanup: ExtractPublicationCleanup | null) => void,
-): Promise<void> {
-	if (sourcePair === null) return;
-	const sourceExtract = sourcePair.extract;
-	if (
-		destination.extract !== undefined &&
-		destination.extract.version > sourceExtract.version
-	) {
-		return;
-	}
-	const destinationKey = extractGcsObjectKeyFor(
-		destination.project_id,
-		destination.contentHash,
-		sourceExtract.version,
-	);
-	const sharedReadyExtract = await findReadyExtractForProjectAndHash(
-		destination.project_id,
-		destination.contentHash,
-		sourceExtract.version,
-		lockedDb,
-	);
-	if (
-		sharedReadyExtract !== null &&
-		(await getStoredObjectSize(destinationKey)) !== null
-	) {
-		await installCopiedReadyExtract(
-			{
-				assetId: destination.id,
-				extract: sharedReadyExtract,
-			},
-			lockedDb,
-		);
-		return;
-	}
-	setObjectForCleanup({
-		gcsObjectKey: destinationKey,
-		projectId: destination.project_id,
-		contentHash: destination.contentHash,
-		version: sourceExtract.version,
-	});
-	await copyAssetObject(sourcePair.sourceKey, destinationKey);
-	const installed = await installCopiedReadyExtract(
-		{
-			assetId: destination.id,
-			extract: sourceExtract,
-		},
-		lockedDb,
-	);
-	if (
-		installed.status === "ready" &&
-		installed.version === sourceExtract.version
-	) {
-		setObjectForCleanup(null);
-	}
-}
-
-function cleanupForExtractPair(
-	pair: ReadySourceExtractPair,
-	source: MediaAssetRecord,
-	destinationProjectId: string,
-): ExtractPublicationCleanup {
-	return {
-		gcsObjectKey: pair.destinationKey,
-		projectId: destinationProjectId,
-		contentHash: source.contentHash,
-		version: pair.extract.version,
-	};
-}
-
-async function cleanupFailedMovePublication(args: {
-	assetId: string;
-	baseObjectKey: string | null;
-	extractObject: ExtractPublicationCleanup | null;
-}): Promise<void> {
-	if (args.extractObject !== null) {
-		await cleanupUnpublishedExtractObject(args.extractObject).catch(
-			(error: unknown) => {
-				log.error(
-					"[copyAssetsIntoProject] lost extract-publication cleanup failed",
-					error,
-					{
-						assetId: args.assetId,
-						gcsObjectKey: args.extractObject?.gcsObjectKey,
-					},
-				);
-			},
-		);
-	}
-	if (args.baseObjectKey !== null) {
-		await cleanupUnpublishedAssetObject(args.baseObjectKey).catch(
-			(error: unknown) => {
-				log.error(
-					"[copyAssetsIntoProject] lost base-publication cleanup failed",
-					error,
-					{ assetId: args.assetId, gcsObjectKey: args.baseObjectKey },
-				);
+			// The generic mapper rejects at the first error. Capture it here so
+			// every started write finishes before unlock and cleanup.
+			let failure: unknown;
+			await mapWithConcurrency(
+				[...targets.values()],
+				MEDIA_COPY_CONCURRENCY,
+				async (target) => {
+					if (failure) return;
+					try {
+						await stageCopy(target, attempted);
+					} catch (error) {
+						failure ??= error;
+					}
+				},
+			);
+			if (failure) throw failure;
+			return commit({ assetIdMap, stagedMedia: { lockedDb, newCopies } });
+		});
+		if (committed.kind === "moved") attempted.clear();
+		return committed;
+	} finally {
+		// Reacquire each key only after releasing the full lock set. This
+		// check retains every committed winner, including an ambiguous COMMIT
+		// and a competing upload that published while cleanup waited.
+		await mapWithConcurrency(
+			[...attempted],
+			MEDIA_COPY_CONCURRENCY,
+			async (key) => {
+				try {
+					await cleanupUnpublishedAssetObject(key);
+				} catch (error) {
+					log.error("[move-app] unpublished media cleanup failed", error, {
+						gcsObjectKey: key,
+					});
+				}
 			},
 		);
 	}

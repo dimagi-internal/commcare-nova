@@ -56,7 +56,7 @@ const {
 	resolveReadyUploadAliasForActorMock,
 	cleanupReleasedAssetStorageMock,
 	cleanupUnpublishedAssetObjectMock,
-	copyAssetObjectMock,
+	copyAssetObjectIfAbsentMock,
 	downloadAssetBytesMock,
 	getStoredObjectSizeMock,
 	uploadAssetBytesMock,
@@ -73,7 +73,7 @@ const {
 	resolveReadyUploadAliasForActorMock: vi.fn(),
 	cleanupReleasedAssetStorageMock: vi.fn(() => Promise.resolve()),
 	cleanupUnpublishedAssetObjectMock: vi.fn(() => Promise.resolve()),
-	copyAssetObjectMock: vi.fn(() => Promise.resolve()),
+	copyAssetObjectIfAbsentMock: vi.fn(() => Promise.resolve()),
 	downloadAssetBytesMock: vi.fn(),
 	getStoredObjectSizeMock: vi.fn(),
 	uploadAssetBytesMock: vi.fn(() => Promise.resolve()),
@@ -99,7 +99,7 @@ vi.mock("@/lib/db/mediaAssets", async (importOriginal) => {
 	};
 });
 vi.mock("@/lib/storage/media", () => ({
-	copyAssetObject: copyAssetObjectMock,
+	copyAssetObjectIfAbsent: copyAssetObjectIfAbsentMock,
 	downloadAssetBytes: downloadAssetBytesMock,
 	getStoredObjectSize: getStoredObjectSizeMock,
 	uploadAssetBytes: uploadAssetBytesMock,
@@ -159,7 +159,7 @@ beforeEach(async () => {
 	vi.mocked(loadAssetById).mockResolvedValue(pendingAsset());
 	vi.mocked(resolveReadyUploadAliasForActor).mockResolvedValue(null);
 	vi.mocked(getStoredObjectSize).mockResolvedValue(PNG.length);
-	copyAssetObjectMock.mockResolvedValue(undefined);
+	copyAssetObjectIfAbsentMock.mockResolvedValue(undefined);
 	vi.mocked(downloadAssetBytes).mockResolvedValue(PNG);
 	vi.mocked(uploadAssetBytes).mockResolvedValue(undefined);
 	vi.mocked(findReadyAssetByProjectAndHash).mockResolvedValue(null);
@@ -195,7 +195,7 @@ describe("POST /api/media/upload/[assetId]/confirm", () => {
 		vi.mocked(uploadAssetBytes).mockImplementation(async ({ bytes }) => {
 			publishedBytes = Buffer.from(bytes);
 		});
-		copyAssetObjectMock.mockImplementation(async () => {
+		copyAssetObjectIfAbsentMock.mockImplementation(async () => {
 			publishedBytes = Buffer.from(pendingGeneration);
 		});
 
@@ -205,7 +205,7 @@ describe("POST /api/media/upload/[assetId]/confirm", () => {
 		expect(res.status).toBe(200);
 		expect(pendingGeneration).toEqual(Buffer.alloc(PNG.length, 2));
 		expect(publishedBytes).toEqual(PNG);
-		expect(copyAssetObjectMock).not.toHaveBeenCalled();
+		expect(copyAssetObjectIfAbsentMock).not.toHaveBeenCalled();
 		expect(uploadAssetBytes).toHaveBeenCalledWith({
 			gcsObjectKey: `projects/project-1/${HASH}.png`,
 			bytes: expect.any(Buffer),

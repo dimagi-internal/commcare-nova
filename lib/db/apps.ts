@@ -24,6 +24,7 @@ import { threadMessagesSql } from "@/lib/db/threadTranscript";
 import Fuse from "fuse.js";
 import {
 	type ExpressionBuilder,
+	type Kysely,
 	type RawBuilder,
 	type Selectable,
 	sql,
@@ -144,10 +145,13 @@ import {
 } from "./lookupReferenceEdges";
 import {
 	deleteMediaReferenceEdges,
+	getAssetsInTransaction,
 	insertMediaReferenceEdges,
+	insertReadyAssetInTransaction,
 	lockAndValidateMediaReferences,
 	type MediaAssetRecord,
 	MediaReferenceProjectionError,
+	validateMediaReferenceRows,
 } from "./mediaAssets";
 import {
 	deleteMediaAssetMetadataInTransaction,
@@ -753,9 +757,20 @@ interface ProjectMoveCoreArgs {
 	readonly actorUserId: string;
 }
 
-interface ProjectMoveCommitArgs extends ProjectMoveCoreArgs {
+/** A mapping to pre-existing files needs no publication. For new copies the
+ * content locks span both byte storage and the transaction on this session. */
+export interface ProjectMoveMedia {
 	readonly assetIdMap: ReadonlyMap<MediaAssetId, MediaAssetId>;
+	readonly stagedMedia?: {
+		readonly lockedDb: Kysely<AppDatabase>;
+		readonly newCopies: ReadonlyMap<
+			MediaAssetId,
+			{ readonly contentHash: string; readonly gcsObjectKey: string }
+		>;
+	};
 }
+
+type ProjectMoveCommitArgs = ProjectMoveCoreArgs & ProjectMoveMedia;
 
 /**
  * The move transaction's in-lock governance check, with each denial arm named
@@ -1081,13 +1096,24 @@ export async function commitAppProjectMove(
 	args: Omit<ProjectMoveCommitArgs, "appId">,
 ): Promise<CommitMoveResult> {
 	const batchId = crypto.randomUUID();
-	return withAppTx(async (tx) => {
-		return commitAppProjectMoveInTransaction(
-			tx,
-			{ ...args, appId },
-			{ batchId },
+	try {
+		return await withAppTx(
+			(tx) =>
+				commitAppProjectMoveInTransaction(tx, { ...args, appId }, { batchId }),
+			{ lockedDb: args.stagedMedia?.lockedDb },
 		);
-	});
+	} catch (error) {
+		// A destination deduplication winner may have been deleted during
+		// staging. Roll back any new rows before telling the caller to retry.
+		if (!(error instanceof MediaReferenceProjectionError)) throw error;
+		const sourceId = [...args.assetIdMap].find(
+			([, destinationId]) => destinationId === error.assetId,
+		)?.[0];
+		return {
+			kind: "media_stale",
+			missing: sourceId ? [sourceId] : [...args.assetIdMap.keys()],
+		};
+	}
 }
 
 /**
@@ -1196,6 +1222,15 @@ export async function commitAppProjectMoveInTransaction(
 	const staleSources = new Set(
 		freshClosure.filter((assetId) => !args.assetIdMap.has(assetId)),
 	);
+	if (args.stagedMedia && freshClosure.length !== args.assetIdMap.size) {
+		// A file detached while the move was copying must never be shared.
+		// Restage from the new document, including any duplicate hash whose
+		// surviving carrier now supplies a different file name.
+		const live = new Set(freshClosure);
+		for (const id of args.assetIdMap.keys()) {
+			if (!live.has(id)) staleSources.add(id);
+		}
+	}
 	if (staleSources.size > 0) {
 		return { kind: "media_stale", missing: [...staleSources].sort() };
 	}
@@ -1240,25 +1275,47 @@ export async function commitAppProjectMoveInTransaction(
 	const blueprintDestinationRequirements = blueprintMediaRequirements(
 		verdict.nextDoc,
 	);
-	const destinationRequirements = blueprintDestinationRequirements;
-	try {
-		await lockAndValidateMediaReferences(
-			tx,
-			args.toProjectId,
-			destinationRequirements,
+	if (args.stagedMedia) {
+		const sources = await getAssetsInTransaction(tx, freshClosure);
+		validateMediaReferenceRows(
+			args.expectedFromProjectId,
+			blueprintMediaRequirements(previousDoc),
+			sources,
 		);
-	} catch (error) {
-		if (error instanceof MediaReferenceProjectionError) {
-			const missingSource = [...args.assetIdMap].find(
-				([, destinationId]) => destinationId === error.assetId,
-			)?.[0];
-			return {
-				kind: "media_stale",
-				missing: missingSource ? [missingSource] : freshClosure,
-			};
+		const pending = new Map(args.stagedMedia.newCopies);
+		for (const [sourceId, destinationId] of args.assetIdMap) {
+			const copy = pending.get(destinationId);
+			if (!copy) continue;
+			const source = sources.get(sourceId);
+			if (!source || source.contentHash !== copy.contentHash) {
+				throw new BlueprintCommitRejectedError(
+					"A file changed while Nova was moving the app. You can try again.",
+				);
+			}
+			await insertReadyAssetInTransaction(tx, {
+				assetId: destinationId,
+				owner: args.actorUserId,
+				project_id: args.toProjectId,
+				contentHash: source.contentHash,
+				mimeType: source.mimeType,
+				kind: source.kind,
+				extension: source.extension,
+				sizeBytes: source.sizeBytes,
+				gcsObjectKey: copy.gcsObjectKey,
+				originalFilename: source.originalFilename,
+				displayName: source.displayName,
+				dimensions: source.dimensions,
+				durationMs: source.durationMs,
+				mediaFormat: source.mediaFormat,
+			});
+			pending.delete(destinationId);
 		}
-		throw error;
 	}
+	await lockAndValidateMediaReferences(
+		tx,
+		args.toProjectId,
+		blueprintDestinationRequirements,
+	);
 	await deleteMediaReferenceEdges(tx, args.appId);
 	await replaceLookupReferenceEdges(tx, {
 		appId: args.appId,

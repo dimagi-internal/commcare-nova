@@ -785,30 +785,20 @@ export async function insertReadyAssetInTransaction(
 	return mediaAssetRecordFromRow(row);
 }
 
-/**
- * Create a `ready` asset row in one shot — the cross-Project move's
- * copy-into-destination path (`lib/media/moveMedia.ts`). The bytes are already
- * validated (they are a server-side GCS copy of an existing `ready` asset), so
- * this skips the pending→confirm dance browser uploads need and writes the
- * final row directly: no lingering `pending` intermediate to strand on a crash.
- * This pre-copy step deliberately creates no app reference; the final app-move
- * transaction revalidates the destination row and inserts the exact edge only
- * when the blueprint/thread remap and Project flip commit. Returns the new id.
- */
+/** Seed a standalone ready file. Project moves use insertReadyAssetInTransaction
+ * so a new Library file and its app move have the same commit. */
 export async function createReadyAsset(
 	args: Omit<ReadyAssetInsert, "assetId">,
-	lockedDb?: Kysely<AppDatabase>,
 ): Promise<{ assetId: MediaAssetId }> {
 	const assetId = asMediaAssetId(randomUUID());
-	await insertReadyAsset({ ...args, assetId }, lockedDb);
+	await insertReadyAsset({ ...args, assetId });
 	return { assetId };
 }
 
 /**
  * Publish a verified ready document extract pair across duplicate asset rows.
- * The caller holds the Project/hash content lock and has either verified the
- * destination object paired with `extract`, or just copied that exact source
- * object there. Lock every duplicate row in asset-id order, preserve strictly
+ * The caller holds the Project/hash content lock and has verified the
+ * object paired with `extract`. Lock duplicate rows in asset-id order, preserve strictly
  * higher versions, and make all other ready rows name this one canonical pair.
  */
 export async function installCopiedReadyExtract(
@@ -886,7 +876,7 @@ export async function installCopiedReadyExtract(
  * Lock order is canonical content -> asset row. Deletion takes the asset row
  * only for its metadata transaction, commits, and acquires the content lock
  * afterward for byte cleanup, so there is no row/key cycle. The exact claim
- * comparison fences a stale model job: Project-copy publication, a newer claim,
+ * comparison fences a stale model job: a duplicate publication, a newer claim,
  * or deletion may win while the model runs, and none can be overwritten when
  * the old job eventually returns.
  *
@@ -1195,6 +1185,22 @@ export async function findReadyAssetByProjectAndHash(
 		.limit(1)
 		.executeTakeFirst();
 	return row ? mediaAssetRecordFromRow(row) : null;
+}
+
+/** A move verifies each destination object's bytes before adopting its row.
+ * Read every canonical winner in one statement on the content-lock session. */
+export async function findReadyAssetsForMove(
+	lockedDb: Kysely<AppDatabase>,
+	projectId: string,
+	contentHashes: readonly string[],
+): Promise<Map<string, MediaAssetRecord>> {
+	if (contentHashes.length === 0) return new Map();
+	const rows = await readyAssetsForContents(lockedDb, projectId, contentHashes)
+		.selectAll()
+		.execute();
+	return new Map(
+		rows.map((row) => [row.content_hash, mediaAssetRecordFromRow(row)]),
+	);
 }
 
 /** The same Project and hash choice for the incoming review and the locked

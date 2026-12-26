@@ -739,23 +739,6 @@ export function stagedObjectBytes(
 }
 
 /**
- * Copy an already-validated immutable object to another storage key.
- *
- * Cross-Project asset moves use this for ready objects and ready document
- * extracts. Browser confirm deliberately does not: its signed pending key
- * remains mutable after validation, so confirm uploads the exact validated
- * buffer to the content-addressed final key instead.
- */
-export async function copyAssetObject(
-	sourceGcsObjectKey: string,
-	destinationGcsObjectKey: string,
-): Promise<void> {
-	await getBucket()
-		.file(sourceGcsObjectKey)
-		.copy(getBucket().file(destinationGcsObjectKey));
-}
-
-/**
  * Copy one immutable source generation to a create-only destination.
  *
  * A verified existing destination is success for an idempotent retry:

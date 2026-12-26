@@ -21,18 +21,20 @@ An asset's state lives OUTSIDE the blueprint doc (bytes in GCS, a metadata row i
 - **`project_id` is the tenant and the only tenancy gate.** An asset belongs to a **Project** (Better Auth organization) — the same tenancy axis apps + case rows use. A member with `view` may list/read/preview; upload, delete, and blueprint attachment changes require the Project's `edit` capability. The client file manager mirrors that boundary: viewers never see upload/delete/attach controls and do not start or retry document extraction. `project_id` is set authoritatively at upload (the app's Project for an app-context upload, else the uploader's active Project), NEVER self-asserted — so referencing a foreign asset's id can't grant access. Read/list/compile sites authorize `view`; upload/delete routes and app mutation paths authorize their matching write capability; and the manifest filters a doc's referenced ids to its Project. A non-member sees the same 404 as a missing row, and a foreign-Project ref reads as `MEDIA_ASSET_NOT_FOUND`. Bytes live at `projects/<project_id>/…` so a user-deletion can later purge personal-Project media without touching shared bytes.
 - **`owner` and `kind` are immutable** — written once at `createPendingAsset`, never updated (confirm may refine `mimeType`/`extension` from the bytes, never these). `owner` is the uploader, recorded for provenance only — NOT an access gate (that's `project_id`) and NOT in the GCS path; `kind` keeps documents out of media slots.
 - **`project_id` is immutable too — moving an app COPIES, never re-tenants.**
-  `moveMedia.ts::copyAssetsIntoProject` get-or-creates a `ready` destination
-  copy for every live authored Blueprint reference, then remaps those in the
-  destination app transaction. Conversation sources are already retained under
-  their threads and need no Library copy or identity remapping.
-  Documents copy only a published `ready` extract pair and preserve a newer
-  destination extract state. Each copy takes source/destination
-  extension-independent Project/hash locks in global order, re-reads and
-  verifies the source bytes under those locks, and deduplicates publication
-  against a verified destination sibling. A missing, foreign, unready, or
-  wrong-kind live carrier fails the move. Event attachment UUIDs are audit-only
-  and never participate. Source rows and bytes remain untouched, so sibling
-  source apps are unaffected.
+  `moveMedia.ts::withStagedProjectMedia` locks the source and destination
+  Project/hash identities in global order, re-reads the sources and resolves
+  destination duplicates on one session. New bytes go to private content keys
+  from pinned source generations. No app or membership lock spans storage.
+  The final move transaction on that same session reauthorizes the move,
+  compares the exact set of authored Blueprint references and publishes the
+  new `ready` rows together with the remapped app. A detached file or missing
+  deduplication winner requires a fresh attempt. On failure, the mover joins
+  outstanding copies, releases the locks and rechecks each attempted key
+  under its content lock before deleting unclaimed bytes. A lost commit reply
+  cannot delete an already published file. Source apps keep their original
+  rows and bytes. Conversation sources and document extracts are retained
+  under their threads and need no Library copy or identity remapping. Event
+  attachment UUIDs are audit-only and never participate.
 - **Deleting an authored app asset is refused** (the deletion guard, below).
   A conversation source has its own retained content; its Library origin can be deleted.
 
@@ -136,9 +138,9 @@ Built-in awareness is **quarantined to `lib/media/builtinIconAssets.ts`** (the p
 - **Reverse index** — built-in refs are filtered out because they have no asset
   row and are undeletable. `media_asset_refs(project_id, app_id, asset_id)` is
   the exact whole-app projection of every authored Blueprint reference,
-  including hidden or inactive case-list/icon/audio/image-map definitions, plus
-  strict canonical `threads.messages[*].metadata.attachments[*]`. Every app and
-  thread writer replaces that complete projection transactionally.
+  including hidden or inactive case-list/icon/audio/image-map definitions.
+  App writers replace that complete projection transactionally. Conversation
+  sources have a separate thread projection and retained evidence.
 - **Client** (`components/builder/media/mediaClient.ts::mediaSrc`) routes a closed built-in ref to its static `/nova-icons/<slug>.png` (not `/api/media`). The picker returns a discriminated uploaded-row or built-in-ref result, so built-ins never impersonate `WireMediaAsset`; `useAttachGuard.ts` receives uploaded candidates only.
 
 The commit gate needs no manifest awareness — it skips the row-backed media rules (`gate.ts::evaluateCommit`), while the domain schemas still reject a built-in outside its exact icon carrier. The runtime `fs` read of `public/` is invisible to the standalone tracer, so `next.config.ts`'s `outputFileTracingIncludes` ships `public/nova-icons/**` with the emit routes (the browser's static handler needs nothing). The SA sets a built-in via a `set_menu_media` item's exact catalog slug; `resolveIconInput` turns that slug into the closed ref with no row expectation. The only other accepted non-null input is a canonical uploaded-media UUID, which follows the ordinary attach verdict. Reads project built-ins back to their catalog slug and never expose the internal prefixed ref as an authoring address.
