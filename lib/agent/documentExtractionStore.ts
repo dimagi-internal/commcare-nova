@@ -159,11 +159,13 @@ function readyResult(
  */
 async function reloadExtractStatus(
 	assetId: MediaAssetId,
+	signal?: AbortSignal,
 ): Promise<{ snapshot: ExtractStatusSnapshot; truncated: boolean } | null> {
 	const fresh = await loadAssetById(assetId).catch((err: unknown) => {
 		log.warn("[extract-store] status reload failed", { assetId, err });
 		return null;
 	});
+	signal?.throwIfAborted();
 	const extract = fresh?.extract;
 	if (!extract) return null;
 	return {
@@ -200,7 +202,7 @@ async function waitForInflight(
 	while (true) {
 		await wait(INFLIGHT_POLL_MS, undefined, { signal });
 		signal?.throwIfAborted();
-		const fresh = await reloadExtractStatus(assetId);
+		const fresh = await reloadExtractStatus(assetId, signal);
 		if (!fresh) return null; // record vanished / unreadable → caller decides
 		if (
 			fresh.snapshot.status === "ready" &&
@@ -686,7 +688,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 				asset.extract.version,
 			);
 		}
-		fresh = await reloadExtractStatus(asset.id);
+		fresh = await reloadExtractStatus(asset.id, signal);
 		if (
 			fresh?.snapshot.status === "ready" &&
 			fresh.snapshot.version === EXTRACTOR_VERSION
@@ -729,11 +731,11 @@ async function ensureStoredExtractWithinDeadline(opts: {
 		if (adopted !== null) return adopted;
 		// The adoption attempt may have waited behind another publisher; reload
 		// before making the next single-flight decision.
-		fresh = await reloadExtractStatus(asset.id);
+		fresh = await reloadExtractStatus(asset.id, signal);
 	}
 
 	// 2. Miss → fresh status decides whether to wait on a live job.
-	fresh ??= await reloadExtractStatus(asset.id);
+	fresh ??= await reloadExtractStatus(asset.id, signal);
 	if (
 		decideExtractAction(fresh?.snapshot ?? null, Date.now()) ===
 		"await-inflight"

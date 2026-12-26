@@ -537,6 +537,26 @@ describe("ensureStoredExtract (orchestration)", () => {
 		expect(writeTextObject).not.toHaveBeenCalled();
 	});
 
+	it("honors cancellation while reloading metadata for cached bytes", async () => {
+		const controller = new AbortController();
+		readTextObjectMock.mockResolvedValueOnce("STORED");
+		loadAssetByIdMock.mockImplementationOnce(async () => {
+			controller.abort();
+			return docAsset({ extract: extractRecord("ready") });
+		});
+		await expect(
+			ensureStoredExtract({
+				asset: docAsset(),
+				documentKind: "pdf",
+				condenser: stubCondenser,
+				onInflight: "report",
+				signal: controller.signal,
+			}),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(claimExtractionIfIdle).not.toHaveBeenCalled();
+		expect(writeTextObject).not.toHaveBeenCalled();
+	});
+
 	it("cancels the winner's storage read after losing the claim to a simultaneous publication", async () => {
 		const controller = new AbortController();
 		const reading = Promise.withResolvers<AbortSignal>();
