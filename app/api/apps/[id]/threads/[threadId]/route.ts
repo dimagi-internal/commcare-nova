@@ -11,7 +11,7 @@
 
 import { ApiError, handleApiError } from "@/lib/apiError";
 import { requireSession } from "@/lib/auth-utils";
-import { resolveAppScope } from "@/lib/db/appAccess";
+import { readAuthorizedConversation } from "@/lib/db/conversationRead";
 import { loadThread } from "@/lib/db/threads";
 
 export async function GET(
@@ -21,13 +21,11 @@ export async function GET(
 	try {
 		const session = await requireSession(req);
 		const { id, threadId } = await params;
-
-		await resolveAppScope(id, session.user.id, "view");
-
-		const thread = await loadThread(
-			{ kind: "app", appId: id },
-			threadId,
+		const target = { kind: "app", appId: id } as const;
+		const { value: thread } = await readAuthorizedConversation(
+			target,
 			session.user.id,
+			() => loadThread(target, threadId, session.user.id),
 		);
 		if (!thread) throw new ApiError("Thread not found", 404);
 		return Response.json(

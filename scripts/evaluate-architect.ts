@@ -422,6 +422,7 @@ async function main() {
 							if (!prior) throw new Error("Trial continuation is unavailable.");
 							const started = await upsertThreadTurn(
 								{
+									actorUserId: actor.id,
 									target: {
 										kind: "design-session",
 										designSessionId: prior.designSessionId,
@@ -790,6 +791,7 @@ async function main() {
 			await save("library-assets.json", libraryAssets);
 			if (!threadStarted)
 				threadStarted = await upsertThreadTurn({
+					actorUserId: actor.id,
 					target: threadTarget,
 					threadId,
 					streamId,

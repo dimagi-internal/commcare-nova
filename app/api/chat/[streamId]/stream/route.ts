@@ -138,6 +138,7 @@ export async function GET(
 	let session: Session;
 	let streamId: string;
 	let target: GenerationTarget;
+	let projectId: string;
 	let userId: string;
 	let cursor: number;
 	let tailHeader: string | undefined;
@@ -156,12 +157,20 @@ export async function GET(
 		const meta = await streamChunkMeta(streamId);
 		if (meta) {
 			target = meta.target;
-			await resolveGenerationTargetScope(target, userId, "view");
+			({ projectId } = await resolveGenerationTargetScope(
+				target,
+				userId,
+				"view",
+			));
 		} else {
 			const thread = await resolveThreadStream(streamId);
 			if (!thread) throw new ApiError("Stream not found", 404);
 			target = thread.target;
-			await resolveGenerationTargetScope(target, userId, "view");
+			({ projectId } = await resolveGenerationTargetScope(
+				target,
+				userId,
+				"view",
+			));
 			if (!thread.activeStreamId) {
 				/* Nothing in flight on this thread. Answer a bare, well-formed
 				 * finish: the transport ERRORS on any non-OK response (it has no
@@ -173,6 +182,15 @@ export async function GET(
 			 * cursor math (`startIndex` = chunks received on this GET chain)
 			 * applies to that stream verbatim. */
 			streamId = thread.activeStreamId;
+			const owner = await streamChunkMeta(streamId);
+			if (
+				owner &&
+				(owner.target.kind === "app"
+					? target.kind !== "app" || target.appId !== owner.target.appId
+					: target.kind !== "design-session" ||
+						target.designSessionId !== owner.target.designSessionId)
+			)
+				throw new ApiError("Stream not found", 404);
 		}
 
 		const startIndex = parseStartIndex(req);
@@ -183,7 +201,7 @@ export async function GET(
 			 * Nova's own client never sends a negative cursor — its cold resume
 			 * replays from 0 and windows CLIENT-side (see the module doc) — so
 			 * this arm only serves the transport's stock contract. */
-			const tail = await streamChunkTail(streamId);
+			const tail = await streamChunkTail(target, streamId);
 			const total = tail?.total ?? 0;
 			cursor = Math.max(0, total + startIndex);
 			tailHeader = String(total - 1);
@@ -201,6 +219,7 @@ export async function GET(
 		req,
 		streamId,
 		target,
+		projectId,
 		userId,
 		cursor,
 		tailHeader,
@@ -237,6 +256,7 @@ function openStream(args: {
 	req: Request;
 	streamId: string;
 	target: GenerationTarget;
+	projectId: string;
 	userId: string;
 	cursor: number;
 	tailHeader: string | undefined;
@@ -319,7 +339,7 @@ function openStream(args: {
 			 * been consumed. */
 			async function deliverSince(): Promise<void> {
 				if (closed) return;
-				const read = await readStreamChunksFrom(streamId, cursor);
+				const read = await readStreamChunksFrom(target, streamId, cursor);
 				if (closed) return;
 				/* The durable log holds only a count-preserving marker for the
 				 * holder capability. Resolve it once, before sending any part of this
@@ -430,7 +450,15 @@ function openStream(args: {
 					if (closed) return;
 
 					try {
-						await resolveGenerationTargetScope(target, userId, "view");
+						const latest = await resolveGenerationTargetScope(
+							target,
+							userId,
+							"view",
+						);
+						if (latest.projectId !== args.projectId) {
+							teardown();
+							return;
+						}
 					} catch (err) {
 						if (err instanceof AppAccessError) teardown();
 						return; // non-access throw: transient, re-check next tick

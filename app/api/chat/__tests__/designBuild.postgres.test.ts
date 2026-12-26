@@ -1,3 +1,4 @@
+import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
 import { readOrchestrationHead } from "@/lib/agent/build/orchestratorState";
 import { threadMessagesSql } from "@/lib/db/threadTranscript";
 /**
@@ -182,6 +183,120 @@ beforeEach(async () => {
 });
 
 describe("design-session build turns", () => {
+	it("reconciles an answer only with the authorized thread and exact session binding", async () => {
+		const foreign = await h.seedApp({
+			id: "foreign",
+			owner: "other",
+			project_id: "other-project",
+			status: "complete",
+		});
+		const own = await h.seedApp({
+			id: "own",
+			owner: USER,
+			project_id: PROJECT,
+			status: "complete",
+		});
+		const draft = await h.seedDesignSession({
+			owner_user_id: USER,
+			project_id: PROJECT,
+		});
+		const bound = await h.seedDesignSession({
+			owner_user_id: USER,
+			project_id: PROJECT,
+			app_id: own,
+			state: "materialized",
+		});
+		const inputRound = {
+			id: "actual",
+			kind: "questions",
+			assistantMessageId: "assistant",
+			toolCallIds: ["question"],
+			state: "pending",
+			acceptedStreamId: null,
+		};
+		for (const [threadId, appId, designSessionId] of [
+			["foreign-thread", foreign, null],
+			["own-thread", own, null],
+			["bound-thread", null, bound],
+			["draft-thread", null, draft],
+		] as const) {
+			await insertThreadFixture(appDb, {
+				thread_id: threadId,
+				app_id: appId,
+				design_session_id: designSessionId,
+				thread_type: "build",
+				created_at: new Date().toISOString(),
+				updated_at: new Date().toISOString(),
+				summary: "Waiting",
+				run_id: "run",
+				active_stream_id: `${threadId}-stream`,
+				active_holder_nonce: crypto.randomUUID(),
+				input_round: JSON.stringify(inputRound),
+				messages: "[]",
+			});
+		}
+		const answer = (
+			threadId: string,
+			appId?: string,
+			designSessionId?: string,
+		) =>
+			POST(
+				new Request("http://localhost/api/chat", {
+					method: "POST",
+					body: JSON.stringify({
+						threadId,
+						appId,
+						designSessionId,
+						runId: "run",
+						holderNonce: crypto.randomUUID(),
+						inputRoundId: "previous",
+						messages: [
+							{
+								id: "u",
+								role: "user",
+								parts: [{ type: "text", text: "Continue" }],
+							},
+						],
+					}),
+				}),
+			);
+		for (const [threadId, appId, designSessionId] of [
+			["foreign-thread", foreign, draft],
+			["foreign-thread", foreign, bound],
+			["foreign-thread", own, bound],
+			["foreign-thread", foreign, undefined],
+			["own-thread", own, bound],
+			["bound-thread", foreign, bound],
+			["bound-thread", own, undefined],
+			["draft-thread", own, draft],
+		] as const) {
+			const denied = await answer(threadId, appId, designSessionId);
+			expect(denied.status).toBe(404);
+			expect(await denied.json()).toEqual({
+				error: "App not found",
+				type: "not_found",
+			});
+		}
+		for (const [threadId, appId, designSessionId] of [
+			["own-thread", own, undefined],
+			["bound-thread", own, bound],
+			["bound-thread", undefined, bound],
+			["draft-thread", undefined, draft],
+		] as const) {
+			const stale = await answer(threadId, appId, designSessionId);
+			expect(stale.status).toBe(409);
+			expect(await stale.json()).toEqual({
+				code: "input_round_stale",
+				threadId,
+				inputRound,
+				activeStreamId: `${threadId}-stream`,
+			});
+		}
+		expect(await h.readConsumed(USER, getCurrentPeriod())).toBe(0);
+		expect(runBuildOrchestrationMock).not.toHaveBeenCalled();
+		expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+	});
+
 	it("hides an unmaterialized session from Project co-members before touching its thread", async () => {
 		runBuildOrchestrationMock.mockImplementation(async (args) => {
 			args.meter?.track({ inputTokens: 10, outputTokens: 5 });
@@ -222,8 +337,7 @@ describe("design-session build turns", () => {
 			cost: CREDITS_PER_BUILD,
 		});
 
-		/* THREAD belongs to the first session. The private-session admission must
-		 * win before that mismatch can produce the thread guard's distinct 400. */
+		/* A private-session denial and a cross-target thread are indistinguishable. */
 		const denied = await POST(
 			buildRequest({
 				designSessionId: otherSession.designSessionId,

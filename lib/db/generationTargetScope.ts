@@ -19,17 +19,25 @@
  * evaluating in the same graph).
  */
 
+import type { Transaction } from "kysely";
 import type { AppCapability } from "@/lib/auth/projectRoles";
-import { roleAllowsApp } from "@/lib/auth/projectRoles";
-import { AppAccessError, resolveAppScope } from "./appAccess";
+import { AppAccessError } from "./appAccess";
 import { appHeldLive } from "./apps";
 import {
 	type DesignSessionDoc,
 	designSessionHeldLive,
 	loadDesignSession,
+	parsePersistedDesignSessionState,
 } from "./designSessions";
-import type { GenerationTarget } from "./generationTargets";
-import { projectRoleFor } from "./projectMembership";
+import {
+	authorizedGenerationRole,
+	lockGenerationTargetAuthority,
+} from "./generationTargetAuthority";
+import {
+	type GenerationTarget,
+	generationTargetSchema,
+} from "./generationTargets";
+import { type AppDatabase, withAppTx } from "./pg";
 
 /** A resolved, authorized generation target. `appId` is the app that carries
  * (or shares) run authority: the app target itself, or a materialized /
@@ -41,57 +49,48 @@ export interface ResolvedGenerationTarget {
 	readonly role: string;
 	readonly actorUserId: string;
 	readonly appId: string | null;
+	readonly proposedAppId: string | null;
 	readonly state: "active" | "materialized" | "completed" | "abandoned";
 }
 
-/**
- * Resolve + authorize one generation target at the `required` capability.
- * Throws {@link AppAccessError} on every denial (opaque not-found posture).
- *
- * A design session authorizes against ITS Project membership; a MATERIALIZED
- * (or completed edit) session additionally surfaces its bound app so run
- * authority can delegate to the app's current Project — the session's
- * `project_id` follows the app on a Project move (`§18.14`), so the two
- * agree by construction.
- */
+/** Authorize a generation target through its current binding and membership.
+ * A private design becomes a Project conversation only when its app is
+ * materialized, active, and still in the same Project. */
 export async function resolveGenerationTargetScope(
 	target: GenerationTarget,
 	userId: string,
 	required: AppCapability = "view",
 ): Promise<ResolvedGenerationTarget> {
-	if (target.kind === "app") {
-		const scope = await resolveAppScope(target.appId, userId, required);
-		return {
-			target,
-			projectId: scope.projectId,
-			role: scope.role,
-			actorUserId: userId,
-			appId: target.appId,
-			state: "active",
-		};
-	}
-	const session = await loadDesignSession(target.designSessionId);
-	if (!session || session.state === "retired")
+	return withAppTx((tx) =>
+		resolveGenerationTargetScopeInTransaction(tx, target, userId, required),
+	);
+}
+
+/** Keep the same authorization through additional reads on this transaction. */
+export async function resolveGenerationTargetScopeInTransaction(
+	tx: Transaction<AppDatabase>,
+	target: GenerationTarget,
+	userId: string,
+	required: AppCapability,
+): Promise<ResolvedGenerationTarget> {
+	if (!generationTargetSchema.safeParse(target).success)
 		throw new AppAccessError("not_found");
-	/* Before materialization the design is owner-private even inside a shared
-	 * Project. The app becomes the Project-shared authority boundary only once
-	 * the session has a bound app. Collapse this denial with every other
-	 * cross-tenant probe. */
-	if (session.app_id === null && session.owner_user_id !== userId) {
-		throw new AppAccessError("not_found");
-	}
-	const role = await projectRoleFor(userId, session.project_id);
-	if (role === null) throw new AppAccessError("not_member");
-	if (!roleAllowsApp(role, required)) {
-		throw new AppAccessError("insufficient_role");
-	}
+	const authority = await lockGenerationTargetAuthority(tx, target);
+	if (!authority) throw new AppAccessError("not_found");
+	const role = await authorizedGenerationRole(tx, authority, userId, required);
+	if (role === null) throw new AppAccessError("not_found");
+	const state = parsePersistedDesignSessionState(
+		authority.session?.state ?? "active",
+	);
+	if (state === "retired") throw new AppAccessError("not_found");
 	return {
 		target,
-		projectId: session.project_id,
+		projectId: authority.projectId,
 		role,
 		actorUserId: userId,
-		appId: session.app_id,
-		state: session.state,
+		appId: authority.appId,
+		proposedAppId: authority.session?.proposed_app_id ?? null,
+		state,
 	};
 }
 

@@ -36,17 +36,16 @@ import { isDeepStrictEqual } from "node:util";
  *
  * All writers are row-locked read-modify-writes (`withAppTx`; the thread
  * row `FOR UPDATE` behind its identity lock and its authority row, whose
- * share strength `lockThreadTargetAuthority` explains), and the merge writers MERGE by message id
+ * share strength `lockGenerationTargetAuthority` explains), and the merge writers MERGE by message id
  * (`mergeTranscript`) rather than rewrite — a stale client or a late barrier
  * can add to a transcript, never erase it (`clawBackThreadResponse` is the
  * one deliberate, triple-guarded exception). The loaders reconcile markers
  * against actual app liveness (`reconcileDeadMarkers`), so a run that died
  * mid-turn can't strand a thread as perpetually "live".
  *
- * AUTHORIZATION IS THE CALLER'S JOB. Loaders take an `appId` the caller has
- * already resolved through `resolveAppScope` (Project membership); the
- * writers guard `app_id` structurally so a forged thread id can never write
- * across apps. Server-side by import discipline like the rest of `lib/db`
+ * Loaders expect an authorized target. Incoming-turn writers additionally
+ * require current editor access in their own transaction, including recovery
+ * without a holder. Every thread write guards the exact target. Server-side by import discipline like the rest of `lib/db`
  * (no `server-only` marker — the read-only inspect scripts import this
  * under plain tsx, where the marker throws); nothing here is a Server
  * Action, so no client-callable RPC surface exists.
@@ -83,8 +82,14 @@ import { preserveStoredThreadAttachments } from "@/lib/chat/threadAttachments";
 import { log } from "@/lib/logger";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
 import { DESIGN_SESSION_LEASE_COLUMNS } from "./actorGenerationGate";
-import { assertProjectCapabilityInTransaction } from "./canonicalCommitKernel";
-import { RunHolderLostError } from "./commitGuard";
+import { AppAccessError } from "./appAccess";
+import { CommitReauthError, RunHolderLostError } from "./commitGuard";
+import {
+	authorizedGenerationRole,
+	type LockedGenerationAuthority,
+	lockGenerationTargetAuthority,
+} from "./generationTargetAuthority";
+import { resolveGenerationTargetScopeInTransaction } from "./generationTargetScope";
 import {
 	type GenerationTarget,
 	generationTargetColumns,
@@ -103,10 +108,8 @@ import {
 } from "./pg";
 import { exactRunHolderMatches } from "./runHolderWrites";
 import {
-	type DesignSessionLease,
 	type DesignSessionLeaseRow,
 	designSessionLeaseState,
-	type RunLease,
 	runLeaseState,
 } from "./runLiveness";
 import { CHAT_STREAM_RETENTION_MS, streamChunkTail } from "./streamChunks";
@@ -396,131 +399,20 @@ async function admitExactThreadMediaProjection(
 
 // ── Target authority ───────────────────────────────────────────────
 
-/** The locked authority row behind one thread write, whichever target kind
- * supplied it. `lease` speaks the matching liveness derivation; `holder`
- * proofs go through {@link threadTargetHolderMatches}. */
-type LockedThreadAuthority =
-	| {
-			readonly kind: "app";
-			readonly projectId: string;
-			readonly lease: RunLease;
-	  }
-	| {
-			readonly kind: "design-session";
-			readonly projectId: string;
-			readonly lease: DesignSessionLease;
-	  };
-
-/**
- * Lock one thread target's authority row — the first lock of every thread
- * write (fixed order: authority row → thread identity → thread row → media
- * assets).
- *
- * The authority row is held `FOR SHARE`, never `FOR UPDATE`: a thread writer
- * PROVES the holder and never transitions it. Share strength still excludes
- * every holder transition — a claim, release, settle, or reap UPDATEs the
- * row, and an UPDATE waits behind a share lock — so the lease read here
- * stands for the whole write. What share strength leaves alone is the
- * row's other share-mode traffic during a run: the `FOR SHARE`
- * authorization reads every request makes (`appAccess.ts`,
- * `caseMutationAuthorization.ts`) and the `FOR KEY SHARE` a foreign-key
- * check takes when `chat_stream_chunks` appends a row for a design-session
- * target. Snapshot writes touch only changed message parts, but a history
- * merge or Project move can still hold the transaction for longer. An
- * exclusive authority lock would park that traffic behind it, and each parked statement holds one of
- * the instance's few pooled connections, so unrelated requests on the same
- * instance fail on their acquire timeout. The run's own exclusive writers
- * (heartbeats, guarded commits, the settle) do still queue for the
- * transaction's duration; share strength frees only share-mode traffic.
- *
- * App target: the app row. Design-session target: the session's app mapping
- * is resolved WITHOUT a held lock first — a MATERIALIZED (or completed edit)
- * session delegates authority to its bound app, whose row is then the one
- * locked, then the session row (§11.7's lock order); an active pre-app
- * session locks its own row. The mapping is write-once, so that unlocked
- * read can go stale in exactly one direction: a session with no app can
- * materialize while this writer waits for its row. The pre-app arm's locked
- * read carries `app_id` to see that, releases the session lock it took (a
- * savepoint), and re-resolves through the bound-app arm, so no writer ever
- * holds the two rows in the reverse order.
- */
-async function lockThreadTargetAuthority(
+/** Incoming messages need current edit authority even when a holder was
+ * already claimed or another holder has since taken over the thread. */
+async function requireThreadEditor(
 	tx: Transaction<AppDatabase>,
-	target: ThreadTarget,
-): Promise<LockedThreadAuthority | null> {
-	if (target.kind === "app") {
-		const app = await tx
-			.selectFrom("apps")
-			.select([...LEASE_COLUMNS, "project_id"])
-			.where("id", "=", target.appId)
-			.forShare()
-			.executeTakeFirst();
-		if (!app) return null;
-		return {
-			kind: "app",
-			projectId: app.project_id,
-			lease: runLeaseState(leaseView(app)),
-		};
-	}
-	const mapping = await tx
-		.selectFrom("design_sessions")
-		.select(["app_id"])
-		.where("id", "=", target.designSessionId)
-		.executeTakeFirst();
-	if (!mapping) return null;
-	if (mapping.app_id !== null) {
-		return lockBoundAppAuthority(tx, target.designSessionId, mapping.app_id);
-	}
-	await sql`SAVEPOINT thread_authority`.execute(tx);
-	const session = await tx
-		.selectFrom("design_sessions")
-		.select([...DESIGN_SESSION_LEASE_COLUMNS, "project_id", "state", "app_id"])
-		.where("id", "=", target.designSessionId)
-		.forShare()
-		.executeTakeFirst();
-	if (session?.app_id != null) {
-		/* Materialized while this writer waited: give the session lock back
-		 * and take the bound-app arm in its own order. The rollback restarts
-		 * the subtransaction, so it is released too; both arms then continue
-		 * at the same transaction level. */
-		await sql`ROLLBACK TO SAVEPOINT thread_authority`.execute(tx);
-		await sql`RELEASE SAVEPOINT thread_authority`.execute(tx);
-		return lockBoundAppAuthority(tx, target.designSessionId, session.app_id);
-	}
-	await sql`RELEASE SAVEPOINT thread_authority`.execute(tx);
-	if (!session || session.state === "retired") return null;
-	return {
-		kind: "design-session",
-		projectId: session.project_id,
-		lease: designSessionLeaseState(session),
-	};
-}
-
-/** The bound-app arm: the app row, then the session row, both `FOR SHARE`. */
-async function lockBoundAppAuthority(
-	tx: Transaction<AppDatabase>,
-	designSessionId: string,
-	appId: string,
-): Promise<LockedThreadAuthority | null> {
-	const app = await tx
-		.selectFrom("apps")
-		.select([...LEASE_COLUMNS, "project_id"])
-		.where("id", "=", appId)
-		.forShare()
-		.executeTakeFirst();
-	if (!app) return null;
-	const session = await tx
-		.selectFrom("design_sessions")
-		.select("state")
-		.where("id", "=", designSessionId)
-		.forShare()
-		.executeTakeFirst();
-	if (!session || session.state === "retired") return null;
-	return {
-		kind: "app",
-		projectId: app.project_id,
-		lease: runLeaseState(leaseView(app)),
-	};
+	authority: LockedGenerationAuthority,
+	actorUserId: string,
+): Promise<void> {
+	if (
+		(await authorizedGenerationRole(tx, authority, actorUserId, "edit")) ===
+		null
+	)
+		throw new CommitReauthError(
+			"You no longer have edit access to this conversation.",
+		);
 }
 
 /** The advisory-lock scope every writer of one thread serializes on. */
@@ -553,7 +445,7 @@ async function lockThreadIdentity(
  * arm's `(mode, runId, nonce)` capability, or the session arm's
  * `(build, runId, nonce)`. */
 function threadTargetHolderMatches(
-	authority: LockedThreadAuthority,
+	authority: LockedGenerationAuthority,
 	holder: { mode: "build" | "edit"; runId: string; nonce: string },
 ): boolean {
 	return exactRunHolderMatches(authority.lease.holderIdentity, holder);
@@ -601,7 +493,7 @@ function threadTargetSelect(
  * materialization. Reads only: every WRITE stays guarded by the row's exact
  * target columns (`threadRowMatchesTarget` / `threadTargetUpdate`), and run
  * authority for those rows already delegates to the app
- * (`lockThreadTargetAuthority`). */
+ * (`lockGenerationTargetAuthority`). */
 function appScopeThreadFilter(appId: string) {
 	return (eb: ExpressionBuilder<AppDatabase, "threads">) =>
 		eb.or([
@@ -611,7 +503,10 @@ function appScopeThreadFilter(appId: string) {
 				"in",
 				eb
 					.selectFrom("design_sessions")
+					.innerJoin("apps", "apps.id", "design_sessions.app_id")
 					.select("design_sessions.id")
+					.whereRef("design_sessions.project_id", "=", "apps.project_id")
+					.where("apps.deleted_at", "is", null)
 					.where("design_sessions.app_id", "=", appId)
 					.where("design_sessions.state", "=", "materialized"),
 			),
@@ -695,10 +590,10 @@ export function mergeTranscript(
 export async function upsertThreadTurn(
 	args: {
 		target: ThreadTarget;
+		actorUserId: string;
 		threadId: string;
 		runId: string;
 		streamId: string;
-		/** Chat passes the exact holder; optional only for old fixtures/importers. */
 		holderNonce: string;
 		threadType: "build" | "edit";
 		messages: UIMessage[];
@@ -719,10 +614,11 @@ export async function upsertThreadTurn(
 		// identity -> thread row. Every competing thread writer queues on the
 		// identity, whether or not the row exists yet, so proving the holder
 		// can never deadlock against another writer that already holds it.
-		const authority = await lockThreadTargetAuthority(tx, args.target);
+		const authority = await lockGenerationTargetAuthority(tx, args.target);
 		if (!authority || authority.projectId !== args.expectedProjectId) {
 			throw new RunHolderLostError("released");
 		}
+		await requireThreadEditor(tx, authority, args.actorUserId);
 		await lockThreadIdentity(tx, args.threadId);
 		const holderLost: "superseded" | "released" | null =
 			threadTargetHolderMatches(authority, {
@@ -898,6 +794,7 @@ export async function upsertThreadTurn(
  */
 export async function mergeThreadTurnMessages(args: {
 	target: ThreadTarget;
+	actorUserId: string;
 	threadId: string;
 	messages: UIMessage[];
 	expectedProjectId: string;
@@ -905,10 +802,18 @@ export async function mergeThreadTurnMessages(args: {
 }): Promise<boolean> {
 	const now = new Date().toISOString();
 	return await withAppTx(async (tx) => {
-		const authority = await lockThreadTargetAuthority(tx, args.target);
-		if (!authority || authority.projectId !== args.expectedProjectId) {
+		const authority = await lockGenerationTargetAuthority(tx, args.target);
+		if (
+			!authority ||
+			authority.projectId !== args.expectedProjectId ||
+			(await authorizedGenerationRole(
+				tx,
+				authority,
+				args.actorUserId,
+				"edit",
+			)) === null
+		)
 			return false;
-		}
 		await lockThreadIdentity(tx, args.threadId);
 		const existing = await tx
 			.selectFrom("threads")
@@ -1012,7 +917,7 @@ export async function persistResponseSnapshot(
 ): Promise<void> {
 	const now = new Date().toISOString();
 	const write = async (tx: Transaction<AppDatabase>) => {
-		const authority = await lockThreadTargetAuthority(tx, args.target);
+		const authority = await lockGenerationTargetAuthority(tx, args.target);
 		if (!authority) return;
 		await lockThreadIdentity(tx, args.threadId);
 		/* Inline `selectFrom` + row lock (not the shared target-select helper):
@@ -1037,6 +942,8 @@ export async function persistResponseSnapshot(
 			return;
 		}
 		if (args.inputRound) {
+			if (authority.deleted || authority.projectId !== args.expectedProjectId)
+				throw new RunHolderLostError("released");
 			if (
 				row.input_round?.id === args.inputRound.id &&
 				row.input_round.state === "consumed"
@@ -1071,8 +978,11 @@ export async function persistResponseSnapshot(
 			 * so only barrier merges stop here. */
 			responseMessage = null;
 		}
-		if (responseMessage && authority.projectId !== args.expectedProjectId) {
-			// The app moved Projects mid-run: only the marker arm may proceed.
+		if (
+			responseMessage &&
+			(authority.deleted || authority.projectId !== args.expectedProjectId)
+		) {
+			// After a deletion or Project move only the marker arm may proceed.
 			responseMessage = null;
 		}
 		if (responseMessage) {
@@ -1155,7 +1065,7 @@ export async function clawBackThreadResponse(args: {
 }): Promise<void> {
 	const now = new Date().toISOString();
 	await withAppTx(async (tx) => {
-		const authority = await lockThreadTargetAuthority(tx, args.target);
+		const authority = await lockGenerationTargetAuthority(tx, args.target);
 		if (!authority) return;
 		await lockThreadIdentity(tx, args.threadId);
 		/* Inline for the row-lock scanner, as above. */
@@ -1255,6 +1165,7 @@ export async function clawBackThreadResponse(args: {
 async function reconcileDeadMarkers<
 	T extends {
 		thread_id: string;
+		design_session_id: string | null;
 		active_stream_id: string | null;
 		updated_at: string;
 	},
@@ -1284,7 +1195,15 @@ async function reconcileDeadMarkers<
 			if (row.active_stream_id === null) return row;
 			let tail: Awaited<ReturnType<typeof streamChunkTail>>;
 			try {
-				tail = await streamChunkTail(row.active_stream_id);
+				tail = await streamChunkTail(
+					row.design_session_id === null
+						? target
+						: {
+								kind: "design-session",
+								designSessionId: row.design_session_id,
+							},
+					row.active_stream_id,
+				);
 			} catch {
 				/* Fail OPEN, like the holder read: a transient blip must not
 				 * stamp the destructive re-drive arm. The marker stays in the
@@ -1438,19 +1357,6 @@ export async function listThreadMetas(
 	});
 }
 
-/** Read-only source-admission baseline. The caller has authorized this target;
- * do not reconcile holders or write a transcript before admitting new sources. */
-export async function loadThreadSourceMessages(
-	target: ThreadTarget,
-	threadId: string,
-): Promise<NovaUIMessage[]> {
-	const db = await getAppDb();
-	const row = await threadTargetSelect(db, target, threadId)
-		.select(threadMessagesSql().as("messages"))
-		.executeTakeFirst();
-	return (row?.messages ?? []) as NovaUIMessage[];
-}
-
 /** One full thread (meta + transcript), or null. `target` scopes the read. */
 export async function loadThread(
 	target: ThreadTarget,
@@ -1575,46 +1481,98 @@ export async function loadHolderNonceForReplayMarker(args: {
 		: null;
 }
 
-/**
- * Resolve a thread id to its generation target + live stream. Two consumers:
- * the reconnect endpoint (when a GET's id isn't a stream id) and the chat
- * route's pre-claim guard (a thread id under a different app 400s before
- * anything is charged). UNSCOPED BY DESIGN (neither caller has a target
- * yet); the caller MUST authorize against the returned target before
- * serving or writing anything.
- */
-export async function resolveThreadStream(threadId: string): Promise<{
-	target: ThreadTarget;
-	activeStreamId: string | null;
-	runId: string;
-	inputRound: InputRound | null;
-} | null> {
+/** Only the reconnect route can begin without knowing a target. It must
+ * authorize this locator before following it. No reconciliation data or
+ * transcript is loaded through this unscoped lookup. */
+export async function resolveThreadStream(threadId: string) {
 	const db = await getAppDb();
 	const row = await db
 		.selectFrom("threads")
-		.select([
-			"app_id",
-			"design_session_id",
-			"active_stream_id",
-			"run_id",
-			"input_round",
-			threadMessagesSql().as("messages"),
-		])
+		.select(["app_id", "design_session_id", "active_stream_id"])
 		.where("thread_id", "=", threadId)
 		.executeTakeFirst();
 	if (!row) return null;
 	return {
 		target: generationTargetFromColumns(row),
 		activeStreamId: row.active_stream_id,
-		runId: row.run_id,
-		inputRound: row.input_round
-			? inputRoundSchema.parse(row.input_round)
-			: legacyQuestionRound(threadId, row.messages as StoredMessage[]),
 	};
 }
 
-/** Compatibility projection for an old, genuinely unanswered final card.
- * Answered cards and prose endings never become invitations. No loader writes. */
+/** A build thread keeps its session identity after materialization. The app
+ * id alongside that session is an assertion about its binding, never a second
+ * target. Hold the authority and membership locks through the exact-target
+ * read used for stale-round replies and attachment admission. */
+export async function authorizeChatTurn(args: {
+	actorUserId: string;
+	designSessionId?: string;
+	appId?: string;
+	threadId: string;
+	messages: NovaUIMessage[];
+}) {
+	const target: ThreadTarget | null =
+		args.designSessionId !== undefined
+			? { kind: "design-session", designSessionId: args.designSessionId }
+			: args.appId !== undefined
+				? { kind: "app", appId: args.appId }
+				: null;
+	return withAppTx(async (tx) => {
+		const scope =
+			target === null
+				? null
+				: await resolveGenerationTargetScopeInTransaction(
+						tx,
+						target,
+						args.actorUserId,
+						"edit",
+					);
+		if (
+			(args.appId !== undefined && scope?.appId !== args.appId) ||
+			(scope?.target.kind === "design-session" &&
+				scope.appId !== null &&
+				scope.state !== "materialized")
+		)
+			throw new AppAccessError("not_found");
+		const row =
+			target === null
+				? undefined
+				: await threadTargetSelect(tx, target, args.threadId)
+						.select([
+							"run_id",
+							"active_stream_id",
+							"input_round",
+							threadMessagesSql().as("messages"),
+						])
+						.executeTakeFirst();
+		if (!row) {
+			// An unused id may start a conversation. A collision never authorizes
+			// loading the other target or minting a new session for this id.
+			const collision = await tx
+				.selectFrom("threads")
+				.select("thread_id")
+				.where("thread_id", "=", args.threadId)
+				.executeTakeFirst();
+			if (collision) throw new AppAccessError("not_found");
+		}
+		const previous = (row?.messages ?? []) as NovaUIMessage[];
+		const existingThread =
+			row && target
+				? {
+						target,
+						activeStreamId: row.active_stream_id,
+						runId: row.run_id,
+						inputRound: row.input_round
+							? inputRoundSchema.parse(row.input_round)
+							: legacyQuestionRound(args.threadId, previous),
+					}
+				: null;
+		return {
+			scope,
+			existingThread,
+			references: incomingSourceReferences(args.messages, previous),
+		};
+	});
+}
+
 function legacyQuestionRound(
 	threadId: string,
 	messages: readonly StoredMessage[],
@@ -1677,27 +1635,41 @@ export type ThreadContinuation = {
 	messages: UIMessage[];
 };
 
-/** Called under the actor gate and target UPDATE lock, before renewing a
- * holder. The thread lock remains held through history admission + consume. */
-export async function checkInputRoundInTransaction(
+/** Lock and read only the accepted target. Even a denial can include
+ * reconciliation data, so a replaced or mismatched row must read as absent. */
+async function lockContinuation(
 	tx: Transaction<AppDatabase>,
 	args: ThreadContinuation,
-): Promise<void> {
-	const authority = await lockThreadTargetAuthority(tx, args.target);
+) {
+	const authority = await lockGenerationTargetAuthority(tx, args.target);
+	if (!authority)
+		throw new CommitReauthError("This conversation is unavailable.");
+	await requireThreadEditor(tx, authority, args.actorUserId);
 	await lockThreadIdentity(tx, args.threadId);
-	const row = await tx
+	const query = tx
 		.selectFrom("threads")
 		.select([
-			"app_id",
-			"design_session_id",
 			"input_round",
 			"active_stream_id",
 			"active_holder_nonce",
 			threadMessagesSql().as("messages"),
 		])
 		.where("thread_id", "=", args.threadId)
-		.forUpdate()
-		.executeTakeFirst();
+		.forUpdate();
+	const row = await (args.target.kind === "app"
+		? query.where("app_id", "=", args.target.appId)
+		: query.where("design_session_id", "=", args.target.designSessionId)
+	).executeTakeFirst();
+	return { authority, row };
+}
+
+/** Called under the actor gate and target UPDATE lock, before renewing a
+ * holder. The thread lock remains held through history admission + consume. */
+export async function checkInputRoundInTransaction(
+	tx: Transaction<AppDatabase>,
+	args: ThreadContinuation,
+): Promise<void> {
+	const { authority, row } = await lockContinuation(tx, args);
 	const round = row?.input_round
 		? inputRoundSchema.parse(row.input_round)
 		: row
@@ -1717,14 +1689,13 @@ export async function checkInputRoundInTransaction(
 		});
 	};
 	if (
-		!authority?.lease.pausedBy(args.actorUserId) ||
+		!authority.lease.pausedBy(args.actorUserId) ||
 		authority.lease.holderIdentity?.runId !== args.runId ||
 		authority.lease.holderIdentity.nonce !== args.holderNonce
 	)
 		return reject();
 	if (
 		row &&
-		threadRowMatchesTarget(row, args.target) &&
 		!round &&
 		args.inputRoundId === undefined &&
 		row.active_holder_nonce === args.holderNonce &&
@@ -1739,7 +1710,6 @@ export async function checkInputRoundInTransaction(
 		return;
 	if (
 		!row ||
-		!threadRowMatchesTarget(row, args.target) ||
 		!round ||
 		round.state !== "pending" ||
 		row.active_holder_nonce !== args.holderNonce ||
@@ -1870,7 +1840,7 @@ export async function selectThreadSource(args: {
 	retainedContent: RetainedSource;
 }): Promise<void> {
 	await withAppTx(async (tx) => {
-		const authority = await lockThreadTargetAuthority(tx, args.target);
+		const authority = await lockGenerationTargetAuthority(tx, args.target);
 		if (
 			!authority ||
 			authority.projectId !== args.expectedProjectId ||
@@ -1881,13 +1851,7 @@ export async function selectThreadSource(args: {
 			})
 		)
 			throw new RunHolderLostError("superseded");
-		await assertProjectCapabilityInTransaction(
-			tx,
-			args.actorUserId,
-			args.expectedProjectId,
-			"edit",
-			"You no longer have edit access to this Project.",
-		);
+		await requireThreadEditor(tx, authority, args.actorUserId);
 		await lockThreadIdentity(tx, args.threadId);
 		const row = await tx
 			.selectFrom("threads")
@@ -1982,31 +1946,16 @@ export async function checkThreadClaimContinuationInTransaction(
 	tx: Transaction<AppDatabase>,
 	args: ThreadContinuation,
 ): Promise<boolean> {
-	const authority = await lockThreadTargetAuthority(tx, args.target);
-	await lockThreadIdentity(tx, args.threadId);
-	const row = await tx
-		.selectFrom("threads")
-		.select([
-			"app_id",
-			"design_session_id",
-			threadMessagesSql().as("messages"),
-			"input_round",
-			"active_stream_id",
-			"active_holder_nonce",
-		])
-		.where("thread_id", "=", args.threadId)
-		.forUpdate()
-		.executeTakeFirst();
 	if (args.inputRoundId !== undefined) {
 		await checkInputRoundInTransaction(tx, args);
 		return true;
 	}
+	const { authority, row } = await lockContinuation(tx, args);
 	const latestUser = args.messages
 		.filter((message) => message.role === "user")
 		.at(-1);
 	if (
 		!row ||
-		!threadRowMatchesTarget(row, args.target) ||
 		!latestUser ||
 		(row.messages as StoredMessage[]).some(
 			(message) => message.id === latestUser.id,
@@ -2023,7 +1972,7 @@ export async function checkThreadClaimContinuationInTransaction(
 		});
 	}
 	if (
-		authority?.lease.pausedBy(args.actorUserId) &&
+		authority.lease.pausedBy(args.actorUserId) &&
 		authority.lease.holderIdentity?.runId === args.runId &&
 		authority.lease.holderIdentity.nonce === args.holderNonce
 	) {

@@ -95,3 +95,14 @@ it("returns an opaque non-cacheable missing-thread response", async () => {
 	expect(response.headers.get("cache-control")).toBe("private, no-store");
 	expect(await response.json()).toEqual({ error: "Thread not found" });
 });
+
+it("discards a transcript if the app moved while it was loading, even for a member of both Projects", async () => {
+	vi.mocked(resolveGenerationTargetScope)
+		.mockResolvedValueOnce({ appId: "app-1", projectId: "before" } as never)
+		.mockResolvedValueOnce({ appId: "app-1", projectId: "after" } as never);
+	const response = await GET(new Request("http://localhost"), {
+		params: Promise.resolve({ id: "design-1", threadId: "thread-1" }),
+	});
+	expect(response.status).toBe(404);
+	expect(await response.json()).toEqual({ error: "App not found" });
+});

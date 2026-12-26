@@ -152,7 +152,7 @@ UPDATE` via `lockAppRow`, or the `design_sessions` row for a pre-app target),
 then touches other rows (credit months, entities, the stream). Per-target
 contention resolves as row-lock waits, and every decision reads row state
 inside the locking transaction. Thread writers differ in lock STRENGTH, not
-order: `threads.ts::lockThreadTargetAuthority` holds the authority row `FOR
+order: `generationTargetAuthority.ts::lockGenerationTargetAuthority` holds the authority row `FOR
 SHARE`, because a transcript write proves the holder and never transitions
 it. Share strength still waits behind, and blocks, every claim/release/settle
 UPDATE, while the row's `FOR SHARE` authorization reads and the `FOR KEY
@@ -166,7 +166,7 @@ row, so two same-holder writers creating one fresh thread insert then merge
 instead of colliding. A thread writer never holds the `design_sessions` row
 while acquiring the `apps` row: the Project move holds the app row and then
 updates the session rows bound to it, so that reverse order is a deadlock.
-The pre-app arm of `lockThreadTargetAuthority` therefore re-reads `app_id`
+The pre-app arm of `lockGenerationTargetAuthority` therefore re-reads `app_id`
 under its session share lock and, when the session materialized while it
 waited, rolls back to a savepoint to release that lock before re-resolving
 through the bound-app arm (app row, then session row). ONE deliberate amendment sits in front of
@@ -823,8 +823,13 @@ Liveness derives from the explicit lease column via
 `generationTargetScope.ts` is the ONE resolver boundary for target
 authorization (`resolveGenerationTargetScope` — opaque
 `AppAccessError("not_found")` on every denial, exactly like app routes);
-an active pre-app build session additionally requires exact owner identity, so
-Project co-members gain visibility only after the session binds an app;
+the resolver checks membership under the authority locks. A pre-app build
+session must be active and belongs to its owner alone, including the plan.
+Bound sessions require an active app in the session's Project. Chat admission
+reads the exact target's history and input round under those same locks.
+A supplied app id alongside a session must identify its bound app. App and
+design hydration recheck the Project before returning. A stream reconnect
+scopes every chunk and tail read to that same target.
 `generationTargets.ts` stays a dependency-free TYPE LEAF holding
 the closed `GenerationTarget` union every target-polymorphic table speaks
 plus the column mappers. Keep them split: the leaf is imported across the
@@ -840,7 +845,7 @@ replaced its PK with the two partial unique indexes). A build thread stays
 design-session-targeted after materialization; the thread/stream writers
 resolve a materialized session's bound app WITHOUT a held lock and then
 lock the APP row `FOR SHARE` as the authority
-(`threads.ts::lockThreadTargetAuthority`),
+(`generationTargetAuthority.ts::lockGenerationTargetAuthority`),
 so run authority delegates in the lock order above — and target
 LIVENESS delegates the same way (`generationTargetHeldLive`: a session
 carrying an `app_id` answers with the app's liveness, so a stream reconnect
@@ -1019,10 +1024,12 @@ messages at all (no run ever wrote to it), and every other assistant
 message merges by id — including one the store never learned, which is the
 self-heal for a turn whose persistence writes all failed.
 Finalize is bookkeeping, never a durability event; there is no end-of-run
-transcript assembly. (A BAILED POST — serialize-wait gate/timeout,
-superseded resume — additionally merges its incoming messages via
-`mergeThreadTurnMessages`, identity/marker untouched, so an answered
-question round survives the refresh the bail recommends.)
+transcript assembly. A timed-out POST or superseded resume can retain an
+answered question round through `mergeThreadTurnMessages`, leaving the
+identity and marker untouched. Access or Project denials skip recovery.
+All incoming history writers, including lost-holder merges, require current
+edit access in the expected Project under the same transaction as the
+transcript and media projection.
 Every thread writer locks the app before its deterministic thread-row lock, so
 the Project move is a serial winner rather than a whole-history race.
 The merge writers MERGE by message id (`mergeTranscript` — union, richer

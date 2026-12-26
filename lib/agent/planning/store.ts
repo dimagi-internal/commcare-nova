@@ -2,13 +2,10 @@ import "server-only";
 import { createHash } from "node:crypto";
 import type { Transaction } from "kysely";
 import { rehydrateModelMessage } from "@/lib/agent/modelMessagePersistence";
-import { resolveAppScope } from "@/lib/db/appAccess";
-import {
-	assertDesignSessionRunAuthorityInTransaction,
-	loadDesignSession,
-} from "@/lib/db/designSessions";
-import { type AppDatabase, getAppDb, withAppTx } from "@/lib/db/pg";
-import { projectRoleFor } from "@/lib/db/projectMembership";
+import { AppAccessError } from "@/lib/db/appAccess";
+import { assertDesignSessionRunAuthorityInTransaction } from "@/lib/db/designSessions";
+import { resolveGenerationTargetScopeInTransaction } from "@/lib/db/generationTargetScope";
+import { type AppDatabase, withAppTx } from "@/lib/db/pg";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
 import { safePersistedSequence } from "@/lib/utils/persistedSequence";
 import {
@@ -60,7 +57,7 @@ async function lockPlan(
 }
 
 async function currentPlan(
-	tx: DbReader,
+	tx: Transaction<AppDatabase>,
 	sessionId: string,
 ): Promise<AppPlan | null> {
 	const row = await tx
@@ -101,31 +98,29 @@ async function currentPlan(
 	};
 }
 
-type DbReader = Awaited<ReturnType<typeof getAppDb>> | Transaction<AppDatabase>;
-
-export async function readAppPlan(args: {
+type PlanReader = {
 	sessionId: string;
 	actorUserId: string;
 	projectId: string;
-}): Promise<AppPlan | null> {
-	const session = await loadDesignSession(args.sessionId);
-	if (
-		!session ||
-		session.state === "retired" ||
-		session.project_id !== args.projectId
-	)
-		throw new PlanConflictError("This plan is unavailable.");
-	if (session.app_id) {
-		const scope = await resolveAppScope(
-			session.app_id,
+};
+export async function readAppPlan(args: PlanReader): Promise<AppPlan | null> {
+	return (await readAuthorizedPlan(args)).plan;
+}
+
+/** The builder rechecks the Project and app binding after loading the
+ * conversation. Return the authority used for this last read with the plan. */
+export async function readAuthorizedPlan(args: PlanReader) {
+	return withAppTx(async (tx) => {
+		const scope = await resolveGenerationTargetScopeInTransaction(
+			tx,
+			{ kind: "design-session", designSessionId: args.sessionId },
 			args.actorUserId,
 			"view",
 		);
 		if (scope.projectId !== args.projectId)
-			throw new PlanConflictError("The app has moved to another Project.");
-	} else if (!(await projectRoleFor(args.actorUserId, args.projectId)))
-		throw new PlanConflictError("Project access is no longer available.");
-	return currentPlan(await getAppDb(), args.sessionId);
+			throw new AppAccessError("not_found");
+		return { scope, plan: await currentPlan(tx, args.sessionId) };
+	});
 }
 
 function assertWriter(reviewId: string | null, writer: PlanWriter) {
@@ -242,7 +237,7 @@ function reviewIdentity(sessionId: string, requestId: string) {
 }
 
 async function planAtRevision(
-	tx: DbReader,
+	tx: Transaction<AppDatabase>,
 	sessionId: string,
 	revision: number,
 ): Promise<AppPlan> {
@@ -264,7 +259,7 @@ async function planAtRevision(
 /** Recover only from immutable response/start pairs; current holder and time
  * are deliberately not evidence of the user turn that requested a review. */
 async function originalReviewTurn(
-	tx: DbReader,
+	tx: Transaction<AppDatabase>,
 	sessionId: string,
 	requestId: string,
 ): Promise<string | null> {

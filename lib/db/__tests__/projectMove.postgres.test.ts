@@ -1145,6 +1145,7 @@ describe("atomic Project move", () => {
 		// source ids after the atomic thread rewrite.
 		await expect(
 			mergeThreadTurnMessages({
+				actorUserId: ACTOR,
 				target: { kind: "app", appId },
 				threadId: "thread-atomic",
 				messages: originalMessages,

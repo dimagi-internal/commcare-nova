@@ -113,6 +113,7 @@ async function seed(
 					}),
 				};
 	await upsertThreadTurn({
+		actorUserId: ACTOR,
 		target,
 		threadId: THREAD,
 		runId: RUN,
@@ -259,6 +260,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: RUN,
@@ -363,6 +365,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>, holderNonce: string) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: id,
@@ -449,6 +452,7 @@ for (const kind of ["app", "design-session"] as const)
 			const commit = async (tx: Transaction<AppDatabase>) => {
 				await upsertThreadTurn(
 					{
+						actorUserId: ACTOR,
 						target,
 						threadId: THREAD,
 						runId: RUN,
@@ -559,6 +563,7 @@ for (const kind of ["app", "design-session"] as const)
 						commit: async (tx: Transaction<AppDatabase>, nonce: string) => {
 							await upsertThreadTurn(
 								{
+									actorUserId: ACTOR,
 									target,
 									threadId: THREAD,
 									runId: "typed-resume",
@@ -654,6 +659,7 @@ for (const kind of ["app", "design-session"] as const)
 					commit: async (tx: Transaction<AppDatabase>, holderNonce: string) => {
 						await upsertThreadTurn(
 							{
+								actorUserId: ACTOR,
 								target,
 								threadId: THREAD,
 								runId: id,
@@ -821,3 +827,46 @@ for (const kind of ["app", "design-session"] as const)
 			}
 		});
 	});
+
+it("redacts both explicit and legacy reconciliation when a thread resolves outside the locked target", async () => {
+	const { target: owner } = await seed("app");
+	const before = await snapshot(owner);
+	const target = {
+		kind: "design-session",
+		designSessionId: await h.seedDesignSession({
+			owner_user_id: ACTOR,
+			project_id: PROJECT,
+		}),
+	} as const;
+	const args = {
+		target,
+		actorUserId: ACTOR,
+		threadId: THREAD,
+		holderNonce: NONCE,
+		runId: RUN,
+		messages: [user, answered],
+	};
+	const denied = {
+		reconciliation: {
+			code: "input_round_stale",
+			threadId: THREAD,
+			inputRound: null,
+			activeStreamId: null,
+		},
+	};
+	await expect(
+		h
+			.db()
+			.transaction()
+			.execute((tx) =>
+				checkInputRoundInTransaction(tx, { ...args, inputRoundId: "other" }),
+			),
+	).rejects.toMatchObject(denied);
+	await expect(
+		h
+			.db()
+			.transaction()
+			.execute((tx) => checkThreadClaimContinuationInTransaction(tx, args)),
+	).rejects.toMatchObject(denied);
+	expect(await snapshot(owner)).toEqual(before);
+});

@@ -375,6 +375,7 @@ export async function createSmokeBuilders(
 				args.projectId,
 			);
 			const written = await upsertThreadTurn({
+				actorUserId: SEED.userId,
 				target: { kind: "app", appId: args.appId },
 				threadId: args.threadId,
 				runId,

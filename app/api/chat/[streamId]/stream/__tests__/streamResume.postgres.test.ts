@@ -37,6 +37,9 @@ import type { UIMessageStreamWriter } from "ai";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
+import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
+import { GET as getAppThread } from "@/app/api/apps/[id]/threads/[threadId]/route";
+import { GET as getDesignThread } from "@/app/api/design-sessions/[id]/threads/[threadId]/route";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import * as targetScope from "@/lib/db/generationTargetScope";
 import type { AppDatabase } from "@/lib/db/pg";
@@ -71,7 +74,9 @@ const { holderNonceReplayDigest, PRIVATE_HOLDER_NONCE_CHUNK_TYPE } =
 const { __setListenerConfigForTests, closeStreamListener } = await import(
 	"@/lib/db/streamListener"
 );
-const { claimAndReserveRun } = await import("@/lib/db/apps");
+const { claimAndReserveRun, softDeleteApp, restoreApp } = await import(
+	"@/lib/db/apps"
+);
 const { createExplicitBlankApp } = await import("@/lib/db/appGenesis");
 const { persistResponseSnapshot, upsertThreadTurn } = await import(
 	"@/lib/db/threads"
@@ -422,6 +427,7 @@ describe("live tail", () => {
 			throw new Error("createApp did not mint a run holder nonce");
 		}
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-private",
 			runId: "run-private",
@@ -513,6 +519,7 @@ describe("live tail", () => {
 			SUCCESSOR_NONCE,
 		);
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-private",
 			runId: "run-private",
@@ -726,6 +733,128 @@ describe("append idempotency", () => {
 	});
 });
 
+describe("materialized conversation access", () => {
+	async function seedConversation() {
+		const designSessionId = await h.seedDesignSession({
+			owner_user_id: USER,
+			project_id: PROJECT,
+			state: "materialized",
+			app_id: "app-1",
+		});
+		const threadId = "build-thread";
+		const streamId = "build-stream";
+		await insertThreadFixture(appDb, {
+			thread_id: threadId,
+			design_session_id: designSessionId,
+			thread_type: "build",
+			created_at: new Date().toISOString(),
+			updated_at: new Date().toISOString(),
+			run_id: "build-run",
+			summary: "Shared build",
+			active_stream_id: streamId,
+			active_holder_nonce: crypto.randomUUID(),
+			messages: JSON.stringify([
+				{
+					id: "m1",
+					role: "user",
+					parts: [{ type: "text", text: "Build a form" }],
+				},
+			]),
+		});
+		requireSessionMock.mockResolvedValue(sessionFor(USER));
+		return {
+			designSessionId,
+			threadId,
+			streamId,
+			target: { kind: "design-session", designSessionId } as const,
+		};
+	}
+
+	it("denies both thread aliases and both replay aliases while the app is in Trash and restores access together", async () => {
+		const { designSessionId, threadId, streamId, target } =
+			await seedConversation();
+		await appendStreamChunks({
+			streamId,
+			target,
+			runId: "build-run",
+			firstIndex: 0,
+			chunks: [delta(0), { type: "finish" }],
+			terminal: true,
+			terminalOutcome: "completed",
+		});
+		const request = () => new Request("http://localhost");
+		const transcripts = [
+			() =>
+				getAppThread(request(), {
+					params: Promise.resolve({ id: "app-1", threadId }),
+				}),
+			() =>
+				getDesignThread(request(), {
+					params: Promise.resolve({ id: designSessionId, threadId }),
+				}),
+		];
+		const visible = async () => {
+			for (const read of transcripts) {
+				const response = await read();
+				expect(response.status).toBe(200);
+				expect(await response.json()).toMatchObject({
+					thread: { messages: [{ id: "m1" }] },
+				});
+			}
+			for (const id of [threadId, streamId]) {
+				const { frames } = await collectUntil(id, {});
+				expect(frames).toEqual([delta(0), { type: "finish" }, "[DONE]"]);
+			}
+		};
+		await visible();
+		await softDeleteApp("app-1", USER);
+		for (const read of [
+			...transcripts,
+			...[threadId, streamId].map(
+				(id) => () =>
+					GET(request(), { params: Promise.resolve({ streamId: id }) }),
+			),
+		]) {
+			const denied = await read();
+			expect(denied.status).toBe(404);
+			expect(await denied.json()).toEqual({ error: "App not found" });
+		}
+		await restoreApp("app-1", USER);
+		await visible();
+	});
+
+	it("closes a live session tail when its bound app is deleted", async () => {
+		const { streamId, target } = await seedConversation();
+		await appendStreamChunks({
+			streamId,
+			target,
+			runId: "build-run",
+			firstIndex: 0,
+			chunks: [delta(0)],
+			terminal: false,
+		});
+		const { frames, ended } = await collectUntil(streamId, {
+			onOpen: async () => {
+				await softDeleteApp("app-1", USER);
+			},
+		});
+		expect(ended).toBe(true);
+		expect(frames).toEqual([delta(0)]);
+	});
+
+	it("rejects a thread marker that points to a stream with a different target", async () => {
+		const { threadId, streamId } = await seedConversation();
+		await seedRow(streamId, 0, [delta(0), { type: "finish" }], {
+			terminal: true,
+		});
+		const denied = await GET(new Request("http://localhost?startIndex=-1"), {
+			params: Promise.resolve({ streamId: threadId }),
+		});
+		expect(denied.status).toBe(404);
+		expect(await denied.json()).toEqual({ error: "Stream not found" });
+	});
+});
+
 describe("thread resolution", () => {
 	/* The cold page-refresh resume: the GET's id is a THREAD id (the Chat
 	 * instance's id), resolved through the thread row's `active_stream_id`
@@ -735,6 +864,7 @@ describe("thread resolution", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-live",
 			runId: "run-t1",
@@ -759,6 +889,7 @@ describe("thread resolution", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-idle",
 			runId: "run-t2",
@@ -792,6 +923,7 @@ describe("thread resolution", () => {
 			status: "generating",
 		});
 		await upsertThreadTurn({
+			actorUserId: USER,
 			target: { kind: "app", appId },
 			threadId: "thread-foreign",
 			runId: "run-t3",

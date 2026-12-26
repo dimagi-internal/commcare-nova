@@ -1,12 +1,15 @@
 import { expect, it } from "vitest";
 import { __setAppDbForTests } from "../pg";
-import { readStreamChunksFrom } from "../streamChunks";
+import { readStreamChunksFrom, streamChunkTail } from "../streamChunks";
 import { setupAppStateTestDb } from "./appStateTestDb";
 
 const h = setupAppStateTestDb("stream_chunk_read_", { authSchema: "migrated" });
 
 it("reads every cursor position and an empty terminal marker with one database statement", async () => {
-	await h.seedApp({ id: "app" });
+	const target = {
+		kind: "app",
+		appId: await h.seedApp({ id: "app" }),
+	} as const;
 	await h
 		.db()
 		.insertInto("chat_stream_chunks")
@@ -37,6 +40,13 @@ it("reads every cursor position and an empty terminal marker with one database s
 			},
 		])
 		.execute();
+	const other = { kind: "app", appId: "other" } as const;
+	expect(await readStreamChunksFrom(other, "stream", 0)).toEqual({
+		chunks: [],
+		endIndex: 0,
+		terminal: false,
+	});
+	expect(await streamChunkTail(other, "stream")).toBeNull();
 	let statements = 0;
 	__setAppDbForTests(
 		h.db().withPlugin({
@@ -57,7 +67,7 @@ it("reads every cursor position and an empty terminal marker with one database s
 		[7, [], 7],
 	] as const) {
 		statements = 0;
-		expect(await readStreamChunksFrom("stream", cursor)).toEqual({
+		expect(await readStreamChunksFrom(target, "stream", cursor)).toEqual({
 			chunks,
 			endIndex,
 			terminal: true,
@@ -65,7 +75,7 @@ it("reads every cursor position and an empty terminal marker with one database s
 		expect(statements).toBe(1);
 	}
 	statements = 0;
-	expect(await readStreamChunksFrom("missing", 2)).toEqual({
+	expect(await readStreamChunksFrom(target, "missing", 2)).toEqual({
 		chunks: [],
 		endIndex: 2,
 		terminal: false,

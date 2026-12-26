@@ -421,6 +421,7 @@ async function main() {
 		try {
 			ctx.startRunLeaseHeartbeat();
 			threadStarted = await upsertThreadTurn({
+				actorUserId: actor.id,
 				target: ctx.target,
 				threadId,
 				runId: ctx.runId,

@@ -106,6 +106,22 @@ export interface StreamChunkRead {
 	terminal: boolean;
 }
 
+/** Every replay, including later live batches and negative cursors, remains
+ * scoped to the authorized conversation even if a stale marker names another
+ * stream. The first row may not exist yet when a thread reconnects. */
+function scopedStreamRows(
+	db: Awaited<ReturnType<typeof getAppDb>>,
+	target: GenerationTarget,
+	streamId: string,
+) {
+	const rows = db
+		.selectFrom("chat_stream_chunks")
+		.where("stream_id", "=", streamId);
+	return target.kind === "app"
+		? rows.where("app_id", "=", target.appId)
+		: rows.where("design_session_id", "=", target.designSessionId);
+}
+
 /**
  * Read a stream's chunks from `fromIndex` through its current end. One
  * statement with two PK-friendly scans: an anchor lookup (the last row starting
@@ -116,21 +132,19 @@ export interface StreamChunkRead {
  * empty), so completion is visible from any cursor.
  */
 export async function readStreamChunksFrom(
+	target: GenerationTarget,
 	streamId: string,
 	fromIndex: number,
 ): Promise<StreamChunkRead> {
 	const db = await getAppDb();
-	const anchor = db
-		.selectFrom("chat_stream_chunks")
+	const scoped = scopedStreamRows(db, target, streamId);
+	const anchor = scoped
 		.select("first_index")
-		.where("stream_id", "=", streamId)
 		.where("first_index", "<=", fromIndex)
 		.orderBy("first_index", "desc")
 		.limit(1);
-	const rows = await db
-		.selectFrom("chat_stream_chunks")
+	const rows = await scoped
 		.select(["first_index", "chunks", "terminal"])
-		.where("stream_id", "=", streamId)
 		.where(
 			"first_index",
 			">=",
@@ -165,17 +179,16 @@ export interface StreamChunkTail {
 
 /** Read a stream's total chunk count + completion without loading chunks. */
 export async function streamChunkTail(
+	target: GenerationTarget,
 	streamId: string,
 ): Promise<StreamChunkTail | null> {
 	const db = await getAppDb();
-	const row = await db
-		.selectFrom("chat_stream_chunks")
+	const row = await scopedStreamRows(db, target, streamId)
 		.select([
 			sql<number>`first_index + jsonb_array_length(chunks)`.as("total"),
 			"terminal",
 			"terminal_outcome",
 		])
-		.where("stream_id", "=", streamId)
 		.orderBy("first_index", "desc")
 		.limit(1)
 		.executeTakeFirst();

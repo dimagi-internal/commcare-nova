@@ -302,6 +302,7 @@ it("reopens saved attachment history after a refused deletion without reattachin
 	const target = { kind: "app", appId } as const;
 	const threadId = "historical-source-thread";
 	await upsertThreadTurn({
+		actorUserId: "source-owner",
 		target,
 		expectedProjectId: "source-project",
 		threadId,
@@ -370,6 +371,7 @@ it("reopens saved attachment history after a refused deletion without reattachin
 		.execute();
 	// A client sends only its new message; canonical history supplies the old file.
 	await upsertThreadTurn({
+		actorUserId: "source-owner",
 		target,
 		expectedProjectId: "source-project",
 		threadId,
@@ -434,6 +436,7 @@ it("pages retained revisions after extractor changes and Library deletion, with 
 	const target = { kind: "app", appId } as const;
 	const threadId = "pinned-selected-source";
 	await upsertThreadTurn({
+		actorUserId: "source-owner",
 		target,
 		expectedProjectId: "source-project",
 		threadId,
@@ -575,6 +578,7 @@ it("reselects unchanged migrated evidence without rewriting its provenance", asy
 	const target = { kind: "app", appId } as const;
 	const threadId = "migrated-selection";
 	await upsertThreadTurn({
+		actorUserId: "source-owner",
 		target,
 		expectedProjectId: "source-project",
 		threadId,

@@ -55,8 +55,8 @@ export const chatRequestSchema = z.object({
 	/** Design-session ID: the pre-app build scope this turn continues (an
 	 *  answered question round, a recoverable failed design's re-drive, or a
 	 *  resume from Designs in progress). A fresh build sends neither this nor
-	 *  `appId` — the route creates and claims a new session. Never sent
-	 *  beside `appId`; a materialized session's turns address the app. */
+	 *  `appId`. The same conversation keeps its session after materialization.
+	 *  If it also sends `appId`, that id must match the session's bound app. */
 	designSessionId: z.uuid().optional(),
 	/** Project captured by the server-rendered `/build/new` page. New-app
 	 *  creation targets this exact Project after a fresh server-side edit gate;

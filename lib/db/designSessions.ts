@@ -49,7 +49,11 @@ import {
 	reapStaleGenerating,
 } from "./apps";
 import { assertProjectCapabilityInTransaction } from "./canonicalCommitKernel";
-import { AppProjectChangedError, RunHolderLostError } from "./commitGuard";
+import {
+	AppProjectChangedError,
+	AppUnavailableError,
+	RunHolderLostError,
+} from "./commitGuard";
 import {
 	debitForDesignSessionReservation,
 	type Reservation,
@@ -261,10 +265,11 @@ export async function assertDesignSessionRunAuthorityInTransaction(
 	if (mapping.app_id !== null) {
 		const app = await tx
 			.selectFrom("apps")
-			.select([...LEASE_COLUMNS, "project_id"])
+			.select([...LEASE_COLUMNS, "project_id", "deleted_at"])
 			.where("id", "=", mapping.app_id)
 			.forUpdate()
 			.executeTakeFirst();
+		if (app && app.deleted_at !== null) throw new AppUnavailableError();
 		if (app === undefined || app.project_id !== args.expectedProjectId) {
 			throw new RunHolderLostError("released");
 		}
@@ -273,6 +278,8 @@ export async function assertDesignSessionRunAuthorityInTransaction(
 		const session = await lockSessionRow(tx, args.designSessionId);
 		if (
 			session === undefined ||
+			session.app_id !== mapping.app_id ||
+			session.project_id !== app.project_id ||
 			session.state === "retired" ||
 			session.authoring_version !== 1
 		)
