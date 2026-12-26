@@ -400,7 +400,11 @@ without their contents or destinations. A link can hold a value from a
 case or form. When adding a control that puts private text in a new attribute,
 include it in the Replay policy and check both initial and changed values.
 
-Case detail links also put the case ID in the browser address. A recording can
+Case detail links also put the case ID in the browser address. The application's
+[`strict-origin` referrer policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Referrer-Policy)
+keeps paths and queries out of same-origin referrers too. The browser error
+reporter and its public relay each filter the page address before logging.
+A recording can
 contain that address in its compressed snapshot and its navigation history.
 When the browser opens a case, Nova drops the affected Replay segment and the
 rest of that page's recording. Loading a new document starts the check again.

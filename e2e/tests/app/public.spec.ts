@@ -33,6 +33,23 @@ test.describe("public surface", () => {
 		).toBeVisible();
 	});
 
+	test("same-origin requests keep the origin without the current page address", async ({
+		page,
+	}) => {
+		await openPage(page, "/?source=synthetic-visit");
+		const path = "/api/auth/get-session?source=referrer-check";
+		const [request] = await Promise.all([
+			page.waitForRequest(new URL(path, page.url()).href),
+			page.evaluate(async (target) => {
+				const response = await fetch(target);
+				await response.arrayBuffer();
+			}, path),
+		]);
+		expect(await request.headerValue("referer")).toBe(
+			new URL("/", page.url()).href,
+		);
+	});
+
 	test("GET /api/auth/get-session is healthy (200, not a 500)", async ({
 		request,
 	}) => {

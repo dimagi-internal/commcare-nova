@@ -131,8 +131,9 @@ const nextConfig: NextConfig = {
 					/* Legacy framing block — CSP frame-ancestors 'none' in proxy.ts is
              the primary control; this covers browsers without CSP level 2. */
 					{ key: "X-Frame-Options", value: "DENY" },
-					/* Send full URL as referrer to same-origin; origin-only cross-origin */
-					{ key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+					/* An open case can put its ID in the path. Keep paths out of
+					   the referrer even on same-origin requests. */
+					{ key: "Referrer-Policy", value: "strict-origin" },
 					/* Restrict browser features. `geolocation=(self)` lets the GPS
 					   location picker's "use my location" read the device position;
 					   camera/microphone stay fully disabled. */
