@@ -259,8 +259,8 @@ describe("breaks behavior", () => {
 		expect(label("line 1\nline 2")).toContain("<br/>");
 	});
 
-	it("joins soft breaks on Android and keeps explicit breaks in inline labels", () => {
-		const text = "First\nSecond  \nThird";
+	it("joins only soft breaks on Android, keeping hard breaks and blank lines in inline choices", () => {
+		const text = "First\nSecond  \nThird\n\nFourth";
 		for (const rendering of [WEB_APPS, ANDROID]) {
 			const output = html(
 				<PreviewMarkdown inline rendering={rendering}>
@@ -269,8 +269,8 @@ describe("breaks behavior", () => {
 			);
 			expect(output).toContain(
 				rendering === WEB_APPS
-					? "First<br/>Second<br/>Third"
-					: "First Second<br/>Third",
+					? "First<br/>Second<br/>Third<br/><br/>Fourth"
+					: "First Second<br/>Third\n\nFourth",
 			);
 		}
 	});
@@ -359,26 +359,29 @@ describe("composeRenderRules", () => {
  * ------------------------------------------------------------------------ */
 
 describe("withChipInjection", () => {
-	it("keeps the line breaks on both sides of a reference chip", () => {
+	it("applies the runtime's soft break rule on both sides of a reference chip", () => {
 		// Without a provider the typed reference draws its repair chip. The
 		// chip consumes its text node, so a text-only break rule missed both.
-		const output = html(
-			<LabelContent
-				className=""
-				isEditMode
-				rendering={WEB_APPS}
-				label={{
-					parts: [
-						{ kind: "text", text: "First\n" },
-						{ kind: "case-ref", caseType: "case", property: "region" },
-						{ kind: "text", text: "\nLast" },
-					],
-				}}
-			/>,
-		);
-		expect(output).toContain("First<br/>");
-		expect(output).toContain('data-reference-repair="case-ref"');
-		expect(output).toContain("<br/>Last");
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<LabelContent
+					className=""
+					isEditMode
+					rendering={rendering}
+					label={{
+						parts: [
+							{ kind: "text", text: "First\n" },
+							{ kind: "case-ref", caseType: "case", property: "region" },
+							{ kind: "text", text: "\nLast" },
+						],
+					}}
+				/>,
+			);
+			const separator = rendering === WEB_APPS ? "<br/>" : " ";
+			expect(output).toContain(`First${separator}`);
+			expect(output).toContain('data-reference-repair="case-ref"');
+			expect(output).toContain(`${separator}Last`);
+		}
 	});
 
 	it("preserves breaks behavior when chip rule does not match", () => {

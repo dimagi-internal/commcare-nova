@@ -137,23 +137,26 @@ export const PREVIEW_LABEL_RENDERING: LabelMarkdownRendering = Object.freeze({
 /** With raw HTML parsing off, tags such as `<b>` and `</b>` are text. */
 const RAW_HTML_TAGS = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g;
 
-/** The preview keeps whitespace with CSS break-spaces. A soft newline left
- * in text would still break the line on Android. Explicit Markdown breaks
- * are separate nodes on both platforms. */
+/** The parser normalizes line endings and emits explicit Markdown breaks as
+ * separate nodes. Inline choices have no paragraph nodes, so keep runs of
+ * newlines in their text for the preview's CSS break-spaces. */
 function labelTextRule(
 	rendering: LabelMarkdownRendering,
 ): RenderRule | undefined {
 	if (rendering.html === "literal" && rendering.singleNewline === "break")
 		return undefined;
-	return (next, node, _renderChildren, state) => {
+	return (next, node, renderChildren, state) => {
 		if (node.type !== RuleType.text) return next();
 		let text = node.text;
 		if (rendering.html === "dropped") text = text.replace(RAW_HTML_TAGS, "");
-		if (rendering.singleNewline === "space") text = text.replace(/\r?\n/g, " ");
+		if (rendering.singleNewline === "space")
+			text = text.replace(/\n+/g, (run) => (run.length === 1 ? " " : run));
+		// A chip can share this node with a soft break. Pass the adjusted
+		// text through the renderer so the chip still gets its turn.
 		return text === node.text ? (
 			next()
 		) : (
-			<Fragment key={state.key}>{text}</Fragment>
+			<Fragment key={state.key}>{renderChildren({ ...node, text })}</Fragment>
 		);
 	};
 }
@@ -243,7 +246,7 @@ export function withChipInjection(
 ): MarkdownToJSX.Options {
 	return {
 		...baseOptions,
-		renderRule: composeRenderRules(chipRule, baseOptions.renderRule),
+		renderRule: composeRenderRules(baseOptions.renderRule, chipRule),
 	};
 }
 
