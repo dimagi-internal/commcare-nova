@@ -133,16 +133,19 @@ describe("the gate over a file read by position", () => {
 		expect(asked.bytes).toBeLessThan(1024 * 1024);
 	});
 
-	/** `bytes` read by ranges, every range from `failFrom` on failing as a store's read can. */
-	function failingBody(bytes: Buffer, failFrom: () => number): MediaBody {
+	/** Fail selected storage ranges while allowing the other reads to succeed. */
+	function failingBody(
+		bytes: Buffer,
+		fails: (start: number, end: number) => boolean,
+		failure = new Error("The bucket answered 503 after its retries."),
+	): MediaBody {
 		const memory = bufferBytes(bytes);
 		const source = blockBytes({
 			size: bytes.byteLength,
 			blockBytes: 61,
 			blocksKept: 3,
 			async range(start, length) {
-				if (start + length > failFrom())
-					throw new Error("The bucket answered 503 after its retries.");
+				if (fails(start, start + length)) throw failure;
 				return (await memory.read(start, length)).slice();
 			},
 		});
@@ -157,14 +160,14 @@ describe("the gate over a file read by position", () => {
 
 	it("throws a failed read of a picture held whole as the store's, never as the picture's", async () => {
 		const picture = readFileSync(join(FIXTURES, "pattern.png"));
-		let failFrom = Number.POSITIVE_INFINITY;
-		const body = failingBody(picture, () => failFrom);
+		let holdWhole = false;
+		const body = failingBody(picture, () => holdWhole);
 		await expect(
 			validateSniffedMediaBody({
 				body: {
 					...body,
 					withWhole: (use) => {
-						failFrom = 0;
+						holdWhole = true;
 						return body.withWhole(use);
 					},
 				},
@@ -178,10 +181,38 @@ describe("the gate over a file read by position", () => {
 		/* The sniff reads the file's head; the parse reads on past it. */
 		await expect(
 			validateSniffedMediaBody({
-				body: failingBody(sound, () => 4400),
+				body: failingBody(sound, (_start, end) => end > 4400),
 				contentHash: sha256(sound),
 			}),
 		).rejects.toBeInstanceOf(BodyReadError);
+	});
+
+	it("keeps the storage error when the M4A parser treats a failed movie header peek as a warning", async () => {
+		const bytes = readFileSync(join(FIXTURES, "tone.m4a"));
+		const contentHash = sha256(bytes);
+		const { body } = rangedBody(bytes, 61);
+		await expect(
+			validateSniffedMediaBody({ body, contentHash }),
+		).resolves.toMatchObject({
+			ok: true,
+			validated: { mediaFormat: "m4a" },
+		});
+
+		// Only the block containing the moov header fails. The initial sniff
+		// and the parser's separate trailer probe must both succeed.
+		const movie = bytes.indexOf("moov") - 4;
+		expect(movie).toBeGreaterThan(0);
+		const failure = new BodyReadError("The movie header range failed.");
+		await expect(
+			validateSniffedMediaBody({
+				body: failingBody(
+					bytes,
+					(start, end) => start <= movie && movie < end,
+					failure,
+				),
+				contentHash,
+			}),
+		).rejects.toBe(failure);
 	});
 
 	it("stops a timed-out container read before it asks for another block", async () => {

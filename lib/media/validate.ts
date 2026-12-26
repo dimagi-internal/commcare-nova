@@ -969,6 +969,10 @@ async function parseMediaContainer(
 	sniffedMime: AssetMimeType,
 ): Promise<IAudioMetadata> {
 	const timeoutMs = body.parseTimeoutMs;
+	const tokenizer = new RandomAccessTokenizer(body.source, {
+		fileInfo: { mimeType: sniffedMime, size: body.source.size },
+		maxBufferSize: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
+	});
 	// The parser aborts its tokenizer on cancellation. Race the deadline too,
 	// since a storage request already sent may still be awaiting its response.
 	const stop = new AbortController();
@@ -981,17 +985,12 @@ async function parseMediaContainer(
 		// covers the common case, and a missing one is acceptable
 		// (`durationMsOf`).
 		const metadata = await Promise.race([
-			parseFromTokenizer(
-				new RandomAccessTokenizer(body.source, {
-					fileInfo: { mimeType: sniffedMime, size: body.source.size },
-					maxBufferSize: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
-				}),
-				{
-					signal: stop.signal,
-					skipCovers: true,
-					maxMemoryAllocation: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
-				},
-			),
+			// The MP4 reader can absorb a failed top-level box header peek.
+			parseFromTokenizer(tokenizer, {
+				signal: stop.signal,
+				skipCovers: true,
+				maxMemoryAllocation: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
+			}).finally(() => tokenizer.throwIfAborted()),
 			deadline.promise,
 		]);
 		if (metadata === undefined) {

@@ -154,6 +154,12 @@ export class RandomAccessTokenizer extends AbstractRandomAccessTokenizer {
 		return super.abort();
 	}
 
+	/** A parser can turn a failed peek into a warning and return partial
+	 * metadata. Keep a storage failure as the reason the reads stopped. */
+	throwIfAborted(): void {
+		this.reads.signal.throwIfAborted();
+	}
+
 	protected async readAt(
 		target: Uint8Array,
 		normalized: INormalizedReadChunkOptions,
@@ -168,11 +174,17 @@ export class RandomAccessTokenizer extends AbstractRandomAccessTokenizer {
 			throw new EndOfStreamError();
 		let done = 0;
 		while (done < wanted) {
-			const chunk = await this.source.read(
-				normalized.position + done,
-				wanted - done,
-				signal,
-			);
+			let chunk: Uint8Array;
+			try {
+				chunk = await this.source.read(
+					normalized.position + done,
+					wanted - done,
+					signal,
+				);
+			} catch (error) {
+				if (isBodyReadError(error)) this.reads.abort(error);
+				throw error;
+			}
 			signal.throwIfAborted();
 			if (chunk.byteLength === 0) throw new EndOfStreamError();
 			target.set(chunk, done);
