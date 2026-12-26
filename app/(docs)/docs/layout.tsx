@@ -3,11 +3,9 @@
  *
  * `nova-docs` on the wrapper scopes the docs-only background bloom and
  * heading font (see `app/globals.css`). Fumadocs dark tokens come from
- * the `dark` class on `<html>` in the root layout; this subtree
- * inherits that and never toggles theme. Nova's violet accent overrides
- * deliberately live on `html.dark` rather than `.nova-docs` so fumadocs
- * surfaces which Radix-portal to `<body>` (search dialog, popovers)
- * inherit them too.
+ * the `dark` class on `<html>` in the root layout. Nova's violet accent
+ * overrides live on `html.dark` so the search dialog and popovers inherit
+ * them when Base UI renders them in portals under `<body>`.
  *
  * `DocsProvider` (Fumadocs RootProvider) is mounted here, not in the root layout, so the search
  * popover and link-prefetch behavior only apply on the docs subtree.

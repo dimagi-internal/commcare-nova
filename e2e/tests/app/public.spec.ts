@@ -215,20 +215,21 @@ test("docs search highlights real records, follows keyboard selection and recove
 					sidebarBox.x + sidebarBox.width,
 				);
 				await sidebar.getByRole("button", { name: /^Search/ }).click();
-				let search = page.getByRole("dialog", { name: "Search", exact: true });
-				await search
-					.getByRole("combobox", { name: "Search", exact: true })
-					.fill("attachment questions");
+				const search = page.getByRole("dialog", {
+					name: "Search",
+					exact: true,
+				});
+				const input = search.getByRole("combobox", {
+					name: "Search",
+					exact: true,
+				});
+				await input.fill("attachment questions");
 				await expect(search.getByRole("status")).toContainText(
 					"Couldn't search the docs. You can refresh the page to try again.",
 				);
 				await reloadPage(page);
 				await sidebar.getByRole("button", { name: /^Search/ }).click();
-				search = page.getByRole("dialog", { name: "Search", exact: true });
-				const input = search.getByRole("combobox", {
-					name: "Search",
-					exact: true,
-				});
+				await expect(input).toBeFocused();
 				await input.fill("attachment questions");
 				const results = search.getByRole("option");
 				await expect(results.first()).toBeVisible();
@@ -258,12 +259,30 @@ test("docs search highlights real records, follows keyboard selection and recove
 					.first();
 				await expect(audioRow).toBeVisible();
 				await expect(audioRow).toContainText("MP3, WAV");
-				await expect(
-					search.getByRole("group", {
-						name: "Question What the worker does Files it accepts",
-						exact: true,
-					}),
-				).toContainText("Attaches an audio file");
+				// The popup lives outside the docs layout. Its controls and
+				// results still need Nova's target size, including table rows.
+				const close = search.getByRole("button", { name: /Close search/ });
+				for (const target of [input, close, audioRow]) {
+					const box = await target.boundingBox();
+					expect(Math.round(box?.height ?? 0)).toBeGreaterThanOrEqual(44);
+					expect(Math.round(box?.width ?? 0)).toBeGreaterThanOrEqual(44);
+				}
+				const table = search.getByRole("group", {
+					name: "Question What the worker does Files it accepts",
+					exact: true,
+				});
+				await expect(table).toContainText("Attaches an audio file");
+				// Giving every result a flex layout would shift the formats
+				// away from their column heading.
+				const header = table.getByText("Files it accepts", { exact: true });
+				const formats = audioRow.getByText("MP3, WAV");
+				await expect
+					.poll(async () => {
+						const label = await header.boundingBox();
+						const cell = await formats.boundingBox();
+						return label && cell && Math.abs(label.x - cell.x);
+					})
+					.toBeLessThan(1);
 				await input.press("ArrowDown");
 				await input.press("ArrowUp");
 				await input.press("Enter");
@@ -309,15 +328,48 @@ test("docs search highlights real records, follows keyboard selection and recove
 					.getByRole("button", { name: "Open search", exact: true });
 				await expect(mobileSearch).toBeVisible();
 				await mobileSearch.click();
-				await expect(
-					page.getByRole("dialog", { name: "Search", exact: true }),
-				).toBeVisible();
-				await page.keyboard.press("Escape");
+				await expect(input).toBeFocused();
+				await input.press("Escape");
+				await expect(search).toHaveCount(0);
+				await expect(mobileSearch).toBeFocused();
 				expect(
 					await page.evaluate(
 						() => document.documentElement.scrollWidth <= innerWidth,
 					),
 				).toBe(true);
+
+				await page.getByRole("button", { name: "Open sidebar" }).click();
+				const drawer = page.locator("#nd-sidebar-mobile");
+				await drawer
+					.getByRole("link", { name: "Connecting", exact: true })
+					.click();
+				await expect(page).toHaveURL(`${peer.origin}/mcp/connecting`);
+				await expect(drawer).toBeHidden();
+				const article = page.getByRole("article");
+				await expect(
+					article.getByRole("link", { name: "API keys", exact: true }),
+				).toHaveAttribute("href", "/mcp/api-keys");
+
+				// Check the compiled JSON example against the actual syntax
+				// palette. Unstyled text and the default GitHub theme both fail.
+				const json = article.locator("pre").filter({ hasText: "mcpServers" });
+				for (const [text, token] of [
+					["mcpServers", "--nova-code-name"],
+					["https://mcp.commcare.app/mcp", "--nova-code-string"],
+				] as const) {
+					const color = await json.evaluate((el, name) => {
+						const swatch = document.createElement("span");
+						swatch.style.color = getComputedStyle(el).getPropertyValue(name);
+						return swatch.style.color;
+					}, token);
+					await expect(json.getByText(text)).toHaveCSS("color", color);
+				}
+				await article
+					.getByRole("button", { name: "Open", exact: true })
+					.click();
+				await expect(
+					page.getByRole("link", { name: "View as markdown" }),
+				).toHaveAttribute("href", "/llms.mdx/mcp/connecting");
 			} finally {
 				await closePageWithUnload(page);
 				await guard.assertNoErrors();

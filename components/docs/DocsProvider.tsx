@@ -68,11 +68,11 @@ function DocsSearchDialog(props: SharedProps) {
 	return (
 		<SearchDialog {...search} {...props}>
 			<SearchDialogOverlay />
-			<SearchDialogContent>
+			<SearchDialogContent className="nova-docs-search">
 				<SearchDialogHeader>
 					<SearchDialogIcon />
-					<SearchDialogInput />
-					<SearchDialogClose />
+					<SearchDialogInput className="nova-focusable rounded-lg" />
+					<SearchDialogClose className="nova-focusable" />
 				</SearchDialogHeader>
 				<SearchDialogList />
 			</SearchDialogContent>
