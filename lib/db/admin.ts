@@ -275,25 +275,22 @@ async function getAdminUserUsage(userId: string): Promise<UsagePeriod[]> {
 		]),
 	);
 
-	// Standalone reads can create this month's usage before the first chat
-	// reservation. Show the same allowance as getCreditSummary in that case.
-	const current = getCurrentPeriod();
-	if (!creditByPeriod.has(current)) {
-		creditByPeriod.set(current, {
-			allowance: MONTHLY_CREDIT_ALLOWANCE,
-			consumed: 0,
-			bonus: 0,
-		});
-	}
+	// Credits began in June 2026 (#61). Since then a month with usage but
+	// no credit reservation has its full allowance, including after rollover.
+	// Standalone document reads never create or modify a credit row.
 	return usageMonths.map((month) => {
-		const creditEntry = creditByPeriod.get(month.period);
+		const creditEntry =
+			creditByPeriod.get(month.period) ??
+			(month.period >= "2026-06"
+				? { allowance: MONTHLY_CREDIT_ALLOWANCE, consumed: 0, bonus: 0 }
+				: undefined);
 		return {
 			period: month.period,
 			request_count: month.request_count,
 			input_tokens: Number(month.input_tokens),
 			output_tokens: Number(month.output_tokens),
 			cost_estimate: month.cost_estimate,
-			/* Only present when a credit row exists for this period. */
+			/* Omit these fields for usage from before credits were introduced. */
 			...(creditEntry !== undefined
 				? {
 						credits_allowance: creditEntry.allowance,

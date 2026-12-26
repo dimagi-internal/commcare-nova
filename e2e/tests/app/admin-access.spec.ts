@@ -26,7 +26,10 @@ for (const destination of ["detail", "dashboard"] as const) {
 				await expect(
 					page.getByRole("main").getByText(userEmail, { exact: true }),
 				).toBeVisible();
-				await page.getByRole("link", { name: "Admin", exact: true }).click();
+				await page
+					.getByRole("main")
+					.getByRole("link", { name: "Admin", exact: true })
+					.click();
 				await search.fill(viewerUserEmail);
 				await expect(
 					page.getByRole("row").filter({ hasText: viewerUserEmail }),
@@ -49,7 +52,9 @@ for (const destination of ["detail", "dashboard"] as const) {
 			const link =
 				destination === "detail"
 					? page.getByRole("row").filter({ hasText: viewerUserEmail })
-					: page.getByRole("link", { name: "Admin", exact: true });
+					: page
+							.getByRole("main")
+							.getByRole("link", { name: "Admin", exact: true });
 			const [render] = await Promise.all([
 				page.waitForResponse(
 					(response) =>

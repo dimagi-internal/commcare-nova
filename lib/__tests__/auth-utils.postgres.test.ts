@@ -98,6 +98,19 @@ it("checks the current role before providing page or API reads even without a la
 	expect(
 		(await (await adminApiQueries(request)).detail("actor"))?.credits.balance,
 	).toBe(MONTHLY_CREDIT_ALLOWANCE);
+	try {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(new Date(Date.now() + 40 * 86400_000));
+		expect(await queries.usage("actor")).toMatchObject([
+			{
+				period,
+				credits_allowance: MONTHLY_CREDIT_ALLOWANCE,
+				credits_consumed: 0,
+			},
+		]);
+	} finally {
+		vi.useRealTimers();
+	}
 	await role("user");
 	getSession.mockResolvedValue(cached("admin"));
 	signOut.mockRejectedValueOnce(new Error("could not sign out"));
