@@ -105,9 +105,11 @@ it("lets a strict MCP client discover the canonical issuer through the public ho
 			expect.any(String),
 		]),
 	});
-	expect(metadata?.introspection_endpoint_auth_methods_supported).not.toContain(
-		"none",
-	);
+	expect(metadata).not.toMatchObject({
+		introspection_endpoint_auth_methods_supported: expect.arrayContaining([
+			"none",
+		]),
+	});
 	expect(requested).toEqual([
 		MCP_RESOURCE_METADATA_URL,
 		`${AS_ORIGIN}/.well-known/oauth-authorization-server/api/auth`,
