@@ -4520,6 +4520,9 @@ export function dispatchLookupJsonWrite(
 				.execute();
 		if (dispatch === "expired")
 			await settleRemoteWritesIn(tx, writeIds, { kind: "settled" });
+		// Take the grant locks before the destination, then check expiry
+		// again once the destination and remote writes can no longer block.
+		if (dispatch === "sending") await authorize?.(tx);
 		return dispatch;
 	});
 }

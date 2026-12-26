@@ -54,6 +54,7 @@ import { createLookupTable, getLookupTable } from "@/lib/lookup/service";
 import { authorizeLookupWriteInTransaction } from "@/lib/lookup/writerTransaction";
 import { credentialWriteGrant } from "@/lib/mcp/credentialWriteGrant";
 import { handBackWhilePublishing } from "@/lib/publish/managedData";
+import { withHqConnection } from "../connectionGrant";
 import { destinationOwnerDigestInTransaction } from "../destinationRowOwners";
 import { DeploymentEndedError } from "../errors";
 import {
@@ -1019,6 +1020,113 @@ it("requires the live installation grant for a JSON lookup write to a protected 
 		{ writeIds: accepted.writeIds, answered: true },
 	);
 });
+
+it.each(["lookup destination", "lookup settings", "app settings"] as const)(
+	"rechecks expiry after waiting for the %s lock",
+	async (blocked) => {
+		const birth = await born();
+		const tableId = (await localTable("facilities")).id;
+		const clientId = "lookup-publisher";
+		const issuedAt = Math.floor(Date.now() / 1000) - 1;
+		const grant = {
+			kind: "oauth" as const,
+			clientId,
+			issuedAt,
+			expiresAt: issuedAt + 3600,
+			scopes: ["nova.read", "nova.write", "nova.hq.write"],
+		};
+		await sql`INSERT INTO auth_oauth_client(id,"clientId","redirectUris","createdAt","updatedAt")
+			VALUES (${clientId},${clientId},'[]'::jsonb,now(),now())`.execute(h.db());
+		await sql`INSERT INTO auth_oauth_consent(id,"clientId","userId",scopes,"createdAt","updatedAt")
+			VALUES ('publisher-consent',${clientId},${OWNER},${JSON.stringify(grant.scopes)}::jsonb,now(),now())`.execute(
+			h.db(),
+		);
+		const plan = await planned(birth, tableId, grant);
+		const { connectionDigest } = plan.authority;
+		const key = { projectId: PROJECT, ...TARGET, tableId };
+		const admission = await admitLookupJsonWrite(birth.scope, TARGET, {
+			...plan,
+			tableId,
+			expectedRevision: null,
+			entry: {
+				kind: "create-table",
+				tag: "facilities",
+				definitionDigest: createHash("sha256")
+					.update("facilities")
+					.digest("hex"),
+			},
+		});
+		if (admission.kind !== "admitted")
+			throw new Error("Expected an admitted write");
+		const { operationId, writeIds } = admission;
+		const authorize = async (
+			tx: Parameters<typeof authorizeAssignmentExport>[0],
+		) => {
+			await authorizeAssignmentExport(
+				tx,
+				birth.scope,
+				grant,
+				TARGET,
+				"publish",
+				connectionDigest,
+			);
+		};
+		const scope = withHqConnection(
+			{
+				...birth.scope,
+				requireOperation: credentialWriteGrant(
+					{ userId: OWNER, scopes: grant.scopes, authKind: "oauth", grant },
+					"upload_app_to_hq",
+					["nova.hq.write"],
+				),
+			},
+			TARGET,
+			connectionDigest,
+		);
+		await expect(
+			whileBlocked(
+				h,
+				(pg) =>
+					blocked === "lookup destination"
+						? pg.query(
+								"SELECT table_id FROM lookup_json_destinations WHERE table_id=$1 FOR UPDATE",
+								[tableId],
+							)
+						: pg.query(
+								"SELECT user_id FROM user_settings WHERE user_id=$1 FOR UPDATE",
+								[OWNER],
+							),
+				async () => {
+					if (blocked === "app settings") await scope.requireOperation?.();
+					else if (blocked === "lookup settings") await withAppTx(authorize);
+					else
+						await dispatchLookupJsonWrite(
+							key,
+							operationId,
+							writeIds,
+							authorize,
+						);
+				},
+				async () => {
+					// Move the synthetic token past expiry while the statement
+					// waits. Its account, scopes and consent are unchanged.
+					grant.expiresAt = issuedAt;
+				},
+			),
+		).rejects.toMatchObject(
+			blocked === "app settings"
+				? { name: "McpCredentialInactiveError" }
+				: { code: "not_found" },
+		);
+		await settleLookupJsonWrite(
+			key,
+			operationId,
+			{ kind: "not-applied" },
+			{ writeIds, answered: true },
+		);
+		expect(await openWrites()).toBe(0);
+	},
+);
 
 it("starts a JSON lookup write's holds again as it leaves, and settles one whose hold ended unsent", async () => {
 	const birth = await born();

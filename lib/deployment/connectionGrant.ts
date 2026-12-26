@@ -35,6 +35,9 @@ export function withHqConnection(
 					))
 				)
 					throw new HqConnectionChangedError();
+				// The settings row can be busy. A locked credential cannot
+				// be revoked here, but its expiry clock keeps running.
+				await scope.requireOperation?.(db, afterInstallationImport);
 			};
 			return tx ? check(tx) : withAppTx(check);
 		},

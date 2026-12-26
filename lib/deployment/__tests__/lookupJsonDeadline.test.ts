@@ -86,8 +86,7 @@ it("keeps a write unsent if the deadline passes during the final grant check", a
 		});
 		await vi.advanceTimersByTimeAsync(HQ_LOOKUP_JSON_WRITE_DEADLINE_MS + 1);
 		await expect(settled).resolves.toEqual({
-			kind: "not-applied",
-			error: { success: false, status: 503, cause: "timeout" },
+			kind: "deadline-before-send",
 		});
 		expect(createHqLookupTableJson).toHaveBeenCalledTimes(before);
 	} finally {

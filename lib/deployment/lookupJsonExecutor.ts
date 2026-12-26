@@ -28,10 +28,7 @@ import "server-only";
 
 import { randomUUID } from "node:crypto";
 import { HQ_LOOKUP_DETAIL_MAX_BYTES } from "@/lib/commcare/hq/bounds";
-import {
-	hqDeadlineReached,
-	withHqRequestDeadline,
-} from "@/lib/commcare/hq/deadline";
+import { withHqRequestDeadline } from "@/lib/commcare/hq/deadline";
 import type {
 	CommCareApiError,
 	CommCareCredentials,
@@ -118,6 +115,7 @@ type LookupJsonWriteResult<T> =
 	| HqLookupJsonWrite<T>
 	/** A local check stopped the operation before any mutation request. */
 	| { readonly kind: "not-sent"; readonly error: unknown }
+	| { readonly kind: "deadline-before-send" }
 	| { readonly kind: "rewrite-window-ended" };
 
 export interface LookupJsonHq {
@@ -1857,6 +1855,7 @@ async function runOperations(input: {
 		const writeIds = admission.writeIds;
 		if (
 			outcome.kind === "rewrite-window-ended" ||
+			outcome.kind === "deadline-before-send" ||
 			outcome.kind === "not-sent"
 		) {
 			await journal.settle(
@@ -1867,7 +1866,12 @@ async function runOperations(input: {
 			if (outcome.kind === "not-sent") throw outcome.error;
 			return {
 				kind: "stopped",
-				stop: { kind: "rewrite-window" },
+				stop: {
+					kind:
+						outcome.kind === "deadline-before-send"
+							? "checkpoint"
+							: "rewrite-window",
+				},
 				writes,
 				remoteTableId,
 			};
@@ -2571,23 +2575,10 @@ export function hqLookupJsonPort(
 				}
 				if (writeBefore !== undefined && Date.now() >= writeBefore)
 					return { kind: "rewrite-window-ended" };
-				// The final grant can wait on a database lock past the
-				// deadline. Before send, we still know the write never left.
-				if (
-					access === "confirmed" &&
-					(signal.aborted || Date.now() >= deadline)
-				)
-					return {
-						kind: "not-applied",
-						error: {
-							success: false,
-							status: 503,
-							cause:
-								signal.aborted && !hqDeadlineReached(signal)
-									? "network"
-									: "timeout",
-						},
-					};
+				// The permission read or the final grant can outlast the wave.
+				// No mutation left, so the next wave can resume from this one.
+				if (access !== "denied" && (signal.aborted || Date.now() >= deadline))
+					return { kind: "deadline-before-send" };
 				return access === "confirmed"
 					? send(signal)
 					: {

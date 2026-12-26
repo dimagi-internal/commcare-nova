@@ -3285,6 +3285,18 @@ export async function publishAppToHq(
 				);
 			}
 
+			// A successful import need not send media at all. The grant can
+			// end while HQ accepts the app or confirms files already there.
+			// Only the caller's own receipt survives a lost Nova grant.
+			if (landedRecord !== null) {
+				try {
+					await input.scope.requireOperation?.();
+				} catch (error) {
+					if (!(error instanceof DeploymentCredentialInactiveError))
+						throw error;
+					landedRecord = null;
+				}
+			}
 			return {
 				landed: true,
 				refusal: null,

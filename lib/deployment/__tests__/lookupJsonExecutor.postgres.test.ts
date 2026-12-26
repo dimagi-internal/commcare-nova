@@ -1312,7 +1312,7 @@ describe("a table published through CommCare HQ's JSON resources", () => {
 		}
 	});
 
-	it("closes the journal as answered if the wave ends after the HQ permission read but before dispatching the mutation", async () => {
+	it("checkpoints with no write when the wave ends between permission and mutation, then resumes", async () => {
 		const { key, hq } = await setup();
 		const journal = journalFor(key);
 		const cancel = new AbortController();
@@ -1343,12 +1343,14 @@ describe("a table published through CommCare HQ's JSON resources", () => {
 				},
 			);
 			const target: LookupJsonHq = hq;
+			const createTable = target.createTable;
 			target.createTable = port.createTable;
 			const settled = vi.spyOn(journal, "settle");
 			try {
 				await expect(publish(hq, journal, rows("a"))).resolves.toMatchObject({
 					kind: "stopped",
-					stop: { kind: "refused", error: { status: 503 } },
+					stop: { kind: "checkpoint" },
+					writes: 0,
 				});
 				expect(cancel.signal.aborted).toBe(true);
 				expect(
@@ -1364,10 +1366,16 @@ describe("a table published through CommCare HQ's JSON resources", () => {
 				);
 			} finally {
 				settled.mockRestore();
+				target.createTable = createTable;
 			}
 			expect(await journalStates()).toEqual(["create-table:not-applied"]);
 			expect((await journal.read()).open).toBeNull();
 		});
+		await expect(publish(hq, journal, rows("a"))).resolves.toMatchObject({
+			kind: "published",
+			writes: 3,
+		});
+		expect(hq.sent).toEqual(["POST table", "PUT table", "POST row"]);
 	});
 
 	it("creates a table tagged types with its exact values, and a second publish from another app writes nothing", async () => {

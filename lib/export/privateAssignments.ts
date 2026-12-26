@@ -47,10 +47,8 @@ export async function authorizeAssignmentExport(
 		"edit",
 	);
 	if (app.projectId !== scope.projectId) return dataAccessLost();
-	const key = await lockProjectDataGrant(tx, scope.actorUserId, grant, [
-		...NOVA_MCP_FLOOR_SCOPES,
-		assignmentOperationScope(purpose),
-	]);
+	const scopes = [...NOVA_MCP_FLOOR_SCOPES, assignmentOperationScope(purpose)];
+	const key = await lockProjectDataGrant(tx, scope.actorUserId, grant, scopes);
 	const settings = await lockedHqTarget(
 		tx,
 		scope.actorUserId,
@@ -58,6 +56,10 @@ export async function authorizeAssignmentExport(
 		connectionDigest ?? null,
 	);
 	if (!settings) return dataAccessLost();
+	// Keep the credential-first lock order. A publish may send as soon
+	// as this check returns, and expiry can pass waiting for HQ settings.
+	if (purpose === "publish")
+		await lockProjectDataGrant(tx, scope.actorUserId, grant, scopes);
 	// The app resolver holds the membership gate and its row. A removed
 	// and subsequently re-granted membership cannot redeem the old plan.
 	const member =
