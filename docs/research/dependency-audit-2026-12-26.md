@@ -50,8 +50,11 @@ uses the existing
 [setup-java cache](https://github.com/actions/setup-java/blob/v6/README.md#caching-packages-dependencies).
 This removes the v5 action without accepting new terms or adding a second version source.
 
-The local check executed the install step, then the companion's debug unit tests and debug assembly with
-JDK 17 and Android SDK 36. The separate hosted emulator workflow remains manual.
+Gradle 8.14.4 reported three uses of
+[deprecated generated setters](https://docs.gradle.org/8.14.4/userguide/upgrading_version_8.html#groovy_space_assignment_syntax).
+Both Android namespaces and the companion's `buildConfig` flag now use explicit assignment.
+The local check executed the install step, then the companion's debug unit tests and both debug
+assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow remains manual.
 
 ## Runtime and observability
 
