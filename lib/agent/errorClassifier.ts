@@ -1,16 +1,16 @@
-import { AgentModelStepError } from "./modelStepError";
 /**
  * Error classifier — inspects errors from the AI SDK / API calls and returns
  * a structured classification with a human-readable message safe for display.
  */
 
-import { APICallError } from "ai";
+import { APICallError, StreamProviderError } from "ai";
 import { ThreadAttachmentUnavailableError } from "@/lib/chat/attachmentErrors";
 import {
 	AppProjectChangedError,
 	CommitReauthError,
 	RunHolderLostError,
 } from "@/lib/db/commitGuard";
+import { modelFailureCause } from "./modelStepError";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -35,6 +35,8 @@ export interface ClassifiedError {
 	type: ErrorType;
 	message: string; // human-readable, safe for display
 	recoverable: boolean;
+	/** Internal retry advice, separate from whether the run is continuing. */
+	providerRetryable?: boolean;
 	raw?: string; // original error message for logging
 }
 
@@ -68,82 +70,52 @@ export const MESSAGES: Record<ErrorType, string> = {
 
 // ── Classifier ─────────────────────────────────────────────────────────
 
-/**
- * Map an HTTP status from a failed model call to its user-facing bucket.
- * `body` is whatever error text is available for the "overloaded" sniff —
- * the response body on `APICallError`.
- */
-function classifyByStatus(
-	status: number | undefined,
-	raw: string,
-	body: string | undefined,
+/** An error before the provider hands off the stream is an APICallError.
+ * Later error events carry the same signals on StreamProviderError. Inspect
+ * only the classification fields and keep request and response bodies out
+ * of the diagnostic message. */
+function classifyProviderError(
+	error: APICallError | StreamProviderError,
 ): ClassifiedError {
-	// A pre-stream `invalid_prompt` is a 400 whose body carries the code; it
-	// must not fall into the 400 → `model_error` arm below.
-	if (body !== undefined && isPromptFlaggedText(body)) {
-		return {
-			type: "prompt_flagged",
-			message: MESSAGES.prompt_flagged,
-			recoverable: false,
-			raw,
-		};
+	const status = error.statusCode;
+	const hasCode = (code: string) =>
+		StreamProviderError.isInstance(error)
+			? error.code === code || error.type === code
+			: error.responseBody?.includes(`"${code}"`) === true;
+	const details = APICallError.isInstance(error)
+		? (error.responseBody ?? error.message)
+		: error.message;
+	const quotaExceeded = hasCode("insufficient_quota");
+	let type: ErrorType;
+	if (hasCode(PROMPT_FLAGGED_CODE) || isPromptFlaggedText(details)) {
+		type = "prompt_flagged";
+	} else if (status === 401 || status === 403) {
+		type = "api_auth";
+	} else if (
+		status === 429 ||
+		quotaExceeded ||
+		hasCode("rate_limit_exceeded")
+	) {
+		type = "api_rate_limit";
+	} else if (status === 408 || status === 504 || hasCode("timeout")) {
+		type = "api_timeout";
+	} else if (status === 400) {
+		type = "model_error";
+	} else if (
+		hasCode("server_is_overloaded") ||
+		hasCode("overloaded_error") ||
+		details.toLowerCase().includes("overloaded")
+	) {
+		type = "api_overloaded";
+	} else {
+		type = "api_server";
 	}
-	if (status === 401 || status === 403) {
-		return {
-			type: "api_auth",
-			message: MESSAGES.api_auth,
-			recoverable: false,
-			raw,
-		};
-	}
-	if (status === 429) {
-		return {
-			type: "api_rate_limit",
-			message: MESSAGES.api_rate_limit,
-			recoverable: false,
-			raw,
-		};
-	}
-	if (status === 408) {
-		return {
-			type: "api_timeout",
-			message: MESSAGES.api_timeout,
-			recoverable: false,
-			raw,
-		};
-	}
-	// 400-level errors with "input" in message are usually malformed requests (model_error)
-	if (status === 400) {
-		return {
-			type: "model_error",
-			message: MESSAGES.model_error,
-			recoverable: false,
-			raw,
-		};
-	}
-	// 5xx server errors
-	if (status && status >= 500) {
-		if (body?.toLowerCase().includes("overloaded")) {
-			return {
-				type: "api_overloaded",
-				message: MESSAGES.api_overloaded,
-				recoverable: false,
-				raw,
-			};
-		}
-		return {
-			type: "api_server",
-			message: MESSAGES.api_server,
-			recoverable: false,
-			raw,
-		};
-	}
-	// Fallback for other API errors
 	return {
-		type: "api_server",
-		message: MESSAGES.api_server,
+		type,
+		message: MESSAGES[type],
 		recoverable: false,
-		raw,
+		providerRetryable: error.isRetryable && !quotaExceeded,
+		raw: error.message,
 	};
 }
 
@@ -168,19 +140,8 @@ function isPromptFlaggedText(text: string): boolean {
 	);
 }
 
-/**
- * The loggable rendering of whatever was thrown or forwarded. An `Error`
- * contributes its message. Anything else is serialized whole: once a
- * response has begun streaming the SDK can no longer throw, so the OpenAI
- * provider forwards the stream's `error` event (`{ type: "error",
- * sequence_number, error: { type, code, message, param } }`) or its
- * `response.failed` event as the VALUE of a terminal `{ type: "error" }`
- * chunk, and the chat route hands that plain object here unchanged. Coercing
- * it with `String()` rendered `[object Object]` in the log and hid the
- * provider's `code` / `message` entirely; serializing it keeps them, and
- * also lets the token sniffs below read a mid-stream record the same way they
- * read an `Error` whose message is the provider's JSON body.
- */
+/** Keep codes and messages from untyped error records. Typed SDK errors
+ * use the provider-specific path above and never serialize their payloads. */
 function rawErrorText(error: unknown): string {
 	if (error instanceof Error) return error.message;
 	if (typeof error === "object" && error !== null) {
@@ -194,10 +155,10 @@ function rawErrorText(error: unknown): string {
 	return String(error);
 }
 
-export function classifyError(error: unknown): ClassifiedError {
-	// This wrapper owns accounting, not failure semantics. Preserve the SDK
-	// cause so provider status and native transport errors retain their category.
-	if (error instanceof AgentModelStepError) return classifyError(error.cause);
+export function classifyError(failure: unknown): ClassifiedError {
+	const error = modelFailureCause(failure);
+	if (APICallError.isInstance(error) || StreamProviderError.isInstance(error))
+		return classifyProviderError(error);
 	if (error instanceof ThreadAttachmentUnavailableError)
 		return {
 			type: "attachment_unavailable",
@@ -239,11 +200,6 @@ export function classifyError(error: unknown): ClassifiedError {
 		};
 	}
 
-	// AI SDK APICallError — has statusCode and responseBody
-	if (APICallError.isInstance(error)) {
-		return classifyByStatus(error.statusCode, raw, error.responseBody);
-	}
-
 	// Network / fetch errors
 	if (error instanceof TypeError && raw.includes("fetch")) {
 		return {
@@ -264,9 +220,7 @@ export function classifyError(error: unknown): ClassifiedError {
 		};
 	}
 
-	// Message-pattern matching for errors that don't use APICallError. `raw`
-	// is the serialized record for a forwarded mid-stream event, so every
-	// sniff below reads its `type` / `code` / `message` fields too.
+	// Some integrations still forward plain error records or message strings.
 	const lowerMsg = raw.toLowerCase();
 	if (isPromptFlaggedText(raw)) {
 		return {
@@ -300,22 +254,6 @@ export function classifyError(error: unknown): ClassifiedError {
 			raw,
 		};
 	}
-	// Provider 5xx server errors surface here — not in the `APICallError`
-	// block above — when they arrive *mid-stream*. Once the response has begun
-	// streaming, the SDK can no longer attach a `statusCode`, so the failure
-	// reaches us as a plain `Error` whose message is the provider's JSON error
-	// body. We match OpenAI's 5xx type token
-	// (`{"type":"server_error","message":"The server had an error …"}`) with
-	// its bare message phrase as a fallback, plus the generic
-	// "internal server error" phrase any intermediary can emit — and bucket
-	// it as `api_server`: a transient upstream failure the user can retry,
-	// not a Nova-internal defect. Without this branch the error falls to the
-	// `internal` bucket below, which tells the user "Something went wrong
-	// during generation." — implying our bug when the fault is upstream and
-	// retriable. The bucket is load-bearing beyond the message: the SDK's
-	// `maxRetries` covers request *establishment* only, so a mid-stream
-	// failure reaches the chat route's turn-level re-run (`turnRetry.ts`),
-	// which keys on exactly these transient types.
 	if (
 		lowerMsg.includes("server_error") ||
 		lowerMsg.includes("the server had an error") ||

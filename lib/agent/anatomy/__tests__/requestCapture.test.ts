@@ -33,7 +33,7 @@ describe("model request capture", () => {
 				);
 				const result = streamText({
 					model: provider("gpt-5.6-luna"),
-					system: "Build a useful CommCare app.",
+					instructions: "Build a useful CommCare app.",
 					prompt: "Keep the client's visit history.",
 					tools: {
 						inspect: tool({

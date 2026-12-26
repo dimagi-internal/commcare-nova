@@ -3605,7 +3605,7 @@ export async function POST(req: Request) {
 								recoverable: true,
 							},
 							"route:turn-retry",
-							{ runContinues: true },
+							{ runContinues: true, originalError: pendingError },
 						);
 						await new Promise((r) =>
 							setTimeout(r, turnRetryDelayMs(turnRetries)),

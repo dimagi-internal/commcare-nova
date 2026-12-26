@@ -3,6 +3,7 @@ import {
 	type IncomingMessage,
 	type ServerResponse,
 } from "node:http";
+import { type LanguageModel, wrapLanguageModel } from "ai";
 import { createModelCallTransport, createNovaOpenAI } from "../openaiProvider";
 
 /** The real provider and SDK speak Responses to a loopback HTTP server. Only
@@ -128,4 +129,47 @@ export function respondWithObject(
 		},
 	});
 	response.end();
+}
+
+/** An immediate error can be thrown while OpenAI is still opening the
+ * request. Wait for the real provider to hand off the accepted stream so
+ * the error reaches the SDK before the first output, without a timer. */
+export function withAcceptedStreamFailure<T>(
+	modelId: string,
+	onRetry: (response: ServerResponse) => void,
+	run: (model: LanguageModel) => Promise<T>,
+): Promise<T> {
+	let first: ServerResponse | undefined;
+	return withResponsesPeer(
+		(request, response) => {
+			request.resume();
+			if (first) return onRetry(response);
+			first = response;
+			response.writeHead(200, {
+				"content-type": "text/event-stream",
+				"retry-after-ms": "0",
+			});
+			response.write(
+				'data: {"type":"response.in_progress","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
+			);
+		},
+		(provider) =>
+			run(
+				wrapLanguageModel({
+					model: provider(modelId),
+					middleware: {
+						specificationVersion: "v4",
+						async wrapStream({ doStream }) {
+							const result = await doStream();
+							if (first && !first.writableEnded) {
+								first.end(
+									'data: {"type":"response.failed","sequence_number":2,"response":{"error":{"code":"server_is_overloaded","message":"Please try again."}}}\n\n',
+								);
+							}
+							return result;
+						},
+					},
+				}),
+			),
+	);
 }

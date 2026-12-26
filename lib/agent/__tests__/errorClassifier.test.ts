@@ -6,13 +6,8 @@ import {
 } from "@/lib/db/commitGuard";
 import { classifyError } from "../errorClassifier";
 
-// `classifyError` maps raw thrown values to a stable, user-safe bucket. The
-// cases that matter most are the ones the type alone can't tell apart: an
-// provider 5xx that arrives *mid-stream* is a plain `Error` carrying the
-// provider's JSON error body, not an `APICallError` with a `statusCode`, so it
-// must be recognized by message shape. These tests pin that recognition so a
-// future branch reorder can't silently drop a transient upstream failure back
-// into the scary `internal` bucket.
+// Loopback provider tests exercise SDK errors and retry wrappers. Keep plain
+// messages and records here for callers without a typed provider failure.
 describe("classifyError", () => {
 	it.each([
 		[401, "api_auth"],
@@ -138,12 +133,7 @@ describe("classifyError", () => {
 		).toBe("internal");
 	});
 
-	// Once a response has begun streaming the SDK cannot throw, so the OpenAI
-	// provider forwards the stream's `error` event as the VALUE of a terminal
-	// `{ type: "error" }` chunk and the chat route hands that plain object to
-	// the classifier unchanged. These are the exact shapes observed in
-	// production; `String(object)` used to render every one of them as
-	// `[object Object]` and bucket it as `internal`.
+	// An untyped event can still carry its only useful signal in a nested code.
 	describe("mid-stream provider events forwarded as plain objects", () => {
 		const invalidPromptEvent = {
 			type: "error",

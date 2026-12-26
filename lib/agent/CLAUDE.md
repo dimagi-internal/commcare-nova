@@ -272,6 +272,16 @@ mode. All calls stream; do not restore a blocking response path. A stream ending
 a provider completion signal is `interrupted`: it cannot complete an authoring
 step or supply a structured result, even when its partial text is valid JSON.
 
+Request failures and retryable stream failures before the first output share
+one SDK retry budget per step. Ordinary edits have four retries. Standalone
+structured calls use the SDK default of two. Durable architect, peer and
+translator steps have zero because their ledger owns each provider attempt.
+Leave `streamRetries` unset. Once reasoning, text or tool output starts,
+only the ordinary edit route may restart a turn from current private work.
+For SDK failures, `modelFailureCause` selects the final attempt for both
+classification and diagnostics. Keep provider payloads out of conversation
+events and inspect request IDs only on HTTP errors.
+
 Stable instructions and definitions precede changing app state. Ordinary edit
 turns place a request-local cache boundary before the volatile app snapshot;
 durable architect and peer histories preserve their growing prefix. Peer review

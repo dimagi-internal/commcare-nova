@@ -8,8 +8,14 @@ import { log } from "@/lib/logger";
 import { MODEL_ROLES, reasoningProviderOptions } from "@/lib/models";
 import { classifyError } from "../errorClassifier";
 import { runStructuredWith } from "../modelRunContext";
+import { modelFailureDiagnostics } from "../modelStepError";
 import { streamObjectWith } from "../subGeneration";
-import { respondWithObject, withResponsesPeer } from "./responsesPeer";
+import { shouldRetryTurn } from "../turnRetry";
+import {
+	respondWithObject,
+	withAcceptedStreamFailure,
+	withResponsesPeer,
+} from "./responsesPeer";
 
 // The SDK and provider run unchanged. Socket ownership, final results and
 // rejection are the evidence; SDK-internal inert promise allocations are not
@@ -385,43 +391,113 @@ it("finishes an enabled local diagnostic write before returning malformed output
 	}
 });
 
+it("retries a temporary stream error before output and meters the completed extraction once", async () => {
+	let retries = 0;
+	const tracked: unknown[] = [];
+	const result = await withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			retries++;
+			respondWithObject(response, '{"answer":"yes","note":null}');
+		},
+		(model) =>
+			runStructuredWith(model, args, (usage) => {
+				tracked.push(usage);
+			}),
+	);
+	expect(retries).toBe(1);
+	expect(result.object).toEqual({ answer: "yes" });
+	expect(tracked).toEqual([
+		expect.objectContaining({ inputTokens: 11, outputTokens: 7 }),
+	]);
+});
+
+it("shares the retry budget with HTTP errors and reports the final attempt", async () => {
+	let retries = 0;
+	const failure = await withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			retries++;
+			response.writeHead(429, {
+				"content-type": "application/json",
+				"retry-after-ms": "0",
+				"x-request-id": `retry-${retries}`,
+			});
+			response.end('{"error":{"message":"Not available."}}');
+		},
+		(model) => runStructuredWith(model, args, () => {}),
+	).then(
+		() => {
+			throw new Error("Exhausted retries produced a result");
+		},
+		(error: unknown) => error,
+	);
+	expect(retries).toBe(2);
+	expect(modelFailureDiagnostics(failure)).toEqual({
+		providerStatus: 429,
+		providerRequestId: "retry-2",
+	});
+	expect(classifyError(failure).type).toBe("api_rate_limit");
+});
+
 it.each([
-	[
-		"invalid_prompt",
-		"Invalid prompt was flagged as potentially violating usage policy",
-		"prompt_flagged",
-	],
-	[
-		"server_error",
-		"The server had an error processing the request",
-		"api_server",
-	],
+	["invalid_prompt", "error", "prompt_flagged", true],
+	["server_error", "error", "api_server", true],
+	["rate_limit_exceeded", "response.failed", "api_rate_limit", true],
+	["insufficient_quota", "response.failed", "api_rate_limit", false],
 ] as const)(
-	"preserves the native mid-stream %s event for classification",
-	async (code, message, expected) => {
-		await withResponsesPeer(
+	"classifies %s after partial output without repeating the request and keeps any reported usage",
+	async (code, type, expected, retryTurn) => {
+		let requests = 0;
+		const tracked: unknown[] = [];
+		const failure = await withResponsesPeer(
 			(request, response) => {
 				request.resume();
+				requests++;
 				writePartial(response);
-				response.end(
-					`data: ${JSON.stringify({ type: "error", sequence_number: 1, error: { type: code === "server_error" ? "server_error" : "invalid_request_error", code, message, param: null } })}\n\n`,
-				);
+				const error = { code, message: "Please try again." };
+				const event =
+					type === "error"
+						? {
+								type,
+								sequence_number: 4,
+								error: {
+									...error,
+									type:
+										code === "server_error"
+											? "server_error"
+											: "invalid_request_error",
+								},
+							}
+						: {
+								type,
+								sequence_number: 4,
+								response: {
+									error,
+									usage: { input_tokens: 8, output_tokens: 2 },
+								},
+							};
+				response.end(`data: ${JSON.stringify(event)}\n\n`);
 			},
-			async (provider) => {
-				const outcome = await runStructuredWith(
-					provider(MODEL),
-					args,
-					() => {},
-				).then(
-					() => ({ ok: true as const }),
-					(error: unknown) => ({ ok: false as const, error }),
-				);
-				expect(outcome.ok).toBe(false);
-				if (outcome.ok)
-					throw new Error("Provider error unexpectedly produced an object");
-				expect(classifyError(outcome.error).type).toBe(expected);
+			(provider) =>
+				runStructuredWith(provider(MODEL), args, (usage) => {
+					tracked.push(usage);
+				}),
+		).then(
+			() => {
+				throw new Error("Provider error unexpectedly produced an object");
 			},
+			(error: unknown) => error,
 		);
+		expect(requests).toBe(1);
+		expect(tracked).toEqual(
+			type === "response.failed"
+				? [expect.objectContaining({ inputTokens: 8, outputTokens: 2 })]
+				: [],
+		);
+		const classified = classifyError(failure);
+		expect(classified.type).toBe(expected);
+		expect(shouldRetryTurn(classified, 0)).toBe(retryTurn);
 	},
 );
 

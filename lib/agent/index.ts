@@ -27,7 +27,7 @@ export { resolveAttachments } from "./resolveAttachments";
 // solutionsArchitect — the one ToolLoopAgent factory.
 export { createSolutionsArchitect } from "./solutionsArchitect";
 
-// turnRetry — the chat route's transient mid-stream failure re-run policy.
+// turnRetry — bounded edit recovery after the SDK returns a failure.
 export {
 	shouldRetryTurn,
 	TURN_RETRY_MESSAGE,

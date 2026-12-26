@@ -50,11 +50,10 @@ export const SOLUTIONS_ARCHITECT_MAX_STEPS = 80;
 export const EDIT_TURN_LIMIT_MESSAGE =
 	"This editing turn reached its limit before I could finish. Saved checkpoints are safe and pending changes are preserved. I can continue from here.";
 
-/** Provider 5xx / 429 at request establishment retries with the SDK's
- * exponential backoff — 5 attempts (~30s of patience) instead of the
- * default 3, so a brief provider outage rides through rather than failing +
- * refunding the run. Mid-stream failures are past the SDK's retry layer; the
- * chat route's turn-level re-run (`lib/agent/turnRetry`) owns those. */
+/** Each edit step gets up to five attempts across request failures and
+ * retryable stream errors before output. Keep streamRetries unset so the
+ * SDK never replays a step once text, reasoning or a tool has started.
+ * The chat route owns bounded turn recovery from the current private work. */
 export const SOLUTIONS_ARCHITECT_MAX_RETRIES = 4;
 
 /** Journey continuation must not depend on rediscovery after compaction. This

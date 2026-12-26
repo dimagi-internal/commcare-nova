@@ -3,7 +3,11 @@ import { MODEL_ROLES } from "@/lib/models";
 import { classifyError } from "../errorClassifier";
 import { productionModelStep } from "../modelStep";
 import { modelFailureDiagnostics } from "../modelStepError";
-import { respondWithObject, withResponsesPeer } from "./responsesPeer";
+import {
+	respondWithObject,
+	withAcceptedStreamFailure,
+	withResponsesPeer,
+} from "./responsesPeer";
 
 it.each([false, true])(
 	"requires a provider completion signal (interrupted: %s)",
@@ -90,3 +94,34 @@ it.each([401, 429, 503])(
 		);
 	},
 );
+
+it("reports an accepted stream failure without repeating a durable step", async () => {
+	let retries = 0;
+	await withAcceptedStreamFailure(
+		MODEL_ROLES.architect.modelId,
+		(response) => {
+			retries++;
+			respondWithObject(response, "Unexpected second attempt.");
+		},
+		async (model) => {
+			const step = productionModelStep(model, "medium", "local-test");
+			const failure = await step({
+				system: "Design the app.",
+				messages: [{ role: "user", content: "Build a survey." }],
+				tools: {},
+				signal: new AbortController().signal,
+			}).then(
+				() => {
+					throw new Error("A failed response completed the step");
+				},
+				(error: unknown) => error,
+			);
+			expect(modelFailureDiagnostics(failure)).toEqual({ providerStatus: 503 });
+			expect(classifyError(failure)).toMatchObject({
+				type: "api_overloaded",
+				raw: "Please try again.",
+			});
+		},
+	);
+	expect(retries).toBe(0);
+});
