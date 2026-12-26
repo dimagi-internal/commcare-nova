@@ -254,9 +254,9 @@ it("stops serving the target's session and Project permissions on demotion while
 	expect(restored.status).toBe(200);
 });
 
-it("refuses consent opened before demotion, without renewing a token-only session, and still signs out", async () => {
-	const cookie = await impersonate();
-	const redirectUri = "http://localhost:3118/callback";
+const redirectUri = "http://localhost:3118/callback";
+
+async function authorizationUrl() {
 	const client = await auth.api.registerOAuthClient({
 		body: {
 			client_name: "Local client",
@@ -275,6 +275,45 @@ it("refuses consent opened before demotion, without renewing a token-only sessio
 		code_challenge: "a".repeat(43),
 		code_challenge_method: "S256",
 	}).toString();
+	return url;
+}
+
+it("processes an OAuth start as signed out when the ordinary session has been revoked", async () => {
+	const { cookie, id } = await ordinarySession();
+	const url = await authorizationUrl();
+	await db.pool().query("DELETE FROM auth_session WHERE id = $1", [id]);
+	const headers = { cookie, accept: "text/html", origin };
+	const login = await GET(new Request(url, { headers }));
+	await login.body?.cancel();
+	expect(login.status).toBe(302);
+	const signIn = new URL(login.headers.get("location") ?? "", origin);
+	expect(signIn.origin).toBe(origin);
+	expect(signIn.pathname).toBe("/");
+	expect(signIn.searchParams.get("client_id")).toBe(
+		url.searchParams.get("client_id"),
+	);
+	expect(signIn.searchParams.has("error")).toBe(false);
+
+	const body = url.searchParams;
+	body.set("prompt", "none");
+	const request = new Request(new URL(url.pathname, origin), {
+		method: "POST",
+		headers,
+		body,
+	});
+	const silent = await POST(request);
+	await silent.body?.cancel();
+	expect(silent.status).toBe(302);
+	const refused = new URL(silent.headers.get("location") ?? "", origin);
+	expect(refused.origin + refused.pathname).toBe(redirectUri);
+	expect(refused.searchParams.get("state")).toBe("state");
+	expect(refused.searchParams.get("error")).toBe("login_required");
+	expect(refused.searchParams.has("code")).toBe(false);
+});
+
+it("refuses consent opened before demotion, without renewing a token-only session, and still signs out", async () => {
+	const cookie = await impersonate();
+	const url = await authorizationUrl();
 	const authorize = await GET(new Request(url, { headers: { cookie } }));
 	await authorize.body?.cancel();
 	const consent = new URL(authorize.headers.get("location") ?? "", origin);
@@ -290,6 +329,9 @@ it("refuses consent opened before demotion, without renewing a token-only sessio
 	const declineUrl = new URL((declined.body as { url: string }).url);
 	expect(declineUrl.searchParams.get("error")).toBe("access_denied");
 	await demote();
+	const denied = await GET(new Request(url, { headers: { cookie } }));
+	await denied.body?.cancel();
+	expect(denied.status).toBe(401);
 	// The short-lived session is eligible for refresh without its cache or
 	// don't-remember cookie. A denied request must leave the row untouched.
 	const sessions = async () =>

@@ -72,6 +72,18 @@ export const sessionGuard = (db: Kysely<AuthDatabase>): BetterAuthPlugin => ({
 		// The switch-back flow needs the impersonation cookie. Keep it in
 		// place even when the acting admin has lost access to the target.
 		const acting = session.session.impersonatedBy != null;
+		// Both forms of the OAuth authorization endpoint can start signed
+		// out. Leave client and redirect validation, sign-in and prompt=none
+		// to the provider. Consent and all mutations still require a live row.
+		if (
+			!acting &&
+			pathname === "/api/auth/oauth2/authorize" &&
+			(request.method === "GET" || request.method === "POST")
+		) {
+			const headers = new Headers(request.headers);
+			headers.delete("cookie");
+			return { request: new Request(request, { headers }) };
+		}
 		if (
 			!acting &&
 			request.method === "GET" &&
