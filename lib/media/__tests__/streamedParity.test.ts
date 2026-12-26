@@ -13,7 +13,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ASSET_SIZE_CAPS_BYTES } from "@/lib/domain/multimedia";
 import { BodyReadError, blockBytes, bufferBytes } from "../randomAccess";
 import {
@@ -65,6 +65,29 @@ describe("the gate over a file read by position", () => {
 				await validateSniffedMediaBody({ body, contentHash: sha256(bytes) }),
 			).toEqual(inMemory);
 		}
+	});
+
+	it("refuses MP3 in an M4A audio track even when its sample entry is mp4a", async () => {
+		const bytes = readFileSync(join(FIXTURES, "tone.m4a"));
+		// Change only the audio decoder's object type in this fixture's esds
+		// box. The sample entry and brand still look like an AAC recording.
+		const esds = bytes.indexOf("esds");
+		expect(esds).toBeGreaterThan(0);
+		const objectType = esds + 21;
+		expect(bytes.readUInt16BE(objectType)).toBe(0x4015);
+		bytes[objectType] = 0x6b; // MPEG-1 audio, stream type 5
+
+		const inMemory = await validateSniffedMediaBytes(bytes);
+		expect(inMemory).toMatchObject({
+			ok: false,
+			sniffedMime: "audio/mp4",
+			reason: "codec-not-accepted",
+			message: expect.stringContaining("MPEG-1 layer 3"),
+		});
+		const { body } = rangedBody(bytes, 61);
+		expect(
+			await validateSniffedMediaBody({ body, contentHash: sha256(bytes) }),
+		).toEqual(inMemory);
 	});
 
 	it("judges a file of one byte and of none as it judges them in memory", async () => {
@@ -159,6 +182,65 @@ describe("the gate over a file read by position", () => {
 				contentHash: sha256(sound),
 			}),
 		).rejects.toBeInstanceOf(BodyReadError);
+	});
+
+	it("stops a timed-out container read before it asks for another block", async () => {
+		const bytes = readFileSync(join(FIXTURES, "tone.mp3"));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let tailRequests = 0;
+		// The sniff reads the head. The parser checks the trailer in one
+		// peek that spans several blocks. Hold its first network request.
+		const source = blockBytes({
+			size: bytes.length,
+			blockBytes: 61,
+			blocksKept: 8,
+			async range(start, length) {
+				if (start > 4400) {
+					tailRequests++;
+					started.resolve();
+					await release.promise;
+				}
+				return bytes.subarray(start, start + length);
+			},
+		});
+		let pendingRead: Promise<Uint8Array> | undefined;
+		const body: MediaBody = {
+			source: {
+				size: bytes.length,
+				read(at, length, signal) {
+					const read = source.read(at, length, signal);
+					if (at > 4400) pendingRead = read;
+					return read;
+				},
+			},
+			withWhole: (use) => use(bytes),
+			parseTimeoutMs: 1000,
+		};
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const verdict = validateSniffedMediaBody({
+			body,
+			contentHash: sha256(bytes),
+		});
+		try {
+			await Promise.race([started.promise, verdict]);
+			if (!pendingRead)
+				throw new Error("The fixture did not reach the trailer");
+			await vi.advanceTimersByTimeAsync(body.parseTimeoutMs);
+			const result = await verdict;
+			release.resolve();
+			await expect(pendingRead).rejects.toMatchObject({ name: "AbortError" });
+			expect(tailRequests).toBe(1);
+			expect(result).toMatchObject({
+				ok: false,
+				reason: "media-parse-failed",
+				message: expect.stringContaining("took longer"),
+			});
+		} finally {
+			release.resolve();
+			vi.useRealTimers();
+			await verdict;
+		}
 	});
 
 	it("refuses a picture larger than the body holds whole, by its size", async () => {

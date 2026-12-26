@@ -1,9 +1,8 @@
 /**
- * The AMR header reader. music-metadata has no AMR parser, so Nova reads the
- * storage format's magic (RFC 4867 §5) itself: `#!AMR\n` (narrowband) or
+ * music-metadata also reads multichannel AMR. Nova accepts only the two
+ * single-channel storage headers (RFC 4867 §5), `#!AMR\n` (narrowband) or
  * `#!AMR-WB\n` (wideband), each followed by at least one byte of frames.
- * Android's documented decoders take both; the multichannel spellings are
- * refused.
+ * Neither header supplies a duration.
  */
 
 export type AmrReading =

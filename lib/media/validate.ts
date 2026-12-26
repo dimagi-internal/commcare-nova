@@ -18,8 +18,8 @@
  *      none
  *   4. Body checks, dispatched on the sniffed MIME: image (sharp, or
  *      Nova's own readers for BMP and ICO, `bmp.ts` and `ico.ts`) and
- *      audio/video (music-metadata, plus Nova's own readers where it
- *      cannot tell a variant: `mp4.ts`, `wav.ts`, `amr.ts`, `midi.ts`, and
+ *      audio/video (music-metadata, plus Nova's own format checks in
+ *      `mp4.ts`, `wav.ts`, `amr.ts`, `midi.ts`, and
  *      `webm.ts` for a VP9 profile), each naming the variant the bytes are
  *      (`lib/domain/multimedia.ts::MEDIA_FORMATS`) or refusing bytes no
  *      CommCare platform plays. pdf/docx/xlsx are
@@ -811,10 +811,9 @@ async function streamVerdict(
 	  }
 	| Refusal
 > {
-	// AMR and MIDI have no music-metadata parser: their headers are the check,
-	// and they carry no duration.
+	// AMR and MIDI use only their header checks and have no recorded duration.
+	// The M4A check below also needs the file's `ftyp` brand.
 	const { source } = body;
-	/* AMR and MIDI are judged by their first bytes, and an M4A by its `ftyp` brand. */
 	const head = await source.read(0, HEAD_BYTES);
 	if (mime === "audio/amr") {
 		const reading = readAmr(head);
@@ -936,15 +935,9 @@ function isUtf8Text(bytes: Buffer): boolean {
 }
 
 /**
- * Wall-clock ceiling for the in-process container parse. music-metadata
- * runs on this event loop (not a child process), so a container
- * engineered to make the box/frame walk pathologically expensive can't
- * be SIGKILL'd from outside the way a subprocess can. The per-kind size
- * cap already bounds the work in MAGNITUDE; this bounds it in TIME, so
- * one hostile confirm can't stall the request indefinitely. The losing
- * parse promise keeps running until it settles on its own — bounded by
- * the size cap — but the caller is freed to reject. A real media file
- * parses in well under this.
+ * The in-memory parse budget. A staged file gets a larger budget for
+ * network reads. Once the timer fires, the parser stops requesting bytes.
+ * A range already in flight may finish later.
  */
 export const MEDIA_PARSE_TIMEOUT_MS = 10_000;
 
@@ -959,19 +952,6 @@ const MEDIA_PARSE_MAX_ALLOCATION_BYTES = 64 * 1024 * 1024;
 const HEAD_BYTES = 64;
 
 /**
- * The two ways the timed parse can land: the container finished parsing,
- * or the wall-clock guard fired first. Modeled as a RESOLVABLE sentinel
- * rather than a rejecting `Promise<never>` so the guard side of the race
- * can be SETTLED in `finally` whichever side won — an unsettled guard
- * promise dangles past the call, the permanent-leak shape the async-leak
- * gate exists to catch (clearing the timer alone leaves the promise
- * pending forever).
- */
-type ParseOutcome =
-	| { kind: "parsed"; metadata: IAudioMetadata }
-	| { kind: "timed-out" };
-
-/**
  * Parse an audio/video container in-process with music-metadata — no
  * subprocess, no temp file, no native binary — for the encoding checks and
  * the duration read, which share this one parse. The in-process parser is
@@ -980,61 +960,50 @@ type ParseOutcome =
  * be musl-linked), and a native demuxer carries a memory-safety CVE surface
  * on untrusted input that a JS parser avoids.
  *
- * The parse reads container STRUCTURE (atoms / pages / EBML elements) and
- * each track's codec id, not the encoded payload or the AAC object type: a
- * malformed container throws — which the caller maps to a clean rejection —
- * but a structurally-valid file whose stream bytes are otherwise arbitrary
- * still passes. That is the structural-not-semantic guarantee: the format and
- * the codec a track names are verified, the payload isn't decoded; proving
- * the media actually decodes would need a full decode pass we deliberately
- * don't run on the upload path.
+ * The gate checks container structure and declared codecs. For example,
+ * the decoder descriptor can identify MP3 inside an mp4a sample entry.
+ * This does not establish whether the encoded samples actually play.
  */
 async function parseMediaContainer(
 	body: MediaBody,
 	sniffedMime: AssetMimeType,
 ): Promise<IAudioMetadata> {
 	const timeoutMs = body.parseTimeoutMs;
-	/* Ends the parse's reads once the race is decided, so a parse that lost to the
-	 * guard reads nothing more. */
+	// The parser aborts its tokenizer on cancellation. Race the deadline too,
+	// since a storage request already sent may still be awaiting its response.
 	const stop = new AbortController();
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let settleGuard: ((outcome: ParseOutcome) => void) | undefined;
-	const guard = new Promise<ParseOutcome>((resolve) => {
-		settleGuard = resolve;
-		timer = setTimeout(() => resolve({ kind: "timed-out" }), timeoutMs);
-	});
+	const deadline = Promise.withResolvers<undefined>();
+	const timer = setTimeout(() => deadline.resolve(undefined), timeoutMs);
 	try {
 		// `skipCovers` avoids decoding embedded cover art we never use.
 		// We don't force `duration: true` (a full-file scan): reading less of an
 		// untrusted file is the safer default — header-derivable duration
 		// covers the common case, and a missing one is acceptable
-		// (`durationMsOf`). The tokenizer is `parseBuffer`'s, over the body.
-		const outcome = await Promise.race([
+		// (`durationMsOf`).
+		const metadata = await Promise.race([
 			parseFromTokenizer(
 				new RandomAccessTokenizer(body.source, {
 					fileInfo: { mimeType: sniffedMime, size: body.source.size },
 					maxBufferSize: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
-					abortSignal: stop.signal,
 				}),
 				{
+					signal: stop.signal,
 					skipCovers: true,
 					maxMemoryAllocation: MEDIA_PARSE_MAX_ALLOCATION_BYTES,
 				},
-			).then<ParseOutcome>((metadata) => ({ kind: "parsed", metadata })),
-			guard,
+			),
+			deadline.promise,
 		]);
-		if (outcome.kind === "timed-out") {
+		if (metadata === undefined) {
 			throw new Error(
 				`took longer than ${Math.round(timeoutMs / 1000)}s to read, the container may be malformed or use a format we can't parse`,
 			);
 		}
-		return outcome.metadata;
+		return metadata;
 	} finally {
-		if (timer) clearTimeout(timer);
+		clearTimeout(timer);
 		stop.abort();
-		// Settle the guard so it can't outlive the call once the race is
-		// decided. A no-op if the timer already resolved it.
-		settleGuard?.({ kind: "timed-out" });
+		deadline.resolve(undefined);
 	}
 }
 
@@ -1079,8 +1048,8 @@ type EncodingVerdict =
 /**
  * The variant a parsed audio or video file is, or why it is one no CommCare
  * platform plays, for every MIME but WAV and MP4 (whose own readers name
- * theirs), AMR and MIDI (which music-metadata does not parse). The container
- * and codec spellings are music-metadata's, as version 13.1.0 reports them:
+ * theirs), AMR and MIDI (checked from the header alone). The container
+ * and codec spellings are music-metadata's:
  * `MPEG` with `MPEG 1 Layer 3`, `MPEG 2 Layer 2` and the like; `FLAC`; `M4A/isom/iso2` or `M4B/isom/iso2` with `MPEG-4/AAC` or
  * `ALAC`; `Ogg` with `Vorbis I`, `Opus`, `Speex 1.2.1` or `FLAC`;
  * `ADTS/MPEG-4` or `ADTS/MPEG-2` with `AAC`; `EBML/webm` or `EBML/matroska`
