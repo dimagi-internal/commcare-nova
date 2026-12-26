@@ -2593,8 +2593,9 @@ Case-data authoring is builder chrome, never simulated-app UI. `BreadcrumbStrip`
 
 The Case data manager's app-wide property-rename review uses
 `engine/casePropertyRenamePreflight.ts`, not an optimistic client row count.
-The action authorizes current Project view access, loads the authoritative
-Blueprint and mutation sequence, admits the exact exclusive rename, evaluates
+The action returns the same unavailable result for a missing app, a deleted
+app and a caller without access. With current Project view access it loads
+the authoritative Blueprint and mutation sequence, admits the exact exclusive rename, evaluates
 the complete candidate with the current lookup-definition snapshot, and reads
 all live and parked storage counts in that same transaction. Its result is
 explanatory only: no write token exists. A scope change makes

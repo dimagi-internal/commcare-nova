@@ -151,23 +151,23 @@ describe("case-property rename preflight Server Action", () => {
 		expect(mocks.withAppTx).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		["not_found", "not-found"],
-		["not_member", "forbidden"],
-		["insufficient_role", "forbidden"],
-	] as const)("maps %s access denial to %s", async (reason, kind) => {
-		mocks.resolveAppScopeInTransaction.mockRejectedValue(
-			new mocks.AppAccessError(reason),
-		);
+	it.each(["not_found", "not_member", "insufficient_role"] as const)(
+		"keeps %s indistinguishable from an unavailable app",
+		async (reason) => {
+			mocks.resolveAppScopeInTransaction.mockRejectedValue(
+				new mocks.AppAccessError(reason),
+			);
 
-		const result = await preflightCasePropertyRenamesAction({
-			appId: APP_ID,
-			renames: RENAMES,
-		});
+			const result = await preflightCasePropertyRenamesAction({
+				appId: APP_ID,
+				renames: RENAMES,
+			});
 
-		expect(result).toEqual({ kind });
-		expect(mocks.readStorage).not.toHaveBeenCalled();
-	});
+			expect(result).toEqual({ kind: "not-found" });
+			expect(mocks.loadAppInTransaction).not.toHaveBeenCalled();
+			expect(mocks.readStorage).not.toHaveBeenCalled();
+		},
+	);
 
 	it("requires current Project view access and returns the authoritative sequence", async () => {
 		const result = await preflightCasePropertyRenamesAction({
