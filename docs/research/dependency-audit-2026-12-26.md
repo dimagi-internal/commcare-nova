@@ -9,8 +9,8 @@ install and one set of compatibility checks.
 | --- | --- | --- |
 | [#1059](https://github.com/dimagi-internal/commcare-nova/pull/1059) | [`a693a9eb0`](https://github.com/dimagi-internal/commcare-nova/commit/a693a9eb0008a09e08423e396dc58bbb0a8d2851) | Replace the Android workflow's Gradle installer. Keep Gradle 8.14.4. |
 | [#1060](https://github.com/dimagi-internal/commcare-nova/pull/1060) | [`87dfa0f00`](https://github.com/dimagi-internal/commcare-nova/commit/87dfa0f00c5465ab25a668b7d1302578d81d3461) | Adopt the weekly npm group, including the MDX peer and the patched Next runtime. |
-| [#1061](https://github.com/dimagi-internal/commcare-nova/pull/1061) | [`6be4c5ca6`](https://github.com/dimagi-internal/commcare-nova/commit/6be4c5ca699209758f89426b900620392d4c3428) | Install Fumadocs Core 17.0.1 with UI 17.0.1. |
-| [#1062](https://github.com/dimagi-internal/commcare-nova/pull/1062) | [`459f5efc1`](https://github.com/dimagi-internal/commcare-nova/commit/459f5efc1316304b371de32535f31fd74665eab2) | Install Fumadocs UI 17.0.1 with its exact Core peer. |
+| [#1061](https://github.com/dimagi-internal/commcare-nova/pull/1061) | [`36e56d977`](https://github.com/dimagi-internal/commcare-nova/commit/36e56d9773d7baf1b3c36d1980b1f430166e1040) | Install Fumadocs Core 17.0.3 with UI 17.0.3. |
+| [#1062](https://github.com/dimagi-internal/commcare-nova/pull/1062) | [`b72004d02`](https://github.com/dimagi-internal/commcare-nova/commit/b72004d0239e5865b50c592f3d79410e83c9c23c) | Install Fumadocs UI 17.0.3 with its exact Core peer. |
 | [#1063](https://github.com/dimagi-internal/commcare-nova/pull/1063) | [`c3b59786f`](https://github.com/dimagi-internal/commcare-nova/commit/c3b59786f33462932496ee3eb129eeb1c1e0a47e) | Use the proposed postcss-selector-parser 7.2.1 resolution in #1066. |
 | [#1064](https://github.com/dimagi-internal/commcare-nova/pull/1064) | [`fc790cdf8`](https://github.com/dimagi-internal/commcare-nova/commit/fc790cdf805a05075712ce1c9cfe061f4f67d0d6) | Use the proposed Hono 4.13.28 resolution in #1066. |
 
@@ -23,12 +23,14 @@ pins, existing React peer overrides and strict install-script policy stay in pla
 
 ## How the resolutions fit together
 
-- [Fumadocs Core and UI 16.20.1 to 17.0.1](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs@17.0.1)
+- [Fumadocs Core and UI 16.20.1 to 17.0.3](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs@17.0.3)
   need the same release. The older MDX peer excludes Core 17.
   [MDX 16.0.1 to 16.1.4](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs-mdx@16.1.4) accepts
   both Core majors. This explains the two standalone install failures. The paired update promotes the
   existing Base UI dependencies into the production graph and drops the unused Radix, Ramka and Shiki
-  branches. Nova still uses its own Radix packages.
+  branches. Nova still uses its own Radix packages. After #1066 merged, Dependabot closed #1060 and
+  refreshed both proposals from [17.0.1](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs@17.0.1)
+  to the December 20 release. The installed pair matches both refreshed tarball integrity values.
 - [strtok3 10.8.0 to 10.10.0](https://github.com/Borewit/strtok3/releases/tag/v10.10.0) was already
   resolved by the weekly group. Its new public tokenizer is a direct import, so the manifest now
   requires that release. The matching React type override follows the bot. The old Testcontainers
@@ -167,6 +169,12 @@ assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow
   dark variables. This eliminates the Shiki theme adapter and its optional engine. The MDX server loader
   still reads the body, table of contents, processed text and structured search records. The new client
   collection API would duplicate the existing server path.
+- [Core 17.0.2](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs@17.0.2) normalizes encoded
+  page URLs and changes locale matching. Nova resolves the page and Markdown routes by slug and
+  supplies its own translations without the locale middleware.
+  [Core 17.0.3](https://github.com/fuma-nama/fumadocs/releases/tag/fumadocs@17.0.3) separates the React
+  Server Components entry point used by the MDX renderer from the component probe for other runtimes.
+  The UI package's JavaScript is unchanged from 17.0.1. Its declarations and exact Core peer changed.
 - The Base UI search popup mounts outside the docs layout. Style the popup and close control directly.
   Preserve the table grid, accessible names and 44-pixel targets. The
   [docs-host browser test](../../e2e/tests/app/public.spec.ts) uses the built index, checks selected
