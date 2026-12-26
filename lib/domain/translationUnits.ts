@@ -251,10 +251,7 @@ export interface TranslationUnit {
 }
 
 export type TranslationStatus =
-	| "missing"
-	| "needs-review"
-	| "out-of-date"
-	| "ready";
+	"missing" | "needs-review" | "out-of-date" | "ready";
 
 const NONBLANK_TRANSLATION_ROLES: ReadonlySet<TranslationUnitRole> = new Set([
 	"case-detail-tab-title",
@@ -1604,9 +1601,7 @@ function proseReferenceSignature(template: ProseTemplate): readonly string[] {
 }
 
 export type TranslationValueIntegrityIssue =
-	| "value-kind"
-	| "blank-content"
-	| "protected-content";
+	"value-kind" | "blank-content" | "protected-content";
 
 /** References are protected tokens: translation may move but not edit them. */
 export function translationValueIntegrityIssue(

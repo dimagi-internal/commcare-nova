@@ -1685,10 +1685,7 @@ function compileStoredInstant(
  * terms (`compileStoredText`).
  */
 type PropertyRead =
-	| "typed"
-	| "stored-text"
-	| "search-stored-key"
-	| "search-nested-header";
+	"typed" | "stored-text" | "search-stored-key" | "search-nested-header";
 
 type DeviceTextTypes = Pick<
 	TermCompileContext,

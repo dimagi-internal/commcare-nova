@@ -56,11 +56,9 @@ import {
 } from "./common";
 
 type MutationResult =
-	| { ok: true; summary?: { subject?: string } }
-	| { error: string };
+	{ ok: true; summary?: { subject?: string } } | { error: string };
 type AddResult =
-	| { ok: true; uuids: Uuid[]; summary: { count: number } }
-	| { error: string };
+	{ ok: true; uuids: Uuid[]; summary: { count: number } } | { error: string };
 
 function scope(ctx: ToolInvocationContext): OrganizationScope {
 	return {

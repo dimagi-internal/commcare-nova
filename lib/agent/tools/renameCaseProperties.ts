@@ -58,8 +58,7 @@ export interface RenameCasePropertiesSuccess extends MutationSuccess {
 }
 
 export type RenameCasePropertiesResult =
-	| RenameCasePropertiesSuccess
-	| { error: string };
+	RenameCasePropertiesSuccess | { error: string };
 
 /**
  * Recover the impact of the exact committed document from the command's

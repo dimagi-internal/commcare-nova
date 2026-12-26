@@ -87,8 +87,7 @@ export function offeredRegistrationFormOf(
 
 /** Where a worker goes after submitting a form from a case list. */
 export type CaseListRegistrationReturnOf =
-	| { readonly kind: "own" }
-	| { readonly kind: CaseListRegistrationReturn };
+	{ readonly kind: "own" } | { readonly kind: CaseListRegistrationReturn };
 
 /**
  * Where a worker who registers from the host's case list goes: `own` where

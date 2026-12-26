@@ -97,8 +97,7 @@ export type CaseOperationPlaceKey =
 /** Ordinary forms retain their historical namespace key. Shared entries have
  * no namespace of their own and use the aligned application resource id. */
 export type FormIdentityKey =
-	| string
-	| readonly ["shared-form", uniqueId: string];
+	string | readonly ["shared-form", uniqueId: string];
 export function sharedFormKey(uniqueId: string): FormIdentityKey {
 	return ["shared-form", uniqueId];
 }

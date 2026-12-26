@@ -35,8 +35,7 @@ export interface RemoveFormLinkSuccess extends MutationSuccess {
 }
 
 export type RemoveFormLinkResult =
-	| RemoveFormLinkSuccess
-	| { readonly error: string };
+	RemoveFormLinkSuccess | { readonly error: string };
 
 export const removeFormLinkTool = {
 	description:

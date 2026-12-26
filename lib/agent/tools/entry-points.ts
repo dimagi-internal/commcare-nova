@@ -111,8 +111,7 @@ export const removeEntryPointInputSchema = z.strictObject({
 });
 
 type EntryPointMutationResult =
-	| (MutationSuccess & { entryPointUuid: Uuid })
-	| { error: string };
+	(MutationSuccess & { entryPointUuid: Uuid }) | { error: string };
 
 async function commitEntryPoint(
 	ctx: ToolInvocationContext,

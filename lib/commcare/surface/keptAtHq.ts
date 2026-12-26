@@ -24,10 +24,7 @@ import type { KeptLabelId } from "@/lib/publish/keptValues";
  * the app's source holds none of.
  */
 export type KeptKind =
-	| "setting"
-	| "identity"
-	| "server-record"
-	| "project-state";
+	"setting" | "identity" | "server-record" | "project-state";
 
 export type KeptCczCell =
 	/**

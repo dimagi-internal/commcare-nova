@@ -48,11 +48,7 @@ const FROZEN_APP_CHANGE_FOLD_FUNCTION_NAMES = [
 ] as const;
 
 export type FrozenCutoverExecutionMode =
-	| "advisory"
-	| "locked"
-	| "repair-rehearsal"
-	| "repair-apply"
-	| "migration";
+	"advisory" | "locked" | "repair-rehearsal" | "repair-apply" | "migration";
 
 export type FrozenCutoverState = "pristine" | "applied" | "mixed" | "drift";
 

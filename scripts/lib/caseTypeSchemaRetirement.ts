@@ -15,8 +15,7 @@ import type { BlueprintDoc } from "../../lib/domain";
 import { safePersistedSequence } from "../../lib/utils/persistedSequence";
 
 export type CaseTypeSchemaRetirementIssue =
-	| "active-without-blueprint"
-	| "inactive-current-blueprint";
+	"active-without-blueprint" | "inactive-current-blueprint";
 
 export interface CaseTypeSchemaRetirementFinding {
 	readonly caseType: string;

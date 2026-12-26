@@ -14,8 +14,7 @@ import {
 
 /** A caller-owned handle for package-private edge scans; opens no transaction. */
 export type LookupReferenceReadExecutor =
-	| Kysely<AppDatabase>
-	| Transaction<AppDatabase>;
+	Kysely<AppDatabase> | Transaction<AppDatabase>;
 
 interface StoredLookupReferenceTargetRow {
 	target_kind: "table" | "column" | "member";

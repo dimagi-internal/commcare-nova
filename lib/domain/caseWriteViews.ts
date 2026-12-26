@@ -178,11 +178,7 @@ export type FieldCaseWriteSlot = "name" | "owner" | "write";
  * own record, or any other case an operation targets.
  */
 export type FieldCaseWriteDestination =
-	| "own"
-	| "ancestor"
-	| "child"
-	| "worker-record"
-	| "other";
+	"own" | "ancestor" | "child" | "worker-record" | "other";
 
 export interface FieldCaseWriteView {
 	readonly formUuid: Uuid;

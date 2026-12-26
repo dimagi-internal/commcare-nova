@@ -123,9 +123,7 @@ export type CsqlEmissionContext = Omit<WireBuildContext, "target">;
  * `subcase-count` and `ancestor-exists` to `_require_related_lookups_flag`).
  */
 export type CsqlRelatedCaseQuery =
-	| "ancestor-exists"
-	| "subcase-exists"
-	| "subcase-count";
+	"ancestor-exists" | "subcase-exists" | "subcase-count";
 
 /**
  * The open `collectRelatedCaseQueries` scope, if any. Emission is synchronous,

@@ -22,8 +22,7 @@ export interface FixtureAtom {
 	readonly text: string;
 }
 export type FixtureReadAtom =
-	| FixtureAtom
-	| { readonly slot?: undefined; readonly text: string };
+	FixtureAtom | { readonly slot?: undefined; readonly text: string };
 export type FixtureAttribute = { readonly name: string } & FixtureReadAtom;
 interface FixtureField extends FixtureAtom {
 	readonly name: string;

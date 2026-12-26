@@ -8,9 +8,7 @@ import type { BlueprintDoc, CasePlacement, Uuid } from "@/lib/domain";
  *  basic form's Case Management, an advanced form's case actions, or a Save
  *  to Case block. */
 export type CasePlacementWords =
-	| "case management"
-	| "case actions"
-	| "save to case";
+	"case management" | "case actions" | "save to case";
 
 function placementWords(placement: CasePlacement): CasePlacementWords {
 	switch (placement.kind) {

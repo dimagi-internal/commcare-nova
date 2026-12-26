@@ -102,12 +102,10 @@ export type MintApiKeyResult =
 	| { success: false; error: string };
 
 export type RevokeApiKeyResult =
-	| { success: true }
-	| { success: false; error: string };
+	{ success: true } | { success: false; error: string };
 
 export type EditApiKeyScopesResult =
-	| { success: true }
-	| { success: false; error: string };
+	{ success: true } | { success: false; error: string };
 
 // ── Helpers ─────────────────────────────────────────────────────────
 

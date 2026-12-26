@@ -58,8 +58,7 @@ export interface ReorderCaseListColumnsSuccess {
 }
 
 export type ReorderCaseListColumnsResult =
-	| ReorderCaseListColumnsSuccess
-	| { error: string };
+	ReorderCaseListColumnsSuccess | { error: string };
 
 export const reorderCaseListColumnsTool = {
 	description:

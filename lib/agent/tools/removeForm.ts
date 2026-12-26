@@ -49,8 +49,7 @@ export type RemoveFormInput = z.infer<typeof removeFormInputSchema>;
 
 /** Human-readable success string or an error record. */
 export type RemoveFormResult =
-	| (MutationSuccess & { found?: false })
-	| { error: string };
+	(MutationSuccess & { found?: false }) | { error: string };
 
 export const removeFormTool = {
 	description: "Remove a form from a module.",

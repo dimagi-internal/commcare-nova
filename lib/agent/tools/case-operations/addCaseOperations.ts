@@ -97,8 +97,7 @@ export interface AddCaseOperationsSuccess extends MutationSuccess {
 }
 
 export type AddCaseOperationsResult =
-	| AddCaseOperationsSuccess
-	| { readonly error: string };
+	AddCaseOperationsSuccess | { readonly error: string };
 
 export const addCaseOperationsTool = {
 	description:

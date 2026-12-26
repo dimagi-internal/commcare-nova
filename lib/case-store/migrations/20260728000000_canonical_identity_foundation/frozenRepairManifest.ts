@@ -15,11 +15,7 @@ export const CANONICAL_IDENTITY_REPAIR_VERSION =
  * check reads, and it carries nothing about the document itself.
  */
 export type FrozenChatAttachmentKind =
-	| "image"
-	| "pdf"
-	| "text"
-	| "docx"
-	| "xlsx";
+	"image" | "pdf" | "text" | "docx" | "xlsx";
 
 export interface FrozenThreadAttachmentRepairTarget {
 	readonly messageIndex: number;

@@ -46,8 +46,7 @@ export interface AttachmentUrlTarget {
 }
 
 export type CaptureUrlTarget =
-	| AttachmentUrlTarget
-	| { readonly previewAttachmentPrefix: string };
+	AttachmentUrlTarget | { readonly previewAttachmentPrefix: string };
 
 /**
  * The form instance's own submission id.

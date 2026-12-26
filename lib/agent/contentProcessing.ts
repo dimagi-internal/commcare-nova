@@ -275,8 +275,7 @@ export function applyDefaults<E extends object = object>(
  * diagnosable rather than a generic "missing a required property".
  */
 export type FlatFieldResult =
-	| { ok: true; field: Field }
-	| { ok: false; reason: string };
+	{ ok: true; field: Field } | { ok: false; reason: string };
 
 /**
  * Reduce a `fieldSchema` parse error to the specific reason(s) it failed,

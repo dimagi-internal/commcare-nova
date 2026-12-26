@@ -36,10 +36,7 @@ import { mcpUnavailableResponse } from "./unavailable";
  * its key and retries rather than discarding a working credential.
  */
 type ApiKeyUnauthorizedReason =
-	| "api key invalid"
-	| "api key expired"
-	| "api key disabled"
-	| "user disabled";
+	"api key invalid" | "api key expired" | "api key disabled" | "user disabled";
 
 /**
  * Build a 401 for the API-key path. Same RFC 6750 Bearer challenge as

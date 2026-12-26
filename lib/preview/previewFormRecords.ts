@@ -33,5 +33,4 @@ export interface PreviewDraft extends PreviewFormRecord {
 }
 
 export type PreviewSavedForm =
-	| PreviewDraft
-	| (PreviewFormRecord & { readonly kind: "submitted" });
+	PreviewDraft | (PreviewFormRecord & { readonly kind: "submitted" });

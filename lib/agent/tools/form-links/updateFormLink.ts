@@ -43,8 +43,7 @@ export interface UpdateFormLinkSuccess extends MutationSuccess {
 }
 
 export type UpdateFormLinkResult =
-	| UpdateFormLinkSuccess
-	| { readonly error: string };
+	UpdateFormLinkSuccess | { readonly error: string };
 
 export const updateFormLinkTool = {
 	description: `Replace one after-submit destination, keeping its place in the order. ${HIDDEN_TARGET_NOTE}`,

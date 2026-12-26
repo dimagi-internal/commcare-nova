@@ -18,10 +18,7 @@ export const CLIENT_ERROR_LIMITS = {
 } as const;
 
 export type ErrorSource =
-	| "window.onerror"
-	| "unhandledrejection"
-	| "error-boundary"
-	| "manual";
+	"window.onerror" | "unhandledrejection" | "error-boundary" | "manual";
 
 export interface ClientErrorTruncation {
 	readonly messageBytes?: number;

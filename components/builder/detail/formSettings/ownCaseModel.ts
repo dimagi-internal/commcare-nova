@@ -46,8 +46,7 @@ export type OwnCaseConditionProperty = "openCondition" | "closeCondition";
 
 /** The expression slot a row's condition is checked as. */
 export type OwnCaseConditionSlot =
-	| "form_open_condition"
-	| "form_close_condition";
+	"form_open_condition" | "form_close_condition";
 
 export interface OwnCaseRowSpec {
 	readonly key: OwnCaseRowKey;

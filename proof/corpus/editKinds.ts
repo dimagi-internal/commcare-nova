@@ -219,8 +219,7 @@ export interface GenContext {
  * compose it (named `planner:<reason>` in the census).
  */
 export type Candidate =
-	| { readonly mutations: readonly Mutation[] }
-	| { readonly refused: string };
+	{ readonly mutations: readonly Mutation[] } | { readonly refused: string };
 
 /** Up to `MAX_TARGETS` candidates; none means the kind has no target here. */
 export type KindGenerator = (ctx: GenContext) => readonly Candidate[];

@@ -348,10 +348,7 @@ export function renameFieldIdVerdict({
 
 /** Why a proposed case-type name can't be used. */
 export type CaseTypeNameRejectionCode =
-	| "empty"
-	| "illegal_format"
-	| "too_long"
-	| "duplicate";
+	"empty" | "illegal_format" | "too_long" | "duplicate";
 
 export type CaseTypeNameVerdict =
 	| { ok: true }

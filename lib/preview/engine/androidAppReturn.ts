@@ -6,11 +6,7 @@ import type {
 } from "./androidCompanionProtocol";
 
 type MatchStrength =
-	| "five_stars"
-	| "four_stars"
-	| "three_stars"
-	| "two_stars"
-	| "one_star";
+	"five_stars" | "four_stars" | "three_stars" | "two_stars" | "one_star";
 export interface AndroidAppMatch {
 	readonly guid: string;
 	readonly confidence: number;

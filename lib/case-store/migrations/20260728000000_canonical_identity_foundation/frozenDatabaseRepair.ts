@@ -622,9 +622,7 @@ async function readFrozenThreadRepairRows<DB>(
 }
 
 export type FrozenThreadAttachmentRepairState =
-	| "pristine"
-	| "applied"
-	| "drift";
+	"pristine" | "applied" | "drift";
 
 async function inspectFrozenThreadAttachmentRepairState<DB>(
 	tx: DbTx<DB>,
@@ -917,9 +915,7 @@ interface FrozenRepairStateInspection {
 }
 
 export type FrozenCanonicalRepairBoundaryState =
-	| "pre-canonical"
-	| "canonical-applied-not-applicable"
-	| "drift";
+	"pre-canonical" | "canonical-applied-not-applicable" | "drift";
 
 /**
  * The canonical migration closes the repair stage only when both of its
@@ -1338,9 +1334,7 @@ function qualifiedFrozenRepairTable(value: string) {
 }
 
 export type CanonicalIdentityRepairFailureStage =
-	| "thread-attachments"
-	| "rows"
-	| "proof";
+	"thread-attachments" | "rows" | "proof";
 
 export interface CanonicalIdentityRepairOptions {
 	/** Transaction-atomicity proof hook; production callers omit it. */

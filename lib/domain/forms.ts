@@ -1126,9 +1126,7 @@ export function hasUpdateOnlyCaseFacets(operation: {
  * - `ownerOnlyIfChanged`: the owner of the own arm, a create or an update.
  */
 export type CaseFacetOnlyIfChanged =
-	| "nameOnlyIfChanged"
-	| "renameOnlyIfChanged"
-	| "ownerOnlyIfChanged";
+	"nameOnlyIfChanged" | "renameOnlyIfChanged" | "ownerOnlyIfChanged";
 
 /** The facet each flag saves only when changed. */
 export const CASE_FACET_OF_ONLY_IF_CHANGED = {

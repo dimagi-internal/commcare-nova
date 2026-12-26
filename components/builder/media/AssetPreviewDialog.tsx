@@ -89,8 +89,7 @@ interface BuiltinIconPreviewTarget {
 }
 
 export type AssetPreviewTarget =
-	| UploadedAssetPreviewTarget
-	| BuiltinIconPreviewTarget;
+	UploadedAssetPreviewTarget | BuiltinIconPreviewTarget;
 
 type DocumentPreviewTarget = UploadedAssetPreviewTarget & {
 	kind: DocumentKind;

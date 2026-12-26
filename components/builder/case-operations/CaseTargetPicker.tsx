@@ -82,8 +82,7 @@ function selfReason(
 }
 
 type TargetChoiceVerdict =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly reason: string };
+	{ readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 function rejectedReason(
 	target: CaseTarget | null,

@@ -66,8 +66,7 @@ export const editSearchFilterInputSchema = moduleAddressSchema
 	.strict();
 
 type Result =
-	| { ok: true; uuid: string; summary: { location: string } }
-	| { error: string };
+	{ ok: true; uuid: string; summary: { location: string } } | { error: string };
 
 export const editSearchFilterTool = {
 	description:

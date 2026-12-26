@@ -522,12 +522,7 @@ export interface LookupTablesTable {
 }
 
 export type StoredLookupColumnDataType =
-	| "text"
-	| "int"
-	| "decimal"
-	| "date"
-	| "time"
-	| "datetime";
+	"text" | "int" | "decimal" | "date" | "time" | "datetime";
 
 export interface LookupMembersTable {
 	project_id: string;

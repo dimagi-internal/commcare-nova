@@ -59,8 +59,7 @@ export interface CoreDateParityNode {
 
 /** The exceptions a refused row's evaluation throws in Core. */
 export type CoreDateParityRefusal =
-	| "XPathTypeMismatchException"
-	| "NullPointerException";
+	"XPathTypeMismatchException" | "NullPointerException";
 
 interface CoreDateParityRowBase {
 	readonly id: string;
@@ -79,8 +78,7 @@ export interface CoreDateParityRefusedRow extends CoreDateParityRowBase {
 }
 
 export type CoreDateParityRow =
-	| CoreDateParityValueRow
-	| CoreDateParityRefusedRow;
+	CoreDateParityValueRow | CoreDateParityRefusedRow;
 
 export interface CoreDateParityTable {
 	readonly schemaVersion: 2;

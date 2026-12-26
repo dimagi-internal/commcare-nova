@@ -65,8 +65,7 @@ export type PreviewSubmitWaitReason =
 	| "access-checking";
 
 export type PreviewSubmitUnavailableReason =
-	| "case-data-failed"
-	| "no-edit-access";
+	"case-data-failed" | "no-edit-access";
 
 export type PreviewSubmitOffer =
 	| { readonly kind: "offered" }

@@ -15,9 +15,7 @@ import { useAccessPhase, useProjectScopeEpoch } from "@/lib/session/hooks";
 import { mediaSrc } from "./mediaClient";
 
 type ProjectResourceElement =
-	| HTMLImageElement
-	| HTMLMediaElement
-	| HTMLIFrameElement;
+	HTMLImageElement | HTMLMediaElement | HTMLIFrameElement;
 
 /** Remove an authorized resource in the synchronous Project-reset stack. React
  * will subsequently unmount it while access is unresolved, but waiting for a

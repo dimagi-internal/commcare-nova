@@ -1863,8 +1863,7 @@ export function choiceComparisonText(read: LookupRead, text: string): string {
  * prefix required by each row. Two rows can occur together exactly when
  * each pair of prefixes is nested. The empty prefix accepts every answer. */
 export type ChoiceGroup =
-	| string
-	| { partition: string; prefixes: readonly string[] };
+	string | { partition: string; prefixes: readonly string[] };
 export type ChoiceMembership = readonly ChoiceGroup[];
 
 export function choicePartition(group: ChoiceGroup) {

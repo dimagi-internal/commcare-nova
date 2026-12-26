@@ -23,9 +23,7 @@ export interface FrozenCatalogXPathExpression {
 }
 
 export type FrozenCatalogXPathIssueCode =
-	| "syntax"
-	| "illegal-reference"
-	| "printer-drift";
+	"syntax" | "illegal-reference" | "printer-drift";
 
 export interface FrozenCatalogXPathIssue {
 	readonly code: FrozenCatalogXPathIssueCode;

@@ -796,9 +796,7 @@ export type ConflictVerdict =
 	| { readonly kind: "gone" };
 
 export type ConflictReason =
-	| "row-changed"
-	| "columns-changed"
-	| "table-replaced";
+	"row-changed" | "columns-changed" | "table-replaced";
 
 /**
  * Decide what to do about a refused single-row write.

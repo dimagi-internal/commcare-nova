@@ -2501,8 +2501,7 @@ type ShownChoices = { owner: string; property: string; choices: SelectChoices };
 /** A tab names a type, a field a property, and a label column can
  * additionally declare the choices for that property. */
 export type CaseListDeclaration =
-	| { owner: string; property?: string }
-	| ShownChoices;
+	{ owner: string; property?: string } | ShownChoices;
 
 /**
  * The kind and choices of each property a plain column shows by its choices' labels, from the

@@ -30,12 +30,7 @@ import {
  * - `unsupported`: the browser has no location to share.
  */
 export type ViewerPositionStatus =
-	| "unasked"
-	| "waiting"
-	| "sharing"
-	| "refused"
-	| "unavailable"
-	| "unsupported";
+	"unasked" | "waiting" | "sharing" | "refused" | "unavailable" | "unsupported";
 
 /** A position with the browser's accuracy radius in metres, `Infinity` when
  *  it reported none (so the fix never settles a watch). */

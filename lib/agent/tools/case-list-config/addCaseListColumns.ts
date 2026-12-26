@@ -70,8 +70,7 @@ export interface AddCaseListColumnsSuccess extends MutationSuccess {
 }
 
 export type AddCaseListColumnsResult =
-	| AddCaseListColumnsSuccess
-	| { error: string };
+	AddCaseListColumnsSuccess | { error: string };
 
 export const addCaseListColumnsTool = {
 	description:

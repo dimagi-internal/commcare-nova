@@ -5852,11 +5852,7 @@ function keptOnTarget(view: DeploymentWithResources): boolean {
 
 /** The action whose write landed before its answer read the kept list. */
 export type KeptReadAfter =
-	| "publish"
-	| "check-status"
-	| "kept-refresh"
-	| "stop"
-	| "withdraw";
+	"publish" | "check-status" | "kept-refresh" | "stop" | "withdraw";
 
 /**
  * `deploymentKept` for the answer to an action whose write has landed: a

@@ -194,18 +194,14 @@ export interface ProjectSpaceAdvisoryUse
 }
 
 export type ProjectSpaceCapabilityState =
-	| "not_checked"
-	| "available"
-	| "missing"
-	| "unverified";
+	"not_checked" | "available" | "missing" | "unverified";
 
 /** Why an otherwise reachable project space could not be checked. Public and
  * semantic: clients can offer the right recovery without seeing HQ internals.
  * `not-a-member` is a project space the connected account is no longer a
  * member of: the stored list of spaces outlived the membership. */
 export type ProjectSpaceCompatibilityIssue =
-	| "connected-account-permission"
-	| "not-a-member";
+	"connected-account-permission" | "not-a-member";
 
 export interface ProjectSpaceCapabilityCheck extends ProjectSpaceCapabilityUse {
 	readonly state: ProjectSpaceCapabilityState;
@@ -229,10 +225,7 @@ export interface ProjectSpaceAdvisoryProbe {
 }
 
 export type ProjectSpaceCompatibilityStatus =
-	| "not_needed"
-	| "not_checked"
-	| "ready"
-	| "blocked";
+	"not_needed" | "not_checked" | "ready" | "blocked";
 
 /** Stable public object shared by HTTP and MCP publish surfaces. */
 export interface ProjectSpaceCompatibilityReport {

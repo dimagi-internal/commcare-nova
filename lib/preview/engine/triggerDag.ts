@@ -75,12 +75,7 @@ function formReadPaths(
 }
 
 type ExpressionType =
-	| "relevant"
-	| "calculate"
-	| "required"
-	| "validation"
-	| "output"
-	| "choices";
+	"relevant" | "calculate" | "required" | "validation" | "output" | "choices";
 
 export interface InitializationExpression {
 	readonly path: string;

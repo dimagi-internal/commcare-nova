@@ -52,8 +52,7 @@ export interface RemoveSearchInputSuccess {
 }
 
 export type RemoveSearchInputResult =
-	| RemoveSearchInputSuccess
-	| { error: string };
+	RemoveSearchInputSuccess | { error: string };
 
 export const removeSearchInputTool = {
 	description: "Remove a Search question or hidden value.",

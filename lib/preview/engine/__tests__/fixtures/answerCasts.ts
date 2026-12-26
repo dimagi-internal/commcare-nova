@@ -18,8 +18,7 @@ import type { CoreAnswerType } from "../../answerCast";
 export const ANSWER_CAST_ZONE = "America/New_York";
 
 export type AnswerCastOutcome =
-	| { readonly held: string }
-	| { readonly refused: true };
+	{ readonly held: string } | { readonly refused: true };
 
 export interface AnswerCastRow {
 	readonly type: CoreAnswerType;

@@ -117,9 +117,7 @@ export interface HqChangeReadings {
  *  reading passed the work limit Nova gives a reading of its size (`reader/work.ts`), or
  *  nothing says so, which is Nova's to fix. */
 export type HqChangeBaseUnavailable =
-	| "base-needs-project-data"
-	| "comparison-too-intricate"
-	| "base-unreadable";
+	"base-needs-project-data" | "comparison-too-intricate" | "base-unreadable";
 
 export type HqChangeReadingsResult =
 	| { readonly kind: "readings"; readonly readings: HqChangeReadings }

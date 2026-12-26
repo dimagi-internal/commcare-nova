@@ -44,9 +44,7 @@ export interface RemoteLookupTable {
  * on a global table have no effect.
  */
 export type UnsupportedLookupContent =
-	| "field-properties"
-	| "row-attributes"
-	| "not-global";
+	"field-properties" | "row-attributes" | "not-global";
 
 /**
  * In this order: "field-properties" when any field has a property,

@@ -564,8 +564,7 @@ export const OWN_CASE_REMOVAL_MESSAGE =
 	"This form's own case goes only with its form's type.";
 
 export type CaseOperationEditVerdict =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly reason: string };
+	{ readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 const CASE_OPERATION_STALE_EDIT_REASON =
 	"This case change changed while you were editing it. Review the latest version and try again.";

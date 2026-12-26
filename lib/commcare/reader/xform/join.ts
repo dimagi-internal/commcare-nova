@@ -107,11 +107,7 @@ const PRINT_ACTION = "org.commcare.dalvik.action.PRINT";
 type FormPlace = Extract<HqPlace, { kind: "form" }>;
 
 type QueryPurpose =
-	| "query-ids"
-	| "query-count"
-	| "query-position"
-	| "query-id"
-	| "query-index";
+	"query-ids" | "query-count" | "query-position" | "query-id" | "query-index";
 
 const XFORM = { target: "xform", constraint: false } as const;
 

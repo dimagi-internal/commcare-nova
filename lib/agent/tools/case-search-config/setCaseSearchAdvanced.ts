@@ -72,8 +72,7 @@ export interface SetCaseSearchAdvancedSuccess {
 }
 
 export type SetCaseSearchAdvancedResult =
-	| SetCaseSearchAdvancedSuccess
-	| { error: string };
+	SetCaseSearchAdvancedSuccess | { error: string };
 
 export const setCaseSearchAdvancedTool = {
 	description:

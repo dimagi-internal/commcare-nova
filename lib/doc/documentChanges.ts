@@ -38,19 +38,9 @@ import {
 } from "./documentDifferences";
 
 export type MenuPart =
-	| "name"
-	| "case-list"
-	| "case-details"
-	| "search"
-	| "settings"
-	| "note";
+	"name" | "case-list" | "case-details" | "search" | "settings" | "note";
 export type FormPart =
-	| "name"
-	| "menu"
-	| "settings"
-	| "case-changes"
-	| "after-submit"
-	| "note";
+	"name" | "menu" | "settings" | "case-changes" | "after-submit" | "note";
 export type AppPart =
 	| "name"
 	| "languages"

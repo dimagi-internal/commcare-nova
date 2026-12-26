@@ -28,13 +28,7 @@ import type { WireExpr } from "../tree";
  * number question and a Hidden Value with no value of its own (no known type,
  * held as text). */
 export type HeldKind =
-	| "typed"
-	| "text"
-	| "date"
-	| "date-text"
-	| "clock-lost"
-	| "int"
-	| "unknown";
+	"typed" | "text" | "date" | "date-text" | "clock-lost" | "int" | "unknown";
 
 const FORM = testUuid("instant-form");
 const MODULE = testUuid("instant-module");

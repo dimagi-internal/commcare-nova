@@ -41,8 +41,7 @@ export type SettingsResult =
 	| { success: false; error: string };
 
 export type DeleteResult =
-	| { success: true }
-	| { success: false; error: string };
+	{ success: true } | { success: false; error: string };
 
 // ── Actions ─────────────────────────────────────────────────────────
 

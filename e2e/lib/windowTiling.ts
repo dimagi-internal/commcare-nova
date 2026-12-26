@@ -27,12 +27,7 @@ import type { CDPSession, Page } from "@playwright/test";
 /** Where a window lands: the two half-screen slots (two-user sessions) or
  *  the four quadrants (four-user sessions). */
 export type TileSlot =
-	| "left"
-	| "right"
-	| "top-left"
-	| "top-right"
-	| "bottom-left"
-	| "bottom-right";
+	"left" | "right" | "top-left" | "top-right" | "bottom-left" | "bottom-right";
 
 export async function tileWindow(
 	page: Page,

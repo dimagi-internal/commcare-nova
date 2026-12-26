@@ -581,9 +581,7 @@ export interface CreatedLocationDescendant {
 }
 
 type OrganizationWriteResult =
-	| CreateLocationResult
-	| UpdateLocationResult
-	| SetArchivedResult;
+	CreateLocationResult | UpdateLocationResult | SetArchivedResult;
 
 /** Restore the service-owned receipt. Every caller verifies its digest and
  * reauthorizes before asking for these committed facts. */

@@ -101,8 +101,7 @@ export type AdvancedSlotName = (typeof ADVANCED_SLOT_NAMES)[number];
 type AdvancedConfigKey = (typeof ADVANCED_CONFIG_KEYS)[number];
 type InternalSlotName = (typeof INTERNAL_SLOT_NAMES)[number];
 type CaseSearchConfigKey =
-	| keyof OrdinaryCaseSearchConfig
-	| keyof OwnerOnlyCaseSearchConfig;
+	keyof OrdinaryCaseSearchConfig | keyof OwnerOnlyCaseSearchConfig;
 
 // Partition exhaustiveness — every `CaseSearchConfig` key must land
 // in exactly one tuple, so a new schema slot without a home fails to

@@ -51,8 +51,7 @@ export interface RemoveCaseListColumnSuccess {
 }
 
 export type RemoveCaseListColumnResult =
-	| RemoveCaseListColumnSuccess
-	| { error: string };
+	RemoveCaseListColumnSuccess | { error: string };
 
 export const removeCaseListColumnTool = {
 	description: "Remove a field from Results and Details.",

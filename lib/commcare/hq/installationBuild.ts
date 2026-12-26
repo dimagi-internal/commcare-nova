@@ -22,11 +22,7 @@ import { isHqObject } from "./readCollection";
 import { readHqJson } from "./readJson";
 
 export type InstallationFileState =
-	| "prepared"
-	| "cold"
-	| "incomplete"
-	| "different"
-	| "unusable";
+	"prepared" | "cold" | "incomplete" | "different" | "unusable";
 
 /** ApplicationResource.dehydrate(extras=true) merges the stored document into
  * the top-level response. Files are the BlobMixin's stored metadata. A named

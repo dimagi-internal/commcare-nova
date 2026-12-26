@@ -75,8 +75,7 @@ export function addLocationPropertyMutations(
 
 /** Whether a level can be removed, and what to say when it cannot. */
 export type RemoveOrganizationLevelPlan =
-	| { ok: true; mutations: Mutation[] }
-	| { ok: false; userMessage: string };
+	{ ok: true; mutations: Mutation[] } | { ok: false; userMessage: string };
 
 /**
  * Plan a level removal.

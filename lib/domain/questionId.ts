@@ -209,9 +209,7 @@ export function formBuilderCaseAction(
 
 /** Why HQ's form builder can't keep a property a Save to Case block writes. */
 export type SourceWritePropertyProblem =
-	| "stops_form_builder"
-	| "closes_case"
-	| "invalid_property_name";
+	"stops_form_builder" | "closes_case" | "invalid_property_name";
 
 /**
  * Why a case property can't be written by a block in a form's source, or
@@ -243,8 +241,7 @@ export function sourceWritePropertySentence(
 
 /** Why a case operation id or a link identifier names a node it can't. */
 export type CaseOperationNameProblem =
-	| "stops_form_builder"
-	| "reads_as_case_action";
+	"stops_form_builder" | "reads_as_case_action";
 
 /**
  * Why a case operation id can't be used beyond its format, or `undefined`.

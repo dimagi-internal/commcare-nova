@@ -84,10 +84,7 @@ export const selectOptionValueSchema = z
  * answer saved with it can't say which choice was meant.
  */
 export type SelectOptionValueProblem =
-	| "empty"
-	| "whitespace"
-	| "instance-read"
-	| "duplicate";
+	"empty" | "whitespace" | "instance-read" | "duplicate";
 
 /** Why a value is refused alone, or `undefined` when it is admitted. */
 export function selectOptionValueProblem(

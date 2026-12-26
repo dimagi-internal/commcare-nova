@@ -72,12 +72,7 @@ import type { AppDoc } from "./types";
 
 /** Lifecycle of one staged capture. */
 export type FormAttachmentStatus =
-	| "pending"
-	| "staged"
-	| "preparing"
-	| "prepared"
-	| "discarding"
-	| "submitted";
+	"pending" | "staged" | "preparing" | "prepared" | "discarding" | "submitted";
 
 export class FormAttachmentWriteRejectedError extends Error {
 	readonly name = "FormAttachmentWriteRejectedError";

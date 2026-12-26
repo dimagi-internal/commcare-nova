@@ -76,9 +76,7 @@ export interface AdmittedMutationStages {
 
 type JsonPrimitive = null | boolean | string | number;
 type HookInertJsonValue =
-	| JsonPrimitive
-	| HookInertJsonValue[]
-	| { [key: string]: HookInertJsonValue };
+	JsonPrimitive | HookInertJsonValue[] | { [key: string]: HookInertJsonValue };
 
 export type ProtectedMutationEnvelope = HookInertJsonValue & {
 	readonly [hookInertJsonBrand]: true;

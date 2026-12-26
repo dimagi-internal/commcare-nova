@@ -17,9 +17,7 @@ import type { PopulateSampleCasesResult } from "@/lib/preview/engine/caseDataBin
  * affordance).
  */
 export type SampleDataStatus =
-	| { kind: "idle" }
-	| { kind: "running" }
-	| { kind: "error"; message: string };
+	{ kind: "idle" } | { kind: "running" } | { kind: "error"; message: string };
 
 /**
  * Shape `PopulateSampleCasesResult`'s typed non-ok arms into the

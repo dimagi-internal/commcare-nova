@@ -83,9 +83,7 @@ const MEDIA_BUNDLE_KEYS: ReadonlyArray<MediaRole> = MEDIA_ROLES;
  * `required_msg_media` is deliberately absent.
  */
 export type FieldMediaBundleKey =
-	| "label_media"
-	| "help_media"
-	| RetainedFormMediaRole;
+	"label_media" | "help_media" | RetainedFormMediaRole;
 
 /**
  * Where a media reference lives in the blueprint. The discriminator

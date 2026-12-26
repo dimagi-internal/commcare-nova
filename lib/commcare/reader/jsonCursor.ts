@@ -169,8 +169,7 @@ export type ContainerClaim = Claim<"take" | "derived" | "drop" | "account">;
 
 /** The class of a container's elements: one for all, or one per element by what it holds. */
 export type ElementClass =
-	| string
-	| ((element: Readonly<Record<string, unknown>>) => string);
+	string | ((element: Readonly<Record<string, unknown>>) => string);
 
 function classOf(
 	cls: ElementClass,

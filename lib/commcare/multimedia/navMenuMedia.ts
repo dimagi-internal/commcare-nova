@@ -194,8 +194,7 @@ export type NavigationImageReference = IconRef | { readonly address: string };
 
 /** A localized recording can use a saved reference outside the asset manifest. */
 export type NavigationAudioReference =
-	| MediaAssetId
-	| { readonly address: string };
+	MediaAssetId | { readonly address: string };
 
 /** The local-suite nav node + the app_strings entries its media locales
  *  resolve against. `strings` is empty when the carrier has no media. */

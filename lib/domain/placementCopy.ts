@@ -27,8 +27,7 @@ export const PLACEMENT_LABELS = [
 	"advanced-menu",
 ] as const;
 export type PlacementLabel =
-	| (typeof PLACEMENT_LABELS)[number]
-	| { readonly answerPath: string };
+	(typeof PLACEMENT_LABELS)[number] | { readonly answerPath: string };
 
 /** A place's words, folded into a sentence ("from Case Management to Save
  *  to Case"). */

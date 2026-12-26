@@ -54,8 +54,7 @@ export interface LookupWorkbookUploadTransport {
 }
 
 export type SelectedWorkbookUpload =
-	| { readonly ok: true; readonly uploadId: string }
-	| Refusal;
+	{ readonly ok: true; readonly uploadId: string } | Refusal;
 
 const PART_NOT_SENT =
 	"Nova couldn't send this workbook. You can check your connection and try again.";

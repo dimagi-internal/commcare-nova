@@ -21,12 +21,7 @@ export type FrozenOccurrenceDisposition =
 	| "DDL";
 
 export type FrozenEntityKind =
-	| "module"
-	| "form"
-	| "field"
-	| "user_property"
-	| "user_type"
-	| "persona";
+	"module" | "form" | "field" | "user_property" | "user_type" | "persona";
 
 export type FrozenEntitySurface =
 	| "xpath-ast"

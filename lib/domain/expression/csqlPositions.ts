@@ -46,11 +46,7 @@ import type { CheckPath, Expression, Term } from "./types";
 import { isConditionArm, isRelationPath } from "./types";
 
 export type CsqlPosition =
-	| "query"
-	| "anchor"
-	| "server-value"
-	| "raw"
-	| "runtime";
+	"query" | "anchor" | "server-value" | "raw" | "runtime";
 
 /** Positions by `csqlPositionKey(path)`. */
 export type CsqlPositionMap = ReadonlyMap<string, CsqlPosition>;

@@ -128,11 +128,7 @@ import type { WireComparison, WireExpr, WirePath, WireStep } from "./tree";
 
 export type SearchInputInstanceId = `search-input:${string}`;
 export type WireTarget =
-	| "xform"
-	| "suite"
-	| "hq-json"
-	| "csql-runtime"
-	| "preview";
+	"xform" | "suite" | "hq-json" | "csql-runtime" | "preview";
 
 export interface WireTermBindings {
 	/** The form node at which a case operation’s expression is written. */

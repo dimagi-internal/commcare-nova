@@ -43,10 +43,7 @@ export const CONNECT_BLOCK_SHAPES = {
 >;
 
 export type ConnectBlock =
-	| "learn_module"
-	| "assessment"
-	| "deliver_unit"
-	| "task";
+	"learn_module" | "assessment" | "deliver_unit" | "task";
 type CalculationSlot =
 	| "assessment_user_score"
 	| "deliver_entity_id"

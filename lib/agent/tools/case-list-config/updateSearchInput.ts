@@ -66,8 +66,7 @@ export interface UpdateSearchInputSuccess {
 }
 
 export type UpdateSearchInputResult =
-	| UpdateSearchInputSuccess
-	| { error: string };
+	UpdateSearchInputSuccess | { error: string };
 
 export const updateSearchInputTool = {
 	description: `Replace a Search question or hidden value, preserving its identity. ${SEARCH_INPUT_LOOKUP_ORDER_SENTENCE} ${RESERVED_SEARCH_INPUT_NAMES_SENTENCE}`,

@@ -82,9 +82,7 @@ const nova = (rule: string): Cell => ({
  * - `search-result-sequence`: `join`, `sum`, `min` or `max` over a property
  *   of every Search result (`ruleSets.ts::searchResultCollectionArgument`). */
 export type CallShape =
-	| "answer-condition"
-	| "case-leaf-text"
-	| "search-result-sequence";
+	"answer-condition" | "case-leaf-text" | "search-result-sequence";
 
 /** The facts of the place a call stands, beyond its slot. */
 export interface CallFacts {

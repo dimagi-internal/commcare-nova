@@ -15,8 +15,7 @@ import {
 	type RelationPath,
 } from "./types";
 export type RelationEvaluationScopeIssue =
-	| "mixed-property-scopes"
-	| "unrebasable-relation-scope";
+	"mixed-property-scopes" | "unrebasable-relation-scope";
 export class RelationEvaluationScopeError extends Error {
 	readonly reason: RelationEvaluationScopeIssue;
 	constructor(reason: RelationEvaluationScopeIssue, detail: string) {

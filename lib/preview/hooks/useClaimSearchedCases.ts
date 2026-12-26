@@ -62,8 +62,7 @@ import { invalidateCaseData } from "./caseDataInvalidation";
  *  screen no longer showing; the claim row, if written, stays the earlier
  *  worker's. */
 export type ClaimOutcome =
-	| ClaimSearchedCasesResult
-	| { readonly kind: "superseded" };
+	ClaimSearchedCasesResult | { readonly kind: "superseded" };
 
 const CLAIM_TRANSPORT_MESSAGE =
 	"Couldn't open this case. Try again in a moment.";

@@ -3,11 +3,7 @@ import type { XPathRuntimeValue } from "./runtimeValues";
 import { javaInt32 } from "./scalarJavaRosaFunctions";
 
 export type VolatileFunctionName =
-	| "now"
-	| "today"
-	| "random"
-	| "uuid"
-	| "encrypt-iv";
+	"now" | "today" | "random" | "uuid" | "encrypt-iv";
 
 export interface VolatileObservation {
 	readonly name: VolatileFunctionName;

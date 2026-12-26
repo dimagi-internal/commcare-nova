@@ -186,9 +186,7 @@ export interface ModuleReferenceSlot {
 }
 
 export type ReferenceSlot =
-	| FieldReferenceSlot
-	| FormReferenceSlot
-	| ModuleReferenceSlot;
+	FieldReferenceSlot | FormReferenceSlot | ModuleReferenceSlot;
 
 // ── Field-kind applicability groups ───────────────────────────────
 //

@@ -137,10 +137,7 @@ export function isXPathCoreNull(value: unknown): value is XPathCoreNull {
 }
 
 export type XPathRuntimeValue =
-	| XPathValue
-	| XPathNodeSet
-	| XPathSequence
-	| XPathCoreNull;
+	XPathValue | XPathNodeSet | XPathSequence | XPathCoreNull;
 
 export function isXPathNodeSet(value: unknown): value is XPathNodeSet {
 	return value instanceof XPathNodeSet;

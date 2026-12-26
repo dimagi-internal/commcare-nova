@@ -34,10 +34,7 @@ import { isLocaleFileKey, isPythonSpace, pythonStrip } from "./localeFile";
 import surface from "./surface/surface.json";
 
 export type TranslationKeyOwner =
-	| "generated"
-	| "language-name"
-	| "target"
-	| "not-its-own";
+	"generated" | "language-name" | "target" | "not-its-own";
 
 const APP_STRING_ID_PREFIX = "app-string-id:";
 

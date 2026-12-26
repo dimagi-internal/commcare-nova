@@ -88,9 +88,7 @@ export interface ParentCaseSelection {
  * composition boundary after blank inputs and empty owner-id expressions have
  * been removed, so the running app never guesses from client-side syntax. */
 export type CaseQueryConstraintSource =
-	| "unconstrained"
-	| "worker-search"
-	| "authored-rules";
+	"unconstrained" | "worker-search" | "authored-rules";
 
 /** What the client can truthfully say about a settled query result. */
 export type CaseQueryConstraintContext = CaseQueryConstraintSource;
@@ -259,8 +257,7 @@ export type LoadCaseCountResult =
 	| ReadErrorResult;
 
 export type LoadPersonaOwnedCaseCountResult =
-	| LoadCaseCountResult
-	| PreviewUnavailableResult;
+	LoadCaseCountResult | PreviewUnavailableResult;
 
 /**
  * Result of `claimSearchedCasesAction`: the running worker claimed the cases

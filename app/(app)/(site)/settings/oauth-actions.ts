@@ -15,8 +15,7 @@ import { log } from "@/lib/logger";
 // ── Types ──────────────────────────────────────────────────────────
 
 export type RevokeResult =
-	| { success: true }
-	| { success: false; error: string };
+	{ success: true } | { success: false; error: string };
 
 // ── Action ─────────────────────────────────────────────────────────
 

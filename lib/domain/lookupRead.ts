@@ -94,9 +94,7 @@ export function readMemberIds(read: LookupRead): readonly LookupMemberId[] {
 /** Why a question's choices can't read `read`: a value detail's own value,
  * or a detail filter holding an opening square bracket. */
 export type QuestionChoiceReadProblem =
-	| "value-detail"
-	| "bracket-filter"
-	| "column-reference";
+	"value-detail" | "bracket-filter" | "column-reference";
 
 export function questionChoiceReadProblem(
 	read: LookupRead,

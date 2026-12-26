@@ -64,8 +64,7 @@ export interface ComparedType {
 /** Device equalities and value branches link properties even in a slot
  *  with no literals. Only the full set of slots can decide their types. */
 export type ComparedEvidence =
-	| ComparedType
-	| { readonly peers: readonly string[] };
+	ComparedType | { readonly peers: readonly string[] };
 
 function keyOf(one: { caseType: string; property: string }): string {
 	return JSON.stringify([one.caseType, one.property]);

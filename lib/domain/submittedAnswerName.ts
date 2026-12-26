@@ -5,12 +5,7 @@
  * subtree when it recognizes an action.
  */
 export type SubmittedAction =
-	| "stock"
-	| "case"
-	| "registration"
-	| "fixture"
-	| "schema"
-	| "sync";
+	"stock" | "case" | "registration" | "fixture" | "schema" | "sync";
 
 export function submittedAction(
 	name: string,

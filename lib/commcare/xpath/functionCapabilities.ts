@@ -75,11 +75,7 @@ export const CSQL_QUERY_FUNCTIONS: ReadonlySet<string> = new Set(
 );
 
 export type JavaRosaFunctionCapability =
-	| "native"
-	| "lowered"
-	| "path-initializer"
-	| "context-handler"
-	| "unsupported";
+	"native" | "lowered" | "path-initializer" | "context-handler" | "unsupported";
 
 export function javaRosaFunctionCapability(
 	name: string,

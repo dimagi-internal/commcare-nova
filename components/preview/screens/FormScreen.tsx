@@ -495,9 +495,7 @@ function describeSubmissionRejection(
  * layer doesn't re-walk the failure shape.
  */
 type SubmitStatus =
-	| { kind: "idle" }
-	| { kind: "running" }
-	| { kind: "error"; message: string };
+	{ kind: "idle" } | { kind: "running" } | { kind: "error"; message: string };
 
 interface SubmissionContextSnapshot {
 	readonly scopeEpoch: number;

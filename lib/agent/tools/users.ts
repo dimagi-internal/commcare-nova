@@ -255,8 +255,7 @@ interface UserResultFacts {
 }
 type MutationResult = (MutationSuccess & UserResultFacts) | { error: string };
 type AddMutationResult =
-	| (MutationSuccess & { uuids: Uuid[] })
-	| { error: string };
+	(MutationSuccess & { uuids: Uuid[] }) | { error: string };
 
 function missing(kind: string, uuid: string): { error: string } {
 	return {

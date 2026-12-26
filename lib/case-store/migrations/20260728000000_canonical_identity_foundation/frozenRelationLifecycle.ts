@@ -740,10 +740,7 @@ export function resolveFrozenRelationInventory(
 }
 
 export type FrozenFoldFamilyObjectKind =
-	| "relation"
-	| "constraint"
-	| "trigger"
-	| "routine";
+	"relation" | "constraint" | "trigger" | "routine";
 
 export const FROZEN_FOLD_FAMILY_OBJECT_KEYS = [
 	"constraint:public:app_change_fold_baselines_change_fkey",

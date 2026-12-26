@@ -11,8 +11,7 @@ import tablerEyeOff from "@iconify-icons/tabler/eye-off";
  * and interpolating it produces "You would not have them on their device".
  */
 export type PreviewWorkerLabel =
-	| { readonly kind: "me" }
-	| { readonly kind: "persona"; readonly name: string };
+	{ readonly kind: "me" } | { readonly kind: "persona"; readonly name: string };
 
 /** "your" / "Amara's" — the possessive that fits the sentence. */
 function possessive(worker: PreviewWorkerLabel): string {

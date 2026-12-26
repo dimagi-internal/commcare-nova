@@ -209,8 +209,7 @@ export function setvalueText(
 
 /** The outcome of one cast: the text Preview holds, or Core's refusal. */
 export type AnswerCast =
-	| { readonly ok: true; readonly text: string }
-	| { readonly ok: false };
+	{ readonly ok: true; readonly text: string } | { readonly ok: false };
 
 const REFUSED: AnswerCast = { ok: false };
 
