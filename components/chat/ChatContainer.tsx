@@ -273,6 +273,7 @@ function createChatInstance(
 	reconcilerCtxRef: { current: ReconcilerContextValue | null },
 	ownUserIdRef: { current: string | undefined },
 	pendingAnswerAttachmentsRef: { current: AttachmentRef[] },
+	threadSelectionRef: { current: number },
 	threadHydrationStateRef: {
 		current: "ready" | "pending" | "failed";
 	},
@@ -342,6 +343,9 @@ function createChatInstance(
 					throw new Error("This conversation is no longer open.");
 				}
 				const redrive = chatRequestIsRedrive(trigger, body, continuation);
+				// A new send takes priority over a pending History selection,
+				// even across a same-thread background refresh.
+				if (!redrive) threadSelectionRef.current++;
 				continuation.markSubmitted(redrive);
 				return {
 					api,
@@ -847,6 +851,7 @@ export function ChatContainer({
 	const pendingResumeRef = useRef<string | null>(
 		initialThread?.active_stream_id ? initialThread.thread_id : null,
 	);
+	const threadSelectionRef = useRef(0);
 	/** One-shot: the next `beginRun` belongs to a reconnected (live resume) or
 	 *  RE-DRIVEN (instance death) BUILD run, so its build-vs-edit capture must
 	 *  preserve "started as a build" even though canonical genesis means
@@ -979,6 +984,7 @@ export function ChatContainer({
 				reconcilerCtxRef,
 				ownUserIdRef,
 				pendingAnswerAttachmentsRef,
+				threadSelectionRef,
 				threadHydrationStateRef,
 				projectToast,
 				scopeEpoch,
@@ -1109,7 +1115,6 @@ export function ChatContainer({
 	const chatRef = useRef(chat);
 	chatRef.current = chat;
 	const activeThreadReadsRef = useRef(new Set<AbortController>());
-	const threadSelectionRef = useRef(0);
 	const sourceRetryRef = useRef<AbortController | null>(null);
 	const [preparingRejectedSources, setPreparingRejectedSources] =
 		useState(false);
