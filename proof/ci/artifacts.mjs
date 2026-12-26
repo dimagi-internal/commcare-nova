@@ -84,11 +84,36 @@ export function statusOf(error) {
 export async function findArtifact(service, name) {
 	try {
 		const { artifact } = await service.getArtifact(name);
+		if (artifact?.name !== name)
+			throw new ArtifactServiceError(
+				`The service did not return the requested artifact ${name}.`,
+			);
 		return artifact;
 	} catch (error) {
 		if (error?.name === "ArtifactNotFoundError") return undefined;
 		throw error;
 	}
+}
+
+/**
+ * @actions/artifact skips comparison when expectedHash is missing or empty.
+ * Every download, raw or archived, must carry the service's SHA-256 and pass
+ * the comparison before its staging directory can reach a consumer.
+ */
+export async function downloadVerified(service, artifact, options) {
+	const { id, name, digest } = artifact;
+	if (typeof digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(digest))
+		throw new ArtifactServiceError(
+			`Artifact ${name} (id ${id}) has no valid SHA-256 digest.`,
+		);
+	const { digestMismatch } = await service.downloadArtifact(id, {
+		...options,
+		expectedHash: digest,
+	});
+	if (digestMismatch !== false)
+		throw new ArtifactServiceError(
+			`Artifact ${name} (id ${id}) failed digest validation against ${digest}.`,
+		);
 }
 
 /**
@@ -156,16 +181,10 @@ export async function download(artifact) {
 	const artifacts = await client();
 	const directory = await mkdtemp(join(tmpdir(), "proof-download-"));
 	try {
-		const { digestMismatch } = await artifacts.downloadArtifact(artifact.id, {
+		await downloadVerified(artifacts, artifact, {
 			path: directory,
 			skipDecompress: true,
-			expectedHash: artifact.digest,
 		});
-		if (digestMismatch) {
-			throw new ArtifactServiceError(
-				`The artifact ${artifact.name} (id ${artifact.id}) downloaded with bytes whose sha256 is not the ${artifact.digest} the service lists for it, so it was not used.`,
-			);
-		}
 		const files = await readdir(directory);
 		if (files.length !== 1) {
 			throw new ArtifactServiceError(

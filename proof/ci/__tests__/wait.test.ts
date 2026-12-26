@@ -169,12 +169,31 @@ it("looks once with --once and leaves the destinations as they were", async () =
 	await expect(readdir(join(scratch, "lane"))).rejects.toThrow();
 });
 
+it.each(["", "sha256:bad"])(
+	"refuses a corpus with missing or malformed digest %j before fetching any bytes",
+	async (digest) => {
+		// The service omits the digest field for an empty value.
+		service.put(NAMES.corpus, await corpus(), digest);
+		service.put(NAMES.queue, Buffer.from(QUEUE));
+		const result = await wait();
+		expect([result.code, result.record.outcome]).toEqual([2, "failed"]);
+		expect(result.stderr).toContain("no valid SHA-256 digest");
+		expect(
+			service.calls.some((call) => call.method === "GetSignedArtifactURL"),
+		).toBe(false);
+		expect(await readdir(destinations().corpus)).toEqual([]);
+		await expect(readFile(destinations().queue)).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+	},
+);
+
 it("refuses a corpus whose bytes are not the digest the service lists", async () => {
 	service.put(NAMES.corpus, await corpus(), `sha256:${"0".repeat(64)}`);
 	service.put(NAMES.queue, Buffer.from(QUEUE));
 	const result = await wait();
 	expect([result.code, result.record.outcome]).toEqual([2, "failed"]);
-	expect(result.stderr).toContain("whose sha256 is not");
+	expect(result.stderr).toContain("failed digest validation");
 	expect(await readdir(destinations().corpus)).toEqual([]);
 	await expect(readFile(destinations().queue)).rejects.toThrow();
 });

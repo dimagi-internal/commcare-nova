@@ -6578,8 +6578,10 @@ written from where a pull request's own run read documents from the store
   while later runs may publish new ones. A pull request that changes no proof input
   finds every group cached, and its lane is setup, the audit sample and the
   gate. Reports and store saves download each artifact into its own named
-  directory, including a single match; only a digest-verified download becomes
-  visible to consumers, and a failed artifact does not prevent downloading
+  directory, including a single match. The named downloader and the raw
+  queue and corpus fetches require a SHA-256 digest from GitHub and compare
+  it with the downloaded bytes. Only verified downloads reach consumers.
+  A failed artifact does not prevent downloading
   the other lanes' evidence. Each week it runs both profiles whole and fresh, which replace the
   snapshot, and then the sampled comparisons. A scheduled night or week that fails, or cannot save the
   store, opens an issue written from the lanes' verdicts (`python3 -m

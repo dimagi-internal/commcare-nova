@@ -573,6 +573,9 @@ harness keeps, each with its reason.
     empty store, never a missing-directory refusal. Runner exceptions fail
     the shard; only the server's check statuses 0 and 1 defer to the gate,
     and an absent shard output fails its upload.
+    The lane's downloaders require the service's SHA-256 digest for every
+    archive and raw file they consume. An optional artifact may be absent.
+    If present, it must have a valid digest and its bytes must match.
     Verdict and packed-store downloads retain artifact-named directories even
     for one artifact. Failed downloads remain outside consumers' paths, and
     independent artifacts are still downloaded before reporting the failure.
