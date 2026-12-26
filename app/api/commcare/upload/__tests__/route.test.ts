@@ -372,6 +372,48 @@ describe("POST /api/commcare/upload — answering with the record", () => {
 		expect(Object.hasOwn(body, "preview_target_facts")).toBe(false);
 	});
 
+	it("returns the accepted upload's receipt without reading Preview or deployment details after access ends", async () => {
+		const sent = [
+			{
+				kind: "app",
+				novaResourceId: "app-1",
+				remoteId: "hq-abc",
+				pushedIdentity: null,
+			},
+		] as const;
+		vi.mocked(publishAppToHq).mockResolvedValueOnce({
+			landed: true,
+			refusal: null,
+			hqAppAction: "updated",
+			appPreviewNote: null,
+			logoStep: null,
+			deployment: null,
+			sent,
+			checks: [],
+			artifact: {
+				server: "production",
+				domain: DOMAIN,
+				hqAppId: "hq-abc",
+				sections: [],
+			},
+			warnings: [],
+			projectSpaceCompatibility: null,
+			hqAppUrl: `https://www.commcarehq.org/a/${DOMAIN}/apps/view/hq-abc/`,
+			placements: { recorded: 0, moved: 0 },
+		});
+		const { status, body } = await read(
+			await POST(req({ domain: DOMAIN, appName: "App", appId: "app-1" })),
+		);
+		expect(status).toBe(200);
+		expect(body).toMatchObject({ success: true, deployment: null, sent });
+		expect(body).not.toHaveProperty("preview_project_space");
+		expect(body).not.toHaveProperty("preview_target_facts");
+		expect(previewDeploymentAnswerFor).not.toHaveBeenCalled();
+		expect(landedDeploymentKept).not.toHaveBeenCalled();
+		expect(landedFirstPublish).not.toHaveBeenCalled();
+		expect(currentResourceIdentities).not.toHaveBeenCalled();
+	});
+
 	it("names a lookup table an earlier publish left behind", async () => {
 		/* The client cannot work this out for itself: a table deleted on
 		 * CommCare HQ and recreated by the next push also supersedes its

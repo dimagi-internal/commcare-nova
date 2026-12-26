@@ -6950,7 +6950,9 @@ describe("named installations on a destination", () => {
 						return;
 					}
 					if (entitled) {
-						expect(finished).toMatchObject({ landed: true });
+						// The earlier call sent the content. This call only
+						// confirms the prepared practice installation.
+						expect(finished).toMatchObject({ landed: true, sent: [] });
 						expect((await mapping()).pushed_revision).not.toBeNull();
 						const evidence = await readEntryPointEvidence(SCOPE, TARGET);
 						expect(evidence.manifest).toMatchObject({

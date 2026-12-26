@@ -379,8 +379,12 @@ export async function POST(req: NextRequest) {
 		 * `commcare_project` has two real answers and Nova must name
 		 * neither. Null where the read faulted: the answer then carries
 		 * neither key, the tab keeps what it holds, and the stream's
-		 * deployment lane brings the new answer. */
-		const preview = await previewDeploymentAnswerFor(scope);
+		 * deployment lane brings the new answer. A receipt without the
+		 * deployment also carries no fresh Preview settings. */
+		const preview =
+			outcome.landed && outcome.deployment === null
+				? null
+				: await previewDeploymentAnswerFor(scope);
 		/* The settings the project space keeps in CommCare HQ, with the date
 		 * of the read this publish left, or null. A read that faulted leaves
 		 * the key out rather than failing an answer whose publish may have

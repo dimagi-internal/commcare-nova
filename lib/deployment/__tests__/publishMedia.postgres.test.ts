@@ -51,6 +51,7 @@ import { restoreApp, softDeleteApp } from "@/lib/db/apps";
 import { openRemoteWrite } from "@/lib/db/openRemoteWrite";
 import { deleteCommCareSettings } from "@/lib/db/settings";
 import type { BlueprintDoc, MediaAssetId } from "@/lib/domain";
+import { log } from "@/lib/logger";
 import { createLookupTable, replaceLookupRows } from "@/lib/lookup/service";
 import { PLAN_FEATURE_IDS } from "@/lib/publish/planFeatures";
 import { streamAsset } from "@/lib/storage/media";
@@ -63,6 +64,7 @@ import {
 } from "../remoteChanges";
 import type { PublishOutcome } from "../service";
 import {
+	type HqManagementGrant,
 	readAppBaseline,
 	readDeployment,
 	readTargetIdentity,
@@ -213,10 +215,11 @@ async function seed(doc: BlueprintDoc) {
 function publish(
 	doc: BlueprintDoc,
 	discardRemoteChanges?: readonly RemoteChangeDiscard[],
+	requireOperation?: HqManagementGrant,
 ): Promise<PublishOutcome> {
 	return publishAppToHq({
 		requireHqImport: null,
-		scope: SCOPE,
+		scope: { ...SCOPE, requireOperation },
 		...TARGET,
 		doc,
 		compiledAtSeq: 0,
@@ -572,6 +575,68 @@ it.each(["refresh", "take"] as const)(
 				[WIRE]: "acknowledged-image",
 				[other]: "hq-sign",
 			});
+		});
+	},
+);
+
+it.each(["final receipt", "media recheck"] as const)(
+	"keeps an accepted import and withholds the deployment when the %s grant read faults",
+	async (stage) => {
+		const media = stage === "media recheck";
+		const doc = await seed(
+			media ? withImage(clinicVisitsDocument()) : clinicVisitsDocument(),
+		);
+		const fault = Object.assign(new Error("unavailable private grant detail"), {
+			code: "57P01",
+		});
+		await withPeer(async (peer) => {
+			accepted(peer, 201);
+			serve(peer, "source-shell");
+			accepted(peer, 200);
+			serve(peer, "source-live");
+			const outcome = await publish(doc, undefined, async (tx) => {
+				if (saves.at(HQ_APP) !== 2) return;
+				if (media) {
+					const held = await tx
+						?.selectFrom("hq_remote_writes")
+						.select("id")
+						.where("write_kind", "=", "media")
+						.where(openRemoteWrite)
+						.executeTakeFirst();
+					if (held) throw fault;
+				} else if (!tx) throw fault;
+			});
+			expect(outcome).toMatchObject({
+				landed: true,
+				deployment: null,
+				sent: [expect.objectContaining({ kind: "app", remoteId: HQ_APP })],
+				artifact: { hqAppId: HQ_APP },
+				warnings: media
+					? [expect.stringContaining("couldn't confirm access")]
+					: [],
+			});
+			expect((await readAppBaseline(SCOPE, TARGET))?.origin).toBe("push");
+			expect((await readDeployment(SCOPE, TARGET))?.deployment.state).toBe(
+				"uploaded",
+			);
+			expect(await openMediaWrites()).toEqual([]);
+			expect(requests(peer).filter((line) => line.startsWith("POST "))).toEqual(
+				[`POST ${IMPORT}`, `POST ${IMPORT}`],
+			);
+			expect(log.error).toHaveBeenCalledWith(
+				"[deployment] deployment details unavailable after an import landed",
+				undefined,
+				{
+					appId: APP,
+					domain: "clinic",
+					after: "publish",
+					errorName: "Error",
+					errorCode: "57P01",
+				},
+			);
+			expect(
+				JSON.stringify([outcome, vi.mocked(log.error).mock.calls]),
+			).not.toContain(fault.message);
 		});
 	},
 );

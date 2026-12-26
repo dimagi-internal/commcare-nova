@@ -2908,7 +2908,9 @@ export async function publishAppToHq(
 					: undefined,
 			);
 			acknowledgedInstallationWrite = undefined; // The import record settled its own admission.
-			noteSent(imported);
+			// Completing a practice installation records the previously
+			// accepted import without sending the app again.
+			if (importAdmission) noteSent(imported);
 			if (pendingContent && imported.pushToken)
 				pendingContent = {
 					...pendingContent,
@@ -2923,13 +2925,31 @@ export async function publishAppToHq(
 			 * (`landedRecord` null), and no media goes, since its admission
 			 * needs `edit`. */
 			let landedRecord = imported.deployment;
-			function mediaStopWarning(error: unknown): string {
+			function withholdDeployment(error: unknown): void {
+				landedRecord = null;
+				if (error instanceof DeploymentCredentialInactiveError) return;
+				log.error(
+					"[deployment] deployment details unavailable after an import landed",
+					undefined,
+					{
+						appId: input.scope.appId,
+						domain,
+						after: "publish",
+						errorName: error instanceof Error ? error.name : typeof error,
+						errorCode: faultCode(error),
+					},
+				);
+			}
+			function mediaStopWarning(
+				error: unknown,
+				stage: "admission" | "grant",
+			): string {
 				if (error instanceof HqConnectionChangedError)
 					return MEDIA_NOT_SENT_AFTER_CONNECTION_WARNING;
 				if (error instanceof DeploymentCredentialInactiveError) {
 					// The client lost its Nova grant after admission. It can
 					// learn what its upload sent, but no more about the Project.
-					landedRecord = null;
+					withholdDeployment(error);
 					return "CommCare HQ received the app, but this client lost access before Nova could send all its pictures and sounds. You can check the client's access and publish again.";
 				}
 				if (error instanceof DeploymentEndedError)
@@ -2940,7 +2960,9 @@ export async function publishAppToHq(
 					if (error.code === "stale")
 						return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
 				}
-				throw error;
+				if (stage === "admission") throw error;
+				withholdDeployment(error);
+				return "CommCare HQ received the app. Nova couldn't confirm access to send the remaining pictures and sounds. You can check the files in CommCare HQ and publish again.";
 			}
 
 			if (!prepareContent && !resumed && imported.pushToken !== null)
@@ -3041,7 +3063,7 @@ export async function publishAppToHq(
 						comparedFiles,
 						writeKind: "media",
 						requireHqImport: requireProfileImport,
-					}).catch(mediaStopWarning);
+					}).catch((error: unknown) => mediaStopWarning(error, "admission"));
 					if (
 						typeof mediaAdmission === "string" ||
 						mediaAdmission.kind !== "admitted"
@@ -3089,7 +3111,7 @@ export async function publishAppToHq(
 						await recheckPublishAuthority(sendingScope, target, fence);
 					} catch (error) {
 						await settleQuietly([mediaAdmission.writeId], { kind: "settled" });
-						warnings.push(mediaStopWarning(error));
+						warnings.push(mediaStopWarning(error, "grant"));
 						break;
 					}
 					const part = await uploadMediaBytes(
@@ -3287,14 +3309,20 @@ export async function publishAppToHq(
 
 			// A successful import need not send media at all. The grant can
 			// end while HQ accepts the app or confirms files already there.
-			// Only the caller's own receipt survives a lost Nova grant.
+			// If the grant or setup read fails after the import committed,
+			// return the caller's own receipt without the deployment.
+			let artifact: SetupArtifact | undefined;
 			if (landedRecord !== null) {
 				try {
 					await input.scope.requireOperation?.();
+					artifact = await setupArtifactFor(
+						input.scope,
+						landedRecord,
+						doc,
+						organization,
+					);
 				} catch (error) {
-					if (!(error instanceof DeploymentCredentialInactiveError))
-						throw error;
-					landedRecord = null;
+					withholdDeployment(error);
 				}
 			}
 			return {
@@ -3327,20 +3355,14 @@ export async function publishAppToHq(
 				/* Without the record, the document's own steps for the app it
 				 * sent, as for a caller with no deployment to speak for. */
 				artifact:
-					landedRecord === null
-						? buildSetupArtifact({
-								doc,
-								server: input.server,
-								domain,
-								hqAppId: result.appId,
-								organization: null,
-							})
-						: await setupArtifactFor(
-								input.scope,
-								landedRecord,
-								doc,
-								organization,
-							),
+					artifact ??
+					buildSetupArtifact({
+						doc,
+						server: input.server,
+						domain,
+						hqAppId: result.appId,
+						organization: null,
+					}),
 				warnings,
 				projectSpaceCompatibility: preflight.projectSpaceCompatibility,
 				hqAppUrl: hqAppUrlFor(input.server, domain, result.appId),
