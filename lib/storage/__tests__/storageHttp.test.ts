@@ -1,6 +1,10 @@
 import { once } from "node:events";
 import { createServer, type RequestListener } from "node:http";
-import { GoogleAuth, PassThroughClient } from "google-auth-library";
+import {
+	GoogleAuth,
+	OAuth2Client,
+	PassThroughClient,
+} from "google-auth-library";
 import { expect, it, vi } from "vitest";
 
 // Keep the real Storage transport, including its retry predicate, upload
@@ -9,11 +13,12 @@ import { expect, it, vi } from "vitest";
 async function withBucket(
 	respond: RequestListener,
 	run: (storage: typeof import("../media")) => Promise<void>,
+	identity: PassThroughClient | OAuth2Client = new PassThroughClient(),
 ) {
 	const server = createServer(respond);
 	const client = vi
 		.spyOn(GoogleAuth.prototype, "getClient")
-		.mockResolvedValue(new PassThroughClient());
+		.mockResolvedValue(identity);
 	try {
 		server.listen(0, "127.0.0.1");
 		await once(server, "listening");
@@ -26,6 +31,7 @@ async function withBucket(
 			"/nonexistent/nova-storage-test.json",
 		);
 		vi.stubEnv("GOOGLE_CLOUD_PROJECT", "storage-test");
+		vi.stubEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com");
 		vi.stubEnv("NOVA_MEDIA_BUCKET", "storage-test");
 		vi.resetModules();
 		await run(await import("../media"));
@@ -40,6 +46,24 @@ async function withBucket(
 		}
 	}
 }
+
+it("refuses credentials for a different Google service domain before sending a bucket request", async () => {
+	let requests = 0;
+	await withBucket(
+		(req, res) => {
+			requests++;
+			req.resume();
+			res.writeHead(404).end();
+		},
+		async ({ exportPartGeneration }) => {
+			await expect(exportPartGeneration("private")).rejects.toThrow(
+				/universe domain.*does not match/i,
+			);
+		},
+		new OAuth2Client({ universeDomain: "other.invalid" }),
+	);
+	expect(requests).toBe(0);
+});
 
 it("distinguishes missing export bytes, denied access and replay of a create-only upload", async () => {
 	await withBucket(
