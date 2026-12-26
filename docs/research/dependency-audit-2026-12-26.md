@@ -147,6 +147,9 @@ assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow
   question. The [replay filter](../../lib/chat/hydratedStepFilter.ts) also recognizes late cleanup in
   old streams by part ID. The tests check the durable chunk order and the stored message against a
   local Responses peer, then exercise a cold client with the earlier ordering.
+  A question from a failed step closes without asking for an answer.
+  An interrupted hosted tool search stays visible in the transcript. Only a complete
+  search and its result can travel together on the next model request.
 - The [model-aware options](https://github.com/vercel/ai/releases/tag/ai@7.1.8) and
   [cache breakpoint filter](https://github.com/vercel/ai/releases/tag/@ai-sdk%2Fopenai@4.0.136) retain
   the current strictness, compaction, encrypted reasoning and cache requests. Provider 4.0.43 and

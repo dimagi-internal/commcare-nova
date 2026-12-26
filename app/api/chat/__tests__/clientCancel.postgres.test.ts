@@ -2571,6 +2571,68 @@ describe("barrier persistence", () => {
 		).toMatchObject({ pendingChanges: 1 });
 	}, 30_000);
 
+	for (const through of ["start", "input", "output"] as const) {
+		it(`sends another turn after hosted discovery reached ${through}, carrying only a complete search pair`, async () => {
+			await seedFeedEditApp();
+			const first = peer.response();
+			first.hostedSearch(through);
+			if (through === "output") {
+				first.text("Available actions checked.");
+				first.finish();
+			} else {
+				first.fail("Invalid request.");
+			}
+			await responseText(await post(editTurnRequest()));
+			const { messages } = await threadRow(THREAD);
+			expect(messages.at(-1)?.parts).toContainEqual(
+				expect.objectContaining({
+					type: "tool-toolSearch",
+					state: through === "output" ? "output-available" : "output-error",
+				}),
+			);
+
+			const next = peer.response();
+			next.text("Ready to continue.");
+			next.finish();
+			const response = await post(
+				new Request("http://localhost/api/chat", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						appId: FEED_APP,
+						appReady: true,
+						threadId: THREAD,
+						messages: [
+							...messages,
+							{
+								id: "followup",
+								role: "user",
+								parts: [{ type: "text", text: "Continue." }],
+							},
+						],
+					}),
+				}),
+			);
+			expect(await responseText(response)).toContain("Ready to continue.");
+			const input = peer.requests[1].input;
+			if (!Array.isArray(input)) throw new Error("Missing follow-up input");
+			expect(
+				input
+					.filter(
+						(item) =>
+							item.type === "tool_search_call" ||
+							item.type === "tool_search_output",
+					)
+					.map((item) => item.type),
+			).toEqual(
+				through === "output" ? ["tool_search_call", "tool_search_output"] : [],
+			);
+			expect(
+				(await threadRow(THREAD)).messages.slice(0, messages.length),
+			).toEqual(messages);
+		});
+	}
+
 	it("does not call a final answer unfinished when hosted discovery occurs on the last allowed step", async () => {
 		await seedFeedEditApp();
 		const model = peer.response();

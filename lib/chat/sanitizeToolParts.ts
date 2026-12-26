@@ -1,5 +1,9 @@
 /**
- * Deploy-crossing history repair for the chat route.
+ * Model history repair for the chat route. The stored transcript is unchanged.
+ *
+ * A provider interruption can leave a hosted tool search with no input
+ * or no result. The UI accepts an error card for either. The Responses
+ * adapter requires a complete search call and output when replaying it.
  *
  * A thread's history can carry assistant tool parts the CURRENT tool
  * surface no longer accepts, two ways:
@@ -61,7 +65,15 @@ export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 			out.push(m);
 			continue;
 		}
-		let parts = [...m.parts];
+		let parts = m.parts.filter((part) => {
+			if (
+				part.type === "tool-toolSearch" ||
+				(part.type === "dynamic-tool" && part.toolName === "toolSearch")
+			) {
+				return part.state === "output-available" && !part.preliminary;
+			}
+			return true;
+		});
 		// Only a message carrying typed tool parts can fail the schema
 		// probe — everything else validates trivially.
 		if (parts.some((p) => p.type.startsWith("tool-"))) {

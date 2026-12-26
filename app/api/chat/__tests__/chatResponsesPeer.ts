@@ -197,7 +197,7 @@ export class ModelResponse {
 		});
 	}
 
-	hostedSearch(): void {
+	hostedSearch(through: "start" | "input" | "output" = "output"): void {
 		const call = {
 			type: "tool_search_call",
 			id: `search_${this.ordinal}`,
@@ -211,11 +211,13 @@ export class ModelResponse {
 			output_index: this.outputIndex,
 			item: call,
 		});
+		if (through === "start") return;
 		this.event({
 			type: "response.output_item.done",
 			output_index: this.outputIndex++,
 			item: call,
 		});
+		if (through === "input") return;
 		this.event({
 			type: "response.output_item.done",
 			output_index: this.outputIndex++,
