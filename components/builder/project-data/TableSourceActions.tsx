@@ -60,6 +60,7 @@ import {
 	separateTableRefused,
 	TAKE_HQ_TABLE_UNCHOSEN,
 	type TableSourceReview,
+	type TakeHqTableRequest,
 	takeHqTablePending,
 	takeHqTableReducer,
 	takeHqTableWorking,
@@ -260,12 +261,15 @@ function UseHqTableDialog({
 	const choiceOf = (key: string) =>
 		sources.find((source) => keyOf(source) === key);
 
-	/* Each answer is dispatched with the project space it read, and the
-	 * reducer drops one the person has since moved off. */
-	const read = async (key: string, notice: string | null = null) => {
+	const read = async (
+		key: string,
+		notice: string | null = null,
+		afterConfirmation?: TakeHqTableRequest,
+	) => {
 		const source = choiceOf(key);
 		if (source === undefined) return;
-		dispatch({ kind: "choose", key });
+		const request = { key };
+		dispatch({ kind: "choose", request, afterConfirmation });
 		try {
 			const answer = await reviewUseHqTableAction(
 				table.projectId,
@@ -275,19 +279,26 @@ function UseHqTableDialog({
 			);
 			dispatch(
 				answer.ok
-					? { kind: "read", key, review: answer.review, refusal: notice }
-					: { kind: "read", key, review: null, refusal: answer.message },
+					? { kind: "read", request, review: answer.review, refusal: notice }
+					: { kind: "read", request, review: null, refusal: answer.message },
 			);
 		} catch {
-			dispatch({ kind: "read", key, review: null, refusal: TRANSPORT_FAILURE });
+			dispatch({
+				kind: "read",
+				request,
+				review: null,
+				refusal: TRANSPORT_FAILURE,
+			});
 		}
 	};
 
 	const confirm = async () => {
 		const key = chosen;
 		const source = key === null ? undefined : choiceOf(key);
-		if (key === null || source === undefined || review === null) return;
-		dispatch({ kind: "confirm" });
+		if (key === null || !source?.connected || review === null || working)
+			return;
+		const request = { key };
+		dispatch({ kind: "confirm", request });
 		try {
 			const answer = await takeHqTableAction(
 				table.projectId,
@@ -301,22 +312,17 @@ function UseHqTableDialog({
 				return;
 			}
 			if (answer.reason === "review-moved") {
-				await read(key, answer.message);
+				await read(key, answer.message, request);
 				return;
 			}
 			dispatch({
 				kind: "confirmed",
-				key,
+				request,
 				refusal: answer.message,
-				...([
-					"not-found",
-					"not-permitted",
-					"state-changed",
-					"table-gone",
-				].includes(answer.reason) && { review: null }),
+				reason: answer.reason,
 			});
 		} catch {
-			dispatch({ kind: "confirmed", key, refusal: TRANSPORT_FAILURE });
+			dispatch({ kind: "confirmed", request, refusal: TRANSPORT_FAILURE });
 		}
 	};
 
@@ -335,7 +341,7 @@ function UseHqTableDialog({
 		>
 			<RadioGroup<string>
 				aria-label="Project space"
-				disabled={state.confirming}
+				disabled={state.confirming !== null}
 				onValueChange={(value) => void read(value)}
 			>
 				{sources.map((source) => (

@@ -73,6 +73,7 @@ import {
 import { PLAN_FEATURE_IDS } from "@/lib/publish/planFeatures";
 import { sharedVisitsBlueprint } from "@/proof/targeted/documents/sharedVisitEntries";
 import {
+	LOOKUP_TABLE_NOT_FOUND,
 	readHqTableSourcesView,
 	reviewUseHqTable,
 	takeHqTableForLookupTable,
@@ -591,43 +592,60 @@ describe("Create a separate table", () => {
 		});
 	});
 
-	it("stops at the app lock when deletion wins, before trying to copy the table", async () => {
-		const { copy } = await shared();
-		const review = await reviewSeparateTable(EDITOR_LOOKUP, copy.tableId);
-		if (!review.ok) throw new Error(review.message);
-		// A copy attempted before the app check would hit the storage refusal.
-		await sql`UPDATE lookup_storage_budgets SET capacity_bytes = used_bytes WHERE project_id = ${PROJECT}`.execute(
-			h.db(),
-		);
-		const result = await whileBlocked(
-			h,
-			(pg) =>
-				pg.query(
-					`UPDATE apps SET deleted_at = now(), recoverable_until = now() + interval '30 days' WHERE id = $1`,
-					[APP],
-				),
-			() =>
-				separateLookupTable(EDITOR_LOOKUP, copy.tableId, {
-					...review.review.suggested,
-					appIds: [APP],
-					reviewDigest: review.review.reviewDigest,
-				}),
-			async (settled) => {
-				expect(settled).toBe(false);
-			},
-			undefined,
-			"COMMIT",
-		);
-		expect(result).toEqual({
-			ok: false,
-			reason: "app-changed",
-			message: separateTableAppChanged("Facility visits"),
-		});
-		expect(
-			(await getLookupManifest(EDITOR_LOOKUP)).tables.map((table) => table.id),
-		).toEqual([copy.tableId]);
-		expect(Number((await h.readAppRow(APP))?.mutation_seq)).toBe(0);
-	});
+	it.each(["editor", "removed"] as const)(
+		"checks membership after a deletion wins the app lock before naming the app or copying data (%s)",
+		async (standing) => {
+			const { copy } = await shared();
+			const review = await reviewSeparateTable(EDITOR_LOOKUP, copy.tableId);
+			if (!review.ok) throw new Error(review.message);
+			// A copy attempted before the app check would hit the storage refusal.
+			await sql`UPDATE lookup_storage_budgets SET capacity_bytes = used_bytes WHERE project_id = ${PROJECT}`.execute(
+				h.db(),
+			);
+			const result = await whileBlocked(
+				h,
+				(pg) =>
+					pg.query(
+						`UPDATE apps SET deleted_at = now(), recoverable_until = now() + interval '30 days' WHERE id = $1`,
+						[APP],
+					),
+				() =>
+					separateLookupTable(EDITOR_LOOKUP, copy.tableId, {
+						...review.review.suggested,
+						appIds: [APP],
+						reviewDigest: review.review.reviewDigest,
+					}),
+				async (settled, pg) => {
+					expect(settled).toBe(false);
+					if (standing === "removed") {
+						await pg.query(
+							'DELETE FROM auth_member WHERE "userId" = $1 AND "organizationId" = $2',
+							[PUBLISHER, PROJECT],
+						);
+					}
+				},
+				undefined,
+				"COMMIT",
+			);
+			expect(result).toEqual(
+				standing === "removed"
+					? {
+							ok: false,
+							reason: "not-found",
+							message: LOOKUP_TABLE_NOT_FOUND,
+						}
+					: {
+							ok: false,
+							reason: "app-changed",
+							message: separateTableAppChanged("Facility visits"),
+						},
+			);
+			expect(
+				(await getLookupManifest(ADMIN_LOOKUP)).tables.map((table) => table.id),
+			).toEqual([copy.tableId]);
+			expect(Number((await h.readAppRow(APP))?.mutation_seq)).toBe(0);
+		},
+	);
 
 	it("waits for an app-bound writer that holds a chosen app before taking Project state, so both finish", {
 		timeout: 60_000,

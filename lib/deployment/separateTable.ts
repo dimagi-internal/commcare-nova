@@ -953,6 +953,7 @@ export async function separateLookupTable(
 		 * so a separation that asked for an app after Project state could wait
 		 * on it in a cycle (lib/lookup/CLAUDE.md § Valid writes). */
 		const lockApps = async (tx: Transaction<AppDatabase>) => {
+			let changed: string | undefined;
 			for (const appId of appIds) {
 				const app = await lockAppRow(tx, appId);
 				if (
@@ -960,7 +961,14 @@ export async function separateLookupTable(
 					app.deleted_at !== null ||
 					app.project_id !== scope.projectId
 				)
-					throw new AppMovedError(names.get(appId) ?? appId);
+					changed ??= appId;
+			}
+			if (changed !== undefined) {
+				// Membership may have ended during the app-row wait. This
+				// refusal exits before the write's own authority check, so
+				// authorize before naming even a previously reviewed app.
+				await authorizeLookupWriteInTransaction(tx, scope, "edit");
+				throw new AppMovedError(names.get(changed) ?? changed);
 			}
 		};
 		let newTableId: LookupTableId;
