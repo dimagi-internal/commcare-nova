@@ -9,18 +9,17 @@
  */
 
 import { ApiError, handleApiError } from "@/lib/apiError";
-import { requireAdmin } from "@/lib/auth-utils";
-import { getAdminUserDetail } from "@/lib/db/admin";
+import { adminApiQueries } from "@/lib/db/admin";
 
 export async function GET(
 	req: Request,
 	{ params }: { params: Promise<{ id: string }> },
 ) {
 	try {
-		await requireAdmin(req);
+		const queries = await adminApiQueries(req);
 		const { id: userId } = await params;
 
-		const response = await getAdminUserDetail(userId);
+		const response = await queries.detail(userId);
 		if (!response) {
 			throw new ApiError("User not found", 404);
 		}

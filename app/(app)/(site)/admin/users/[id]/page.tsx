@@ -14,9 +14,9 @@ import { UserProfileSection } from "./user-profile";
 import { UserUsageSection } from "./user-usage";
 
 /**
- * Admin user detail: in-page breadcrumb + three streamed sections.
+ * Admin user detail: in-page breadcrumb + four streamed sections.
  *
- * Auth is handled by the admin layout (requireAdminAccess). The global header
+ * Each streamed read verifies fresh admin access. The global header
  * is rendered by the root layout. Back navigation and breadcrumb trail live
  * in the page content, not the header.
  *

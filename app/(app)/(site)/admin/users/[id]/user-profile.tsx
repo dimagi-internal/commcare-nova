@@ -9,8 +9,7 @@
 import Image from "next/image";
 import { notFound } from "next/navigation";
 import { Badge } from "@/components/shadcn/badge";
-import { getSession } from "@/lib/auth-utils";
-import { getAdminUserProfile } from "@/lib/db/admin";
+import { adminPageQueries } from "@/lib/db/admin";
 import { formatRelativeDate } from "@/lib/utils/format";
 import { ImpersonateButton } from "./impersonate-button";
 
@@ -19,13 +18,11 @@ interface UserProfileSectionProps {
 }
 
 export async function UserProfileSection({ userId }: UserProfileSectionProps) {
-	const [user, session] = await Promise.all([
-		getAdminUserProfile(userId),
-		getSession(),
-	]);
+	const queries = await adminPageQueries();
+	const user = await queries.profile(userId);
 	if (!user) notFound();
 
-	const isSelf = session?.user?.id === userId;
+	const isSelf = queries.viewerId === userId;
 
 	return (
 		<div className="bg-nova-surface border border-nova-border rounded-lg p-6">

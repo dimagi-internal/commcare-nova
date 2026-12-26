@@ -86,7 +86,7 @@ const columns = columnHelper.columns([
 		cell: ({ getValue }) => <span className="tabular-nums">{getValue()}</span>,
 	}),
 	columnHelper.accessor("generations", {
-		header: "Generations",
+		header: "Requests",
 		cell: ({ getValue }) => <span className="tabular-nums">{getValue()}</span>,
 	}),
 	// Sort on `credits_remaining`: the figure an admin scans to find

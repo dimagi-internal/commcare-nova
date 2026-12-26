@@ -439,9 +439,8 @@ export async function requireAuth(): Promise<Session> {
  *
  * Reads the auth user's `role` directly from `auth_user` to bypass the
  * 5-minute session cookie cache, ensuring demotions take effect immediately.
- * If admin access was revoked, the session is deleted from Postgres (live
- * revocation) and the user is redirected to the landing page. Stale auth
- * cookies become harmless — the next `getSession()` returns null.
+ * A stale administrator session also gets a best-effort sign-out. Denial
+ * does not depend on the sign-out succeeding.
  */
 export async function requireAdminAccess(): Promise<Session> {
 	const session = await requireAuth();
@@ -456,10 +455,10 @@ export async function requireAdminAccess(): Promise<Session> {
 	 * so admin demotions take effect on the next page load, not after the
 	 * 5-minute cache window. */
 	if (!(await readsFreshAsAdmin(session.user.id))) {
-		/* Live revocation — sign out clears the session row and wipes auth
-		 * cookies so stale role data can't linger. */
-		const auth = await getAuth();
-		await auth.api.signOut({ headers: await headers() });
+		if (session.user.role === "admin") {
+			const auth = await getAuth();
+			await auth.api.signOut({ headers: await headers() }).catch(() => {});
+		}
 		redirect("/");
 	}
 	return session;

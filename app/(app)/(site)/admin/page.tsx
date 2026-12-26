@@ -5,7 +5,7 @@ import { AdminContentSkeleton } from "./skeletons";
 /**
  * Admin dashboard: streams the shell instantly, data via Suspense.
  *
- * Auth is handled by the admin layout (requireAdminAccess). The global header
+ * Each streamed read verifies fresh admin access. The global header
  * is rendered by the root layout. Title renders immediately. Stats and user
  * table stream in together via a single Suspense boundary.
  */

@@ -137,7 +137,7 @@ Animate with `motion/react` (never `framer-motion`). Time-bounded animations cle
 
 ## RSC + auth
 
-Pages are Server Components; the server layout is the auth gate (`requireAuth` / `requireAdminAccess` in an RSC parent, props down). Client code must NEVER re-gate on session state, push `'use client'` down to small leaves. The Better Auth client disables refetch-on-focus (the default briefly nulls session data on tab switch, which a re-gating client would misread as signed-out).
+Pages are Server Components. The layout checks entry, and every protected read authorizes on the server even when navigation reuses that layout. Admin sections use `adminPageQueries` in `lib/db/admin.ts` to share the fresh role check for one render request. Client code must NEVER re-gate on session state, push `'use client'` down to small leaves. The Better Auth client disables refetch-on-focus (the default briefly nulls session data on tab switch, which a re-gating client would misread as signed-out).
 
 Build recovery is URL-backed. The first `data-design-session` scope on
 `/build/new` immediately replaces the URL with `/build/new?design=<id>`; a

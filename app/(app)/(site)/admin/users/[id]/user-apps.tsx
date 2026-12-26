@@ -7,14 +7,15 @@
  */
 
 import { AppCardList } from "@/components/ui/AppCardList";
-import { getAdminUserApps } from "@/lib/db/admin";
+import { adminPageQueries } from "@/lib/db/admin";
 
 interface UserAppsSectionProps {
 	userId: string;
 }
 
 export async function UserAppsSection({ userId }: UserAppsSectionProps) {
-	const apps = await getAdminUserApps(userId);
+	const queries = await adminPageQueries();
+	const apps = await queries.apps(userId);
 
 	return (
 		<section>

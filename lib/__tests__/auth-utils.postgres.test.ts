@@ -4,6 +4,18 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 
+vi.mock("next/headers", () => ({ headers: async () => new Headers() }));
+vi.mock("next/server", async (importOriginal) => ({
+	...(await importOriginal<typeof import("next/server")>()),
+	connection: async () => undefined,
+}));
+
+import { adminApiQueries, adminPageQueries } from "@/lib/db/admin";
+import { MONTHLY_CREDIT_ALLOWANCE } from "@/lib/db/creditPolicy";
+import { getCurrentPeriod } from "@/lib/db/period";
+import { accrueStandaloneUsage } from "@/lib/db/usage";
+import { MODEL_ROLES } from "@/lib/models";
+
 const { getSession, signOut } = vi.hoisted(() => ({
 	getSession: vi.fn(),
 	signOut: vi.fn(async () => undefined),
@@ -57,6 +69,58 @@ it("denies a never-admin without signing out and preserves denial when revocatio
 	signOut.mockRejectedValueOnce(new Error("session delete unavailable"));
 	await expect(requireAdmin(request)).rejects.toMatchObject({ status: 403 });
 	expect(signOut).toHaveBeenCalledOnce();
+});
+
+it("checks the current role before providing page or API reads even without a layout", async () => {
+	getSession.mockResolvedValue(cached("user"));
+	await role("admin");
+	const queries = await adminPageQueries();
+	expect(queries.viewerId).toBe("actor");
+	expect(await queries.profile("actor")).toMatchObject({
+		id: "actor",
+		role: "admin",
+	});
+	const period = getCurrentPeriod();
+	await accrueStandaloneUsage(
+		{ userId: "actor", period },
+		MODEL_ROLES.documentExtractor.modelId,
+		{ inputTokens: 12, outputTokens: 10 },
+	);
+	expect(await queries.usage("actor")).toMatchObject([
+		{
+			period,
+			request_count: 1,
+			credits_allowance: MONTHLY_CREDIT_ALLOWANCE,
+			credits_consumed: 0,
+			credits_bonus: 0,
+		},
+	]);
+	expect(
+		(await (await adminApiQueries(request)).detail("actor"))?.credits.balance,
+	).toBe(MONTHLY_CREDIT_ALLOWANCE);
+	await role("user");
+	getSession.mockResolvedValue(cached("admin"));
+	signOut.mockRejectedValueOnce(new Error("could not sign out"));
+	await expect(adminPageQueries()).rejects.toThrow("NEXT_REDIRECT");
+	await expect(adminApiQueries(request)).rejects.toMatchObject({ status: 403 });
+	expect(signOut).toHaveBeenCalledTimes(2);
+});
+
+it("refuses both impersonated and ordinary non-admin renders without ending either session", async () => {
+	getSession.mockResolvedValue(cached("user"));
+	await expect(adminPageQueries()).rejects.toThrow("NEXT_REDIRECT");
+	await database.seedProjectMember("target", "project", "viewer");
+	await role("admin");
+	await database
+		.pool()
+		.query("UPDATE auth_user SET role='admin' WHERE id = 'target'");
+	getSession.mockResolvedValue({
+		user: { id: "target", role: "admin" },
+		session: { impersonatedBy: "actor" },
+	});
+	await expect(adminPageQueries()).rejects.toThrow("NEXT_REDIRECT");
+	await expect(adminApiQueries(request)).rejects.toMatchObject({ status: 403 });
+	expect(signOut).not.toHaveBeenCalled();
 });
 
 it("a live ban overrides the cached session until its actual expiry", async () => {

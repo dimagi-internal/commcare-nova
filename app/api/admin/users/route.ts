@@ -9,13 +9,12 @@
  */
 
 import { ApiError, handleApiError } from "@/lib/apiError";
-import { requireAdmin } from "@/lib/auth-utils";
-import { getAdminUsersWithStats } from "@/lib/db/admin";
+import { adminApiQueries } from "@/lib/db/admin";
 
 export async function GET(req: Request) {
 	try {
-		await requireAdmin(req);
-		const response = await getAdminUsersWithStats();
+		const queries = await adminApiQueries(req);
+		const response = await queries.users();
 		return Response.json(response);
 	} catch (err) {
 		return handleApiError(
