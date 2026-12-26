@@ -76,6 +76,7 @@ import {
 	DeploymentEndedError,
 	DeploymentError,
 	deploymentNotFound,
+	MediaGrantReadError,
 } from "./errors";
 import {
 	type HqMediaObservation,
@@ -3748,6 +3749,19 @@ export async function admitAppWrite(
 			| { readonly writeKind: "media"; readonly compiledAtSeq?: number }
 		),
 ): Promise<AppWriteAdmission> {
+	async function checkGrant(read: () => void | Promise<void>) {
+		try {
+			await read();
+		} catch (error) {
+			if (
+				input.writeKind !== "media" ||
+				error instanceof DeploymentError ||
+				error instanceof DeploymentEndedError
+			)
+				throw error;
+			throw new MediaGrantReadError(error);
+		}
+	}
 	return withAppTx(async (tx) => {
 		await lockHqApp(tx, {
 			server: target.server,
@@ -3758,11 +3772,13 @@ export async function admitAppWrite(
 		if (input.reviewedRole !== undefined && role !== input.reviewedRole)
 			return { kind: "mapping-moved" };
 		const row = await lockDeploymentRow(tx, scope, target);
-		await authorizePublishDecision(
-			tx,
-			scope,
-			row.id,
-			input.requireHqImport ?? input.manageInstallations,
+		await checkGrant(() =>
+			authorizePublishDecision(
+				tx,
+				scope,
+				row.id,
+				input.requireHqImport ?? input.manageInstallations,
+			),
 		);
 		if (row.endings !== input.expectedEndings) {
 			throw new DeploymentEndedError(
@@ -3863,7 +3879,7 @@ export async function admitAppWrite(
 					targetIdentityReceiptDigest(identity)
 				: sameTargetIdentity(input.compiledIdentity, identity);
 		if (!identityAgrees) return { kind: "mapping-moved" };
-		await scope.requireOperation?.(tx);
+		await checkGrant(() => scope.requireOperation?.(tx));
 		// A profile review can appear or be cleared during preflight. An attempt
 		// that saw protection retains its original grant and claim.
 		const candidate = input.emptyInstallations;

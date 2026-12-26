@@ -134,6 +134,7 @@ import {
 	DeploymentEndedError,
 	DeploymentError,
 	deploymentNotFound,
+	MediaGrantReadError,
 } from "./errors";
 import { firstPublishForUpload } from "./firstPublishApp";
 import {
@@ -2960,8 +2961,11 @@ export async function publishAppToHq(
 					if (error.code === "stale")
 						return MEDIA_NOT_SENT_AFTER_LATER_PUBLISH_WARNING;
 				}
-				if (stage === "admission") throw error;
-				withholdDeployment(error);
+				if (stage === "admission" && !(error instanceof MediaGrantReadError))
+					throw error;
+				withholdDeployment(
+					error instanceof MediaGrantReadError ? error.cause : error,
+				);
 				return "CommCare HQ received the app. Nova couldn't confirm access to send the remaining pictures and sounds. You can check the files in CommCare HQ and publish again.";
 			}
 

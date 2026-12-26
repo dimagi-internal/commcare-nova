@@ -579,10 +579,10 @@ it.each(["refresh", "take"] as const)(
 	},
 );
 
-it.each(["final receipt", "media recheck"] as const)(
+it.each(["final receipt", "media admission", "media recheck"] as const)(
 	"keeps an accepted import and withholds the deployment when the %s grant read faults",
 	async (stage) => {
-		const media = stage === "media recheck";
+		const media = stage !== "final receipt";
 		const doc = await seed(
 			media ? withImage(clinicVisitsDocument()) : clinicVisitsDocument(),
 		);
@@ -603,7 +603,7 @@ it.each(["final receipt", "media recheck"] as const)(
 						.where("write_kind", "=", "media")
 						.where(openRemoteWrite)
 						.executeTakeFirst();
-					if (held) throw fault;
+					if (tx && (stage === "media admission" ? !held : held)) throw fault;
 				} else if (!tx) throw fault;
 			});
 			expect(outcome).toMatchObject({

@@ -61,6 +61,15 @@ export class DeploymentCredentialInactiveError extends DeploymentError {
 	}
 }
 
+/** The app has landed, but a grant read failed before a media hold.
+ * Preserve the infrastructure cause for diagnostics without conflating
+ * it with an uncertain admission write or a confirmed revocation. */
+export class MediaGrantReadError extends Error {
+	constructor(cause: unknown) {
+		super("Could not confirm the grant for a media upload.", { cause });
+	}
+}
+
 /**
  * A store write found the deployment ended since its publish first read it.
  * Never shown to a person: `publishAppToHq` and `service.ts::refreshKeptValues`
