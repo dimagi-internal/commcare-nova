@@ -2309,9 +2309,10 @@ transaction as admission, `lockedHqTarget` checks the saved connection
 version, username, server and project space under a shared lock. An ordinary
 project-space refresh can keep that grant while a new save always replaces
 it. Discovery and key verification write only to the connection version they
-read before the HQ request. With no connection, a save may only insert.
-Import rechecks
-the grant after a throttle wait and after the last successful counter read,
+read before the HQ request. With no row, a save may only insert. Disconnect
+clears the username, key, server and project spaces and leaves a new version
+so an earlier first connection cannot undo it.
+Import rechecks the grant after a throttle wait and the final counter read,
 releasing an unsent hold if the grant ended. No lock spans the request to HQ.
 
 **A password exists in exactly one place: the answer.**

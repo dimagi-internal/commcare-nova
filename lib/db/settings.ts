@@ -430,11 +430,22 @@ export async function refreshApprovedDomains(
 }
 
 /**
- * Delete a user's CommCare HQ credentials entirely.
- *
- * Used when the user wants to disconnect their CommCare account.
+ * Erase all HQ credentials and destinations. Keep a new version in the
+ * empty row so a slow first verification cannot mistake a connect followed
+ * by a disconnect in another tab for a connection that never existed.
  */
 export async function deleteCommCareSettings(userId: string): Promise<void> {
 	const db = await getAppDb();
-	await db.deleteFrom("user_settings").where("user_id", "=", userId).execute();
+	await db
+		.updateTable("user_settings")
+		.set({
+			commcare_username: "",
+			commcare_api_key: "",
+			commcare_server: null,
+			approved_domains: JSON.stringify([]),
+			connection_epoch: randomUUID(),
+			updated_at: new Date(),
+		})
+		.where("user_id", "=", userId)
+		.execute();
 }

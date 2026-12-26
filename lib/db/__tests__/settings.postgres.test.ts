@@ -238,7 +238,7 @@ describe("refreshApprovedDomains — never clobbers stored spaces on a non-succe
 			ok: true,
 			settings: { configured: false },
 		});
-		expect(await readDomains()).toBeUndefined();
+		expect(await readDomains()).toEqual([]);
 	});
 
 	it("an empty-but-successful probe returns no_spaces and writes NOTHING", async () => {
@@ -305,7 +305,12 @@ describe("the connection version a binding names in place of the key", () => {
 		approvedDomains: [PROD],
 	};
 
-	it.each(["first connection", "replacement", "disconnect"] as const)(
+	it.each([
+		"first connection",
+		"replacement",
+		"disconnect",
+		"first connection followed by disconnect",
+	] as const)(
 		"doesn't overwrite a %s that completed while saving an earlier key",
 		async (change) => {
 			const {
@@ -313,20 +318,20 @@ describe("the connection version a binding names in place of the key", () => {
 				deleteCommCareSettings,
 				readCommCareConnectionEpoch,
 			} = await import("../settings");
-			if (change !== "first connection")
+			if (change === "replacement" || change === "disconnect")
 				await seedSettings({ domains: [PROD] });
 			const expectedEpoch = await readCommCareConnectionEpoch("u1");
 			mocks.encrypt
 				.mockResolvedValue("replacement-ciphertext")
 				.mockImplementationOnce(async () => {
-					if (change === "disconnect") await deleteCommCareSettings("u1");
-					else
+					if (change !== "disconnect")
 						await saveCommCareSettings("u1", {
 							...input,
 							expectedEpoch,
 							apiKey: "new-key",
 							approvedDomains: [CRISPR],
 						});
+					if (change.endsWith("disconnect")) await deleteCommCareSettings("u1");
 					return "obsolete-ciphertext";
 				});
 			expect(
@@ -335,17 +340,39 @@ describe("the connection version a binding names in place of the key", () => {
 			const row = await h
 				.db()
 				.selectFrom("user_settings")
-				.select(["commcare_api_key", "approved_domains"])
+				.select([
+					"commcare_username",
+					"commcare_api_key",
+					"commcare_server",
+					"approved_domains",
+				])
 				.where("user_id", "=", "u1")
 				.executeTakeFirst();
 			expect(row).toEqual(
-				change === "disconnect"
-					? undefined
+				change.endsWith("disconnect")
+					? {
+							commcare_username: "",
+							commcare_api_key: "",
+							commcare_server: null,
+							approved_domains: [],
+						}
 					: {
+							commcare_username: input.username,
 							commcare_api_key: "replacement-ciphertext",
+							commcare_server: input.server,
 							approved_domains: [CRISPR],
 						},
 			);
+			if (change.endsWith("disconnect")) {
+				const disconnected = await readCommCareConnectionEpoch("u1");
+				expect(disconnected).not.toBe(expectedEpoch);
+				expect(
+					await saveCommCareSettings("u1", {
+						...input,
+						expectedEpoch: disconnected,
+					}),
+				).toBe(true);
+			}
 		},
 	);
 
