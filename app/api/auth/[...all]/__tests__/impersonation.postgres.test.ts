@@ -1,0 +1,212 @@
+import { applySetCookies } from "better-auth/cookies";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as authModule from "@/lib/auth";
+import { sessionCookieName, signSessionCookie } from "@/lib/auth/sessionCookie";
+import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
+import { GET, POST } from "../route";
+
+const db = setupAppStateTestDb("auth_impersonation_", {
+	authSchema: "migrated",
+});
+const origin = "http://localhost:3000";
+const secret = "isolated-auth-route-secret-at-least-32-characters";
+const organizationId = "target-project";
+let auth: authModule.Auth;
+
+beforeEach(() => {
+	vi.stubEnv("BETTER_AUTH_SECRET", secret);
+	vi.stubEnv("BETTER_AUTH_URL", origin);
+	vi.stubEnv("ADMIN_USER_IDS", "");
+	vi.stubEnv("GOOGLE_CLIENT_ID", "local-client");
+	vi.stubEnv("GOOGLE_CLIENT_SECRET", "local-client-secret");
+	auth = authModule.createAuth(db.pool());
+	vi.spyOn(authModule, "getAuth").mockResolvedValue(auth);
+});
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
+
+async function post(path: string, cookie: string, body: object = {}) {
+	const request = new Request(`${origin}/api/auth/${path}`, {
+		method: "POST",
+		headers: { cookie, origin, "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+	try {
+		const response = await POST(request);
+		const text = await response.text();
+		// Impersonation expires the old session cookie and sets its replacement
+		// in the same response. A browser sends only the replacement.
+		const next = new Headers({ cookie });
+		applySetCookies(next, response.headers.getSetCookie());
+		return {
+			status: response.status,
+			body: text ? (JSON.parse(text) as unknown) : null,
+			cookie: next.get("cookie") ?? "",
+		};
+	} finally {
+		if (!request.bodyUsed) await request.body?.cancel();
+	}
+}
+
+// Only seed the initial admin login. Better Auth issues the impersonation
+// session, compact cache and switch-back cookie through its real HTTP route.
+async function impersonate() {
+	await db.seedProjectMember("admin", "other-project");
+	await db.seedProjectMember("target", organizationId, "owner");
+	await db
+		.pool()
+		.query("UPDATE auth_user SET role = 'admin' WHERE id = 'admin'");
+	const { internalAdapter } = await auth.$context;
+	const login = await internalAdapter.createSession("admin");
+	const admin = `${sessionCookieName(origin)}=${signSessionCookie(login.token, secret)}`;
+	const response = await post("admin/impersonate-user", admin, {
+		userId: "target",
+	});
+	expect(response.status).toBe(200);
+	expect(response.body).toMatchObject({
+		session: { impersonatedBy: "admin" },
+		user: { id: "target" },
+	});
+	const { cookie } = response;
+	expect(cookie).toContain("better-auth.session_data=");
+	return cookie;
+}
+
+async function demote() {
+	await db
+		.pool()
+		.query("UPDATE auth_user SET role = 'user' WHERE id = 'admin'");
+}
+
+function rename(cookie: string, name: string) {
+	return post("organization/update", cookie, {
+		organizationId,
+		data: { name },
+	});
+}
+
+it("stops serving the target's session and Project permissions on demotion while allowing switch back", async () => {
+	const cookie = await impersonate();
+	const session = () =>
+		GET(new Request(`${origin}/api/auth/get-session`, { headers: { cookie } }));
+	expect(await (await session()).json()).toMatchObject({
+		user: { id: "target" },
+	});
+	expect((await rename(cookie, "Allowed")).status).toBe(200);
+
+	await demote();
+	const denied = await session();
+	expect(await denied.json()).toMatchObject({ code: "UNAUTHORIZED" });
+	expect(denied.status).toBe(401);
+	expect((await rename(cookie, "Denied")).status).toBe(401);
+	expect(
+		(
+			await db
+				.pool()
+				.query("SELECT name FROM auth_organization WHERE id = $1", [
+					organizationId,
+				])
+		).rows,
+	).toEqual([{ name: "Allowed" }]);
+	const stopped = await post("admin/stop-impersonating", cookie);
+	expect(stopped.status).toBe(200);
+	expect(stopped.body).toMatchObject({ user: { id: "admin", role: "user" } });
+});
+
+it("refuses consent opened before demotion, without renewing a token-only session, and still signs out", async () => {
+	const cookie = await impersonate();
+	const redirectUri = "http://localhost:3118/callback";
+	const client = await auth.api.registerOAuthClient({
+		body: {
+			client_name: "Local client",
+			application_type: "native",
+			redirect_uris: [redirectUri],
+			token_endpoint_auth_method: "none",
+		},
+	});
+	const url = new URL(`${origin}/api/auth/oauth2/authorize`);
+	url.search = new URLSearchParams({
+		response_type: "code",
+		client_id: client.client_id,
+		redirect_uri: redirectUri,
+		scope: "openid nova.read",
+		state: "state",
+		code_challenge: "a".repeat(43),
+		code_challenge_method: "S256",
+	}).toString();
+	const authorize = await GET(new Request(url, { headers: { cookie } }));
+	await authorize.body?.cancel();
+	const consent = new URL(authorize.headers.get("location") ?? "", origin);
+	expect(consent.pathname).toBe("/consent");
+	await demote();
+	// The short-lived session is eligible for refresh without its cache or
+	// don't-remember cookie. A denied request must leave the row untouched.
+	const token = cookie
+		.split("; ")
+		.find((pair) => pair.startsWith(`${sessionCookieName(origin)}=`));
+	if (!token) throw new Error("No impersonation token");
+	const sessions = async () =>
+		(
+			await db
+				.pool()
+				.query(
+					`SELECT xmin::text AS version FROM auth_session WHERE "userId" = 'target'`,
+				)
+		).rows;
+	const before = await sessions();
+	expect(before).toHaveLength(1);
+	const result = await post("oauth2/consent", token, {
+		accept: true,
+		oauth_query: consent.search.slice(1),
+	});
+	expect(result.status).toBe(401);
+	expect(await sessions()).toEqual(before);
+	expect(
+		(await db.pool().query("SELECT id FROM auth_oauth_consent")).rows,
+	).toEqual([]);
+	expect((await post("sign-out", cookie)).status).toBe(200);
+	expect(await sessions()).toEqual([]);
+});
+
+it("fails closed when the live authority read is unavailable despite a good cached cookie", async () => {
+	const cookie = await impersonate();
+	// Only the authority check needs the actor's ban status on this cached read.
+	await db
+		.pool()
+		.query("ALTER TABLE auth_user RENAME COLUMN banned TO unavailable");
+	const response = await GET(
+		new Request(`${origin}/api/auth/get-session`, { headers: { cookie } }),
+	);
+	expect(await response.text()).toBe("");
+	expect(response.status).toBe(500);
+});
+
+it("lets a browser holding a revoked cookie start a fresh Google sign-in and return from it", async () => {
+	const cookie = await impersonate();
+	await demote();
+	const signIn = await post("sign-in/social", cookie, {
+		provider: "google",
+		callbackURL: origin,
+	});
+	expect(signIn.status).toBe(200);
+	const { url } = signIn.body as { url: string };
+	const state = new URL(url).searchParams.get("state");
+	if (!state) throw new Error("Missing sign-in state");
+	// Return a provider rejection with no code so no exchange reaches Google.
+	const callback = new URL(`${origin}/api/auth/callback/google`);
+	callback.search = new URLSearchParams({
+		state,
+		error: "access_denied",
+	}).toString();
+	const response = await GET(
+		new Request(callback, {
+			headers: { cookie: signIn.cookie },
+		}),
+	);
+	await response.body?.cancel();
+	expect(response.status).toBe(302);
+	const location = new URL(response.headers.get("location") ?? "", origin);
+	expect(location.searchParams.get("error")).toBe("access_denied");
+});
