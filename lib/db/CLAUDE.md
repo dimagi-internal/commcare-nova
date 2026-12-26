@@ -1426,9 +1426,9 @@ succeeds and proves the complete run still has no paid work.
 
 
 
-`commitGuardedBatch` is the one blueprint write every surface shares (chat,
-MCP, auto-save, the cross-Project move): lock the app row → reject when the
-row no longer matches the caller's required `expectedProjectId` → reauth
+`commitGuardedBatch` is the one blueprint write every editor shares (chat,
+MCP, auto-save): lock the app row → reject a missing or deleted app before
+even a replay, or a row outside the caller's required `expectedProjectId` → reauth
 against the fresh Project membership row → dedup latch read → the head test of
 a `publish-placement` or `hq-changes` batch (so a batch id's existence and a
 moved head are said only to a caller authorized under the row) →

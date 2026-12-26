@@ -92,8 +92,8 @@ import {
 } from "./appPagination";
 import {
 	admitExactMediaReferences,
+	assertActiveAppProject,
 	assertAppCapabilityInTransaction,
-	assertExpectedAppProject,
 	assertProjectCapabilityInTransaction,
 	blueprintMediaRequirements,
 	type CanonicalCommitKernelOptions,
@@ -115,6 +115,7 @@ import {
 	writeCommittedBatch,
 } from "./canonicalCommitKernel";
 import {
+	AppUnavailableError,
 	BlueprintCommitRejectedError,
 	CommitReauthError,
 	mutationTargetsInvalid,
@@ -290,8 +291,7 @@ export async function deleteMediaAssetForChatRun(args: {
 }): Promise<MediaAssetRecord | false> {
 	return await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, args.appId);
-		if (!fresh) throw new CommitReauthError("App not found.");
-		assertExpectedAppProject(fresh, args.expectedProjectId);
+		assertActiveAppProject(fresh, args.expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -588,13 +588,8 @@ async function commitPreparedSyntheticBatch(
 	if (!fresh) {
 		throw new Error("[appendSyntheticBatch] app row is unavailable");
 	}
-	const latch = await tx
-		.selectFrom("app_changes")
-		.select("seq")
-		.where("app_id", "=", args.appId)
-		.where("batch_id", "=", batchId)
-		.executeTakeFirst();
 	if (args.authority.kind === "user") {
+		if (fresh.deleted_at !== null) throw new AppUnavailableError();
 		await assertProjectCapabilityInTransaction(
 			tx,
 			args.authority.actorUserId,
@@ -603,6 +598,12 @@ async function commitPreparedSyntheticBatch(
 			"You no longer have edit access to this app's Project.",
 		);
 	}
+	const latch = await tx
+		.selectFrom("app_changes")
+		.select("seq")
+		.where("app_id", "=", args.appId)
+		.where("batch_id", "=", batchId)
+		.executeTakeFirst();
 	if (latch) {
 		return {
 			kind: "deduped",
@@ -1558,12 +1559,7 @@ export async function claimAndReserveRun(
 			 * (`actorGenerationGate.ts`). */
 			await lockActorGenerationGate(tx, actorUserId);
 			const fresh = await lockAppRow(tx, appId);
-			if (!fresh) {
-				throw new Error(
-					`[claimAndReserveRun] app row missing for appId=${appId}`,
-				);
-			}
-			assertExpectedAppProject(fresh, expectedProjectId);
+			assertActiveAppProject(fresh, expectedProjectId);
 			await assertAppCapabilityInTransaction(
 				tx,
 				fresh,
@@ -1697,12 +1693,7 @@ export async function reserveForNewBuild(
 		/* Lifecycle lock order: actor gate first (see `claimAndReserveRun`). */
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) {
-			throw new Error(
-				`[reserveForNewBuild] app row missing for appId=${appId}`,
-			);
-		}
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -1862,7 +1853,7 @@ export async function refreshEditLease(
 ): Promise<void> {
 	await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) return;
+		if (!fresh || fresh.deleted_at !== null) return;
 		const lease = runLeaseState(leaseView(fresh));
 		const expectedHolder = { mode: "edit", runId, nonce: holderNonce } as const;
 		if (!exactRunHolderMatches(lease.holderIdentity, expectedHolder)) {
@@ -1892,7 +1883,7 @@ export async function refreshBuildLiveness(
 ): Promise<void> {
 	await withAppTx(async (tx) => {
 		const fresh = await lockAppRow(tx, appId);
-		if (!fresh) return;
+		if (!fresh || fresh.deleted_at !== null) return;
 		const lease = runLeaseState(leaseView(fresh));
 		const expectedHolder = {
 			mode: "build",
@@ -2059,7 +2050,7 @@ export async function reacquireLease(
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
 		if (!fresh) return { outcome: "released" };
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,
@@ -2280,7 +2271,7 @@ export async function setAwaitingInput(
 		await lockActorGenerationGate(tx, actorUserId);
 		const fresh = await lockAppRow(tx, appId);
 		if (!fresh) return "released";
-		assertExpectedAppProject(fresh, expectedProjectId);
+		assertActiveAppProject(fresh, expectedProjectId);
 		await assertAppCapabilityInTransaction(
 			tx,
 			fresh,

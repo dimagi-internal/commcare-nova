@@ -26,6 +26,7 @@ import {
 import { applyBlueprintChange } from "@/lib/db/applyBlueprintChange";
 import {
 	AppProjectChangedError,
+	AppUnavailableError,
 	BlueprintCommitRejectedError,
 	CommitReauthError,
 	MutationBatchIdCollisionError,
@@ -207,6 +208,9 @@ export async function PUT(
 				{ error: err.message, type: "app_changed" },
 				{ status: 409 },
 			);
+		}
+		if (err instanceof AppUnavailableError) {
+			return handleApiError(new AppAccessError("not_found"));
 		}
 		if (err instanceof CommitReauthError) {
 			/* The commit-time gate observed stale edit authority. The typed 403
