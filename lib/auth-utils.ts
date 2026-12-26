@@ -20,6 +20,7 @@ import { ApiError } from "./apiError";
 import { getAuth, type Session } from "./auth";
 import { getAuthDb } from "./auth/db";
 import { ensurePersonalProject } from "./auth/provisionProject";
+import { sessionRowIsCurrent } from "./auth/sessionAuthority";
 import { CROSS_ORIGIN_REFUSAL } from "./auth-public";
 import { isUserActive } from "./db/api-keys";
 import { AppAccessError, resolveProjectAccess } from "./db/appAccess";
@@ -42,18 +43,17 @@ import { log } from "./logger";
  * request (the cookie cache still spares the Better Auth session-row read);
  * unauthenticated requests pay nothing (no session → no lookup).
  *
- * A definitive `false` (banned/deleted) DENIES; a lookup ERROR fails OPEN (see
+ * For ordinary sessions a definitive refusal denies and a lookup error fails open (see
  * the body) — denying every authenticated request on a transient Postgres
  * blip would be a self-inflicted outage, far worse than the bounded revocation
  * gap that only reopens while Postgres itself is unreachable.
  */
 async function sessionUserIsActive(session: Session): Promise<boolean> {
-	// During admin impersonation `session.user` is the impersonated TARGET, so
-	// gate revocation on the ACTING ADMIN (`impersonatedBy`): banning a user
-	// then impersonating them to investigate must NOT read as signed-out, and a
-	// banned admin still can't impersonate. Single-sourced here so the two
-	// session choke points can't drift on the impersonation rule.
-	const userId = session.session.impersonatedBy ?? session.user.id;
+	// Impersonation requires a live grant from a current administrator.
+	// Propagate lookup failures so a stale privileged cookie cannot authorize.
+	if (session.session.impersonatedBy != null)
+		return sessionRowIsCurrent(session);
+	const userId = session.user.id;
 	try {
 		return await isUserActive(userId);
 	} catch (err) {

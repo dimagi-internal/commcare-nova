@@ -53,6 +53,9 @@ it("holds an ordinary session for its own active user and ends it with a ban", a
 it("lets an active admin investigate a banned target", async () => {
 	await database.seedProjectMember("target", "project");
 	await database.seedProjectMember("admin", "admin-project");
+	await sql`UPDATE auth_user SET role = 'admin' WHERE id = 'admin'`.execute(
+		database.db(),
+	);
 	await session("investigation", "target", "admin");
 	await ban("target");
 	expect(await lock("target", "investigation")).toEqual([
@@ -61,35 +64,43 @@ it("lets an active admin investigate a banned target", async () => {
 	]);
 });
 
-it("ends an impersonated grant when the acting admin is banned during the wait", async () => {
-	await database.seedProjectMember("target", "project");
-	await database.seedProjectMember("admin", "admin-project");
-	await session("investigation", "target", "admin");
-	await expect(
-		whileBlocked(
-			database,
-			(pg) =>
-				pg.query(
-					'UPDATE auth_user SET banned = true, "banExpires" = NULL WHERE id = $1',
-					["admin"],
-				),
-			() => lock("target", "investigation"),
-			async (settled) => {
-				expect(settled).toBe(false);
-			},
-			undefined,
-			"COMMIT",
-		),
-	).rejects.toMatchObject({ code: "not_found" });
-	/* The target's own standing never decided the grant. */
-	const target = await database
-		.pool()
-		.query<{ banned: boolean | null }>(
-			"SELECT banned FROM auth_user WHERE id = $1",
-			["target"],
+it.each(["banned", "demoted"])(
+	"ends an impersonated grant when the acting admin is %s during the wait",
+	async (change) => {
+		await database.seedProjectMember("target", "project");
+		await database.seedProjectMember("admin", "admin-project");
+		await sql`UPDATE auth_user SET role = 'admin' WHERE id = 'admin'`.execute(
+			database.db(),
 		);
-	expect(target.rows[0]?.banned ?? false).toBe(false);
-});
+		await session("investigation", "target", "admin");
+		await expect(
+			whileBlocked(
+				database,
+				(pg) =>
+					pg.query(
+						change === "demoted"
+							? "UPDATE auth_user SET role = 'user' WHERE id = $1"
+							: 'UPDATE auth_user SET banned = true, "banExpires" = NULL WHERE id = $1',
+						["admin"],
+					),
+				() => lock("target", "investigation"),
+				async (settled) => {
+					expect(settled).toBe(false);
+				},
+				undefined,
+				"COMMIT",
+			),
+		).rejects.toMatchObject({ code: "not_found" });
+		/* The target's own standing never decided the grant. */
+		const target = await database
+			.pool()
+			.query<{ banned: boolean | null }>(
+				"SELECT banned FROM auth_user WHERE id = $1",
+				["target"],
+			);
+		expect(target.rows[0]?.banned ?? false).toBe(false);
+	},
+);
 
 it("waits for the membership gate before locking a session, so accepting an invitation finishes beside it", async () => {
 	await database.seedProjectMember("worker", "project");

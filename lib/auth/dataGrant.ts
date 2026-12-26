@@ -3,6 +3,7 @@ import type { AppDatabase } from "@/lib/db/pg";
 import { lockProjectMembershipGateShared } from "@/lib/db/projectMembershipGate";
 import { LookupError } from "@/lib/lookup/errors";
 import { lockOAuthGrantGate } from "./grantGate";
+import { actorMayImpersonate } from "./sessionAuthority";
 
 /** Identifiers from a verified request. No bearer, cookie, or plaintext HQ key
  * is retained by a bulk job. Expiry and permissions are checked for each page. */
@@ -28,14 +29,16 @@ export function dataAccessLost(): never {
  * session the acting user. During admin impersonation Better Auth puts the
  * session on the TARGET user and records the acting admin in
  * `impersonatedBy` (`lib/auth-utils.ts::sessionUserIsActive`). The admin's
- * ban ends the grant, and a banned target an active admin is investigating
+ * ban or demotion ends the grant, and a banned target an active admin is investigating
  * does not. Project membership stays the effective user's, which the caller
  * checks with `userId`. */
 async function lockActiveUser(
 	tx: Transaction<AppDatabase>,
 	userId: string,
+	impersonating = false,
 ): Promise<boolean> {
-	const user = await sql`SELECT 1 FROM auth_user WHERE id = ${userId} AND
+	const user = await sql`SELECT 1 FROM auth_user AS actor WHERE id = ${userId}
+		AND ${impersonating ? actorMayImpersonate() : sql`true`} AND
 		(banned IS DISTINCT FROM true OR "banExpires" < clock_timestamp()) FOR SHARE`.execute(
 		tx,
 	);
@@ -68,7 +71,7 @@ export async function lockCurrentProjectGrant(
 		const peeked = read.rows[0];
 		if (peeked === undefined) return null;
 		const actor = peeked.actor ?? userId;
-		if (!(await lockActiveUser(tx, actor))) return null;
+		if (!(await lockActiveUser(tx, actor, peeked.actor !== null))) return null;
 		const session =
 			await sql`SELECT 1 FROM auth_session WHERE id=${grant.sessionId}
 			AND "userId"=${userId} AND "impersonatedBy" IS NOT DISTINCT FROM ${peeked.actor}

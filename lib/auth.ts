@@ -44,6 +44,7 @@ import {
 	roleIsOwner,
 } from "./auth/projectRoles";
 import { ensurePersonalProject } from "./auth/provisionProject";
+import { bootstrapAdminIds } from "./auth/sessionAuthority";
 import { SIGN_IN_ERROR } from "./auth-errors";
 import { forwardBetterAuthLog } from "./auth-logger";
 import { NOVA_API_KEY_PREFIX, NOVA_API_KEY_SCOPES } from "./auth-public";
@@ -714,8 +715,7 @@ export function createAuth(
 			 * `role` field.
 			 */
 			admin({
-				adminUserIds:
-					process.env.ADMIN_USER_IDS?.split(",").filter(Boolean) ?? [],
+				adminUserIds: bootstrapAdminIds(),
 			}),
 
 			/**

@@ -895,6 +895,9 @@ describe("stopPublishingAction", () => {
 			expect(await mapping()).toEqual(retained);
 			const actingAdmin = "impersonating-admin";
 			await member(actingAdmin, "admin");
+			await sql`UPDATE auth_user SET role = 'admin' WHERE id = ${actingAdmin}`.execute(
+				h.db(),
+			);
 			const impersonated = crypto.randomUUID();
 			await sql`INSERT INTO auth_session(
 				id,token,"userId","impersonatedBy","createdAt","updatedAt","expiresAt"

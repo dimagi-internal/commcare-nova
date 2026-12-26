@@ -1,25 +1,7 @@
-import { sql } from "kysely";
 import { ApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
 import { readSession, requireSession } from "@/lib/auth-utils";
-import { getAuthDb } from "./db";
-
-/** A cached cookie can outlive its session. Verify the original row without
- * extending it. An administrator acting as someone else must still hold that
- * role, even when the target's own account has been disabled. */
-async function sessionRowIsCurrent(original: Session): Promise<boolean> {
-	const { id, impersonatedBy } = original.session;
-	const actor = impersonatedBy ?? null;
-	const db = await getAuthDb();
-	const result = await sql`SELECT 1 FROM auth_session s
-		WHERE s.id = ${id} AND s."userId" = ${original.user.id}
-		AND s."impersonatedBy" IS NOT DISTINCT FROM ${actor}
-		AND s."expiresAt" > clock_timestamp()
-		AND (s."impersonatedBy" IS NULL OR EXISTS (
-			SELECT 1 FROM auth_user WHERE id = s."impersonatedBy" AND role = 'admin'
-		))`.execute(db);
-	return result.rows.length === 1;
-}
+import { sessionRowIsCurrent } from "./sessionAuthority";
 
 /** A reconnect can replay all the data it missed before the first timer tick. */
 export async function requireStreamSession(req: Request): Promise<Session> {

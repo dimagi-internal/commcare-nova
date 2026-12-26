@@ -10,6 +10,10 @@ import {
 } from "vitest";
 import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
+import {
+	requireStreamSession,
+	streamSessionIsCurrent,
+} from "@/lib/auth/streamSession";
 import { readSession, requireSession } from "@/lib/auth-utils";
 import { appendStreamChunks } from "../streamChunks";
 import {
@@ -259,3 +263,33 @@ it.each(["app", "chat"] as const)(
 		}
 	},
 );
+
+it("admits an acting admin on reconnect, then stops replay and live reads on demotion", async () => {
+	const req = new Request("http://localhost/api/chat/stream");
+	const original = await requireSession(req);
+	const acting = {
+		...original,
+		session: { ...original.session, impersonatedBy: "acting" },
+	};
+	vi.mocked(requireSession).mockResolvedValue(acting);
+	vi.mocked(readSession).mockResolvedValue(acting);
+	await h.seedProjectMember("acting", "admin-project");
+	await h
+		.pool()
+		.query("UPDATE auth_user SET role = 'user,admin' WHERE id = 'acting'");
+	await h
+		.pool()
+		.query(
+			`UPDATE auth_session SET "impersonatedBy" = 'acting' WHERE id = $1`,
+			[acting.session.id],
+		);
+	await expect(requireStreamSession(req)).resolves.toEqual(acting);
+	expect(await streamSessionIsCurrent(req, acting)).toBe(true);
+	await h
+		.pool()
+		.query("UPDATE auth_user SET role = 'user' WHERE id = 'acting'");
+	expect(await streamSessionIsCurrent(req, acting)).toBe(false);
+	await expect(requireStreamSession(req)).rejects.toMatchObject({
+		status: 401,
+	});
+});

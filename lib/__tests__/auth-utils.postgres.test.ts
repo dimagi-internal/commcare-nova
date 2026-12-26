@@ -49,6 +49,17 @@ async function role(value: string) {
 		.query("UPDATE auth_user SET role = $1 WHERE id = $2", [value, "actor"]);
 }
 
+async function impersonate() {
+	await database
+		.pool()
+		.query(`INSERT INTO auth_session(id,token,"userId","impersonatedBy","createdAt","updatedAt","expiresAt")
+		VALUES ('acting','acting','target','actor',now(),now(),now()+interval '1 hour')`);
+	getSession.mockResolvedValue({
+		user: { id: "target", role: "admin" },
+		session: { id: "acting", impersonatedBy: "actor" },
+	});
+}
+
 it("honors promotion and immediate demotion against a conflicting cached role", async () => {
 	getSession.mockResolvedValue(cached("user"));
 	await role("admin");
@@ -127,10 +138,7 @@ it("refuses both impersonated and ordinary non-admin renders without ending eith
 	await database
 		.pool()
 		.query("UPDATE auth_user SET role='admin' WHERE id = 'target'");
-	getSession.mockResolvedValue({
-		user: { id: "target", role: "admin" },
-		session: { impersonatedBy: "actor" },
-	});
+	await impersonate();
 	await expect(adminPageQueries()).rejects.toThrow("NEXT_REDIRECT");
 	await expect(adminApiQueries(request)).rejects.toMatchObject({ status: 403 });
 	expect(signOut).not.toHaveBeenCalled();
@@ -180,10 +188,7 @@ it("impersonation reads the acting admin ban and never grants chained admin auth
 	await database
 		.pool()
 		.query("UPDATE auth_user SET banned = true WHERE id = $1", ["target"]);
-	getSession.mockResolvedValue({
-		user: { id: "target", role: "admin" },
-		session: { impersonatedBy: "actor" },
-	});
+	await impersonate();
 	expect((await requireSession(request)).user.id).toBe("target");
 	await expect(requireAdmin(request)).rejects.toMatchObject({
 		status: 403,
@@ -193,6 +198,32 @@ it("impersonation reads the acting admin ban and never grants chained admin auth
 		.pool()
 		.query("UPDATE auth_user SET banned = true WHERE id = $1", ["actor"]);
 	await expect(requireSession(request)).rejects.toMatchObject({ status: 401 });
+});
+
+it("requires both a live impersonation and current Better Auth admin authority", async () => {
+	await database.seedProjectMember("target", "project", "viewer");
+	await impersonate();
+	try {
+		vi.stubEnv("ADMIN_USER_IDS", "other");
+		await role("user,admin");
+		expect((await requireSession(request)).user.id).toBe("target");
+		await role("user, admin");
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 401,
+		});
+		await role("user");
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 401,
+		});
+		vi.stubEnv("ADMIN_USER_IDS", "other,actor");
+		expect((await requireSession(request)).user.id).toBe("target");
+		await database.pool().query("DELETE FROM auth_session WHERE id = 'acting'");
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 401,
+		});
+	} finally {
+		vi.unstubAllEnvs();
+	}
 });
 
 it("owns the activity update until PostgreSQL releases its row lock", async () => {
