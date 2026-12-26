@@ -19,8 +19,26 @@ Sentry.init({
 		typeof window !== "undefined" &&
 		!["localhost", "127.0.0.1"].includes(window.location.hostname),
 
-	// Add optional integrations for additional features
-	integrations: [Sentry.replayIntegration()],
+	integrations: [
+		// Keep the element path in click and input breadcrumbs. Labels can
+		// contain filenames, and even a CSS class can carry the language
+		// someone typed after a Markdown code fence.
+		Sentry.breadcrumbsIntegration({
+			dom: { maskAttribute: () => "[Filtered]" },
+		}),
+		Sentry.replayIntegration(),
+	],
+	// A Markdown fence can also supply data-sentry-* attributes. The SDK
+	// copies the nearest component annotation separately from its masked path.
+	beforeBreadcrumb(crumb) {
+		if (
+			!crumb.data ||
+			(crumb.category !== "ui.click" && crumb.category !== "ui.input")
+		)
+			return crumb;
+		const { "ui.component_name": _annotation, ...data } = crumb.data;
+		return { ...crumb, data };
+	},
 
 	// Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
 	tracesSampleRate: 1,
