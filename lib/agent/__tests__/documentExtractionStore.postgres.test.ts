@@ -350,6 +350,60 @@ it("contending store requests block on the actual claim row and run one model ca
 	);
 });
 
+it("retires a cancelled claim without publishing when the final asset lock was busy", async () => {
+	const asset = await seedAsset();
+	const received = Promise.withResolvers<ServerResponse>();
+	await withResponsesPeer(
+		(request, response) => {
+			request.resume();
+			received.resolve(response);
+		},
+		async (provider) => {
+			const controller = new AbortController();
+			const pending = ensureStoredExtract({
+				asset,
+				documentKind: "text",
+				condenser: condenser(provider),
+				onInflight: "report",
+				signal: controller.signal,
+			});
+			let response: ServerResponse | undefined;
+			try {
+				const send = await Promise.race([
+					received.promise,
+					pending.then(() => {
+						throw new Error("Extraction ended before the model request");
+					}),
+				]);
+				response = send;
+				await expect(
+					whileBlocked(
+						h,
+						(pg) =>
+							pg.query("SELECT id FROM media_assets WHERE id=$1 FOR UPDATE", [
+								asset.id,
+							]),
+						() => {
+							output(send);
+							return pending;
+						},
+						async (settled) => {
+							expect(settled).toBe(false);
+							controller.abort();
+						},
+					),
+				).rejects.toMatchObject({ name: "AbortError" });
+				expect(objectWrites).not.toHaveBeenCalled();
+				expect((await loadAssetById(asset.id))?.extract?.status).toBe("failed");
+			} finally {
+				controller.abort();
+				if (response && !response.writableEnded) output(response);
+				await Promise.allSettled([pending]);
+			}
+		},
+	);
+});
+
 it("does not recreate extract bytes when deletion wins while the model is running", async () => {
 	const asset = await seedAsset();
 	const received = Promise.withResolvers<ServerResponse>();

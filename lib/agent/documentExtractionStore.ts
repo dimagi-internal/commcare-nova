@@ -265,6 +265,7 @@ async function readReadyContentPair(
 		version,
 		lockedDb,
 	);
+	signal?.throwIfAborted();
 	if (extract === null) return null;
 	const text = await readTextObject(key, EXTRACT_MAX_BYTES, signal).catch(
 		() => null,
@@ -484,6 +485,7 @@ async function runExtraction(opts: {
 		const publication = await withMediaObjectKeyLock(
 			asset.gcsObjectKey,
 			async (lockedDb) => {
+				let writingObject = false;
 				try {
 					const shared = await readReadyContentPair(
 						asset,
@@ -509,7 +511,13 @@ async function runExtraction(opts: {
 								summary,
 							},
 							...(shared === null && {
-								publishReadyObject: () => writeTextObject(key, extract),
+								publishReadyObject: () => {
+									// The row lock can wait after the sibling lookup. This
+									// is the last cancellable point before publishing the pair.
+									signal?.throwIfAborted();
+									writingObject = true;
+									return writeTextObject(key, extract);
+								},
 							}),
 						},
 						lockedDb,
@@ -519,6 +527,7 @@ async function runExtraction(opts: {
 					}
 					return result;
 				} catch (publicationError) {
+					if (!writingObject) throw publicationError;
 					// A rejected transaction may have written the object before its
 					// metadata failed. Retain it only if a committed ready sibling
 					// now names the same Project/hash/version pair.
@@ -631,9 +640,7 @@ export async function ensureStoredExtract(opts: {
 		? AbortSignal.any([opts.signal, deadline.signal])
 		: deadline.signal;
 	try {
-		const result = await ensureStoredExtractWithinDeadline({ ...opts, signal });
-		signal.throwIfAborted();
-		return result;
+		return await ensureStoredExtractWithinDeadline({ ...opts, signal });
 	} finally {
 		clearTimeout(timeout);
 	}
