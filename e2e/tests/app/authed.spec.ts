@@ -139,6 +139,7 @@ const scriptedDesignRun = {
 	runId: "00000000-0000-4000-8000-000000000021",
 	holderNonce: "00000000-0000-4000-8000-000000000022",
 };
+const designAnswerId = "scripted-design-1";
 
 function expectQuestionAnswer(
 	message: unknown,
@@ -146,6 +147,7 @@ function expectQuestionAnswer(
 	answer: string,
 ) {
 	expect(message).toMatchObject({
+		id: designAnswerId,
 		role: "assistant",
 		parts: expect.arrayContaining([
 			expect.objectContaining({
@@ -256,7 +258,7 @@ async function stubDesignBuildJourney(
 		let chunks: ScriptedChunk[];
 		if (sends === 1) {
 			chunks = [
-				{ type: "start", messageId: "scripted-design-1" },
+				{ type: "start", messageId: designAnswerId },
 				{ type: "start-step" },
 				{
 					type: "data-authoring-progress",
@@ -280,7 +282,7 @@ async function stubDesignBuildJourney(
 				},
 				...ask(
 					"scripted-design-question",
-					"scripted-design-1",
+					designAnswerId,
 					"A follow-up detail",
 					"How quickly should follow-up begin?",
 					[],
@@ -290,7 +292,8 @@ async function stubDesignBuildJourney(
 			];
 		} else if (sends === 2) {
 			chunks = [
-				{ type: "start", messageId: "scripted-design-2" },
+				// A continuation extends the same assistant message.
+				{ type: "start", messageId: designAnswerId },
 				{ type: "start-step" },
 				...textChunks(
 					"scripted-build-text",
@@ -303,7 +306,7 @@ async function stubDesignBuildJourney(
 				{ type: "data-app-materialized", data: activation },
 				...ask(
 					"scripted-build-question",
-					"scripted-design-2",
+					designAnswerId,
 					"One final choice",
 					"Who should see the follow-up queue?",
 					[{ label: "Follow-up coordinators" }],
@@ -5021,6 +5024,12 @@ test.describe("authenticated builder", () => {
 				designSessionId: activation.designSessionId,
 				inputRoundId: "round-scripted-build-question",
 			});
+			expect(journey.requests[2].messages).toHaveLength(3);
+			expectQuestionAnswer(
+				journey.requests[2].messages.at(-2),
+				"scripted-design-question",
+				"Within two days",
+			);
 			expectQuestionAnswer(
 				journey.requests[2].messages.at(-2),
 				"scripted-build-question",
