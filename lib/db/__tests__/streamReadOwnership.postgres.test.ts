@@ -10,11 +10,8 @@ import {
 } from "vitest";
 import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
-import {
-	requireStreamSession,
-	streamSessionIsCurrent,
-} from "@/lib/auth/streamSession";
-import { readSession, requireSession } from "@/lib/auth-utils";
+import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import { requireSession } from "@/lib/auth-utils";
 import { appendStreamChunks } from "../streamChunks";
 import {
 	__setListenerConfigForTests,
@@ -23,9 +20,11 @@ import {
 } from "../streamListener";
 import { setupAppStateTestDb } from "./appStateTestDb";
 
-vi.mock("@/lib/auth-utils", () => ({
-	requireSession: vi.fn(),
-	readSession: vi.fn(),
+// Supply only Better Auth's cookie projection. Nova checks the live rows.
+const getSessionMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/auth", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/lib/auth")>()),
+	getAuth: async () => ({ api: { getSession: getSessionMock } }),
 }));
 const h = setupAppStateTestDb("stream_owner_", { authSchema: "migrated" });
 const APP = "stream-owned-app",
@@ -71,8 +70,7 @@ beforeEach(async () => {
 			updatedAt: now,
 		},
 	};
-	vi.mocked(requireSession).mockResolvedValue(session);
-	vi.mocked(readSession).mockResolvedValue(session);
+	getSessionMock.mockResolvedValue(session);
 	__setListenerConfigForTests(h.uri());
 	let connected = false;
 	const unsubscribe = subscribeLookupProject(PROJECT, () => {
@@ -281,8 +279,7 @@ it("admits an acting admin on reconnect, then stops replay and live reads on dem
 		...original,
 		session: { ...original.session, impersonatedBy: "acting" },
 	};
-	vi.mocked(requireSession).mockResolvedValue(acting);
-	vi.mocked(readSession).mockResolvedValue(acting);
+	getSessionMock.mockResolvedValue(acting);
 	await h.seedProjectMember("acting", "admin-project");
 	await h
 		.pool()
@@ -293,13 +290,13 @@ it("admits an acting admin on reconnect, then stops replay and live reads on dem
 			`UPDATE auth_session SET "impersonatedBy" = 'acting' WHERE id = $1`,
 			[acting.session.id],
 		);
-	await expect(requireStreamSession(req)).resolves.toEqual(acting);
+	await expect(requireSession(req)).resolves.toEqual(acting);
 	expect(await streamSessionIsCurrent(req, acting)).toBe(true);
 	await h
 		.pool()
 		.query("UPDATE auth_user SET role = 'user' WHERE id = 'acting'");
 	expect(await streamSessionIsCurrent(req, acting)).toBe(false);
-	await expect(requireStreamSession(req)).rejects.toMatchObject({
+	await expect(requireSession(req)).rejects.toMatchObject({
 		status: 401,
 	});
 });

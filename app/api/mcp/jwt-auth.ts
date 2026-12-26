@@ -159,18 +159,10 @@ export const handleJwtMcp: (req: Request) => Promise<Response> =
 				return jwtUnauthorizedResponse("consent revoked");
 			}
 
-			/* Live revocation lock on the USER, not just the grant. `hasActiveConsent`
-			 * above catches a revoked GRANT, but a banned/deleted user whose grant is
-			 * still live would keep authenticating until the access token's TTL
-			 * lapsed, and could even mint a fresh grant inside the 5-min cookie
-			 * cache window (the consent page reads the cached session). This makes the
-			 * JWT path enforce the SAME `isUserActive` gate the API-key path runs, so
-			 * revocation is universal across both MCP bearers. Fail CLOSED on a lookup
-			 * error (the consent check above is fail-closed too): a transient datastore
-			 * outage rejects rather than authenticates a possibly-banned user, and it
-			 * rejects as a 503 so the client retries instead of discarding its token.
-			 * (The web-session choke points fail OPEN instead, to avoid mass
-			 * sign-out; rejecting a narrow MCP call is the safer trade here.) */
+			/* A bearer can outlive both a browser login and its user's access.
+			 * Check the account independently of the grant, as for API keys.
+			 * An unavailable check returns 503 so the client can retry without
+			 * discarding a valid token. */
 			let userActive: boolean;
 			try {
 				userActive = await isUserActive(jwt.sub);

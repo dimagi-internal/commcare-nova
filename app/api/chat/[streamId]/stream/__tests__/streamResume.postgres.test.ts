@@ -45,14 +45,11 @@ import * as targetScope from "@/lib/db/generationTargetScope";
 import type { AppDatabase } from "@/lib/db/pg";
 import * as streamListener from "@/lib/db/streamListener";
 
-const { requireSessionMock, readSessionMock } = vi.hoisted(() => ({
-	requireSessionMock: vi.fn(),
-	readSessionMock: vi.fn(),
-}));
-
-vi.mock("@/lib/auth-utils", () => ({
-	requireSession: requireSessionMock,
-	readSession: readSessionMock,
+// Supply only Better Auth's cookie projection. Nova checks the live rows.
+const getSessionMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/auth", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/lib/auth")>()),
+	getAuth: async () => ({ api: { getSession: getSessionMock } }),
 }));
 const previousCadence = process.env.NOVA_CHAT_STREAM_CADENCE_MS;
 process.env.NOVA_CHAT_STREAM_CADENCE_MS = "150";
@@ -178,8 +175,7 @@ async function collectUntil(
 	const userId = opts.userId ?? USER;
 	const session =
 		userId === USER ? sessionFor(USER) : await deploymentSession(appDb, userId);
-	requireSessionMock.mockResolvedValue(session);
-	readSessionMock.mockResolvedValue(session);
+	getSessionMock.mockResolvedValue(session);
 
 	const response = await GET(req, {
 		params: Promise.resolve({ streamId }),
@@ -257,9 +253,8 @@ beforeEach(async () => {
 	});
 	actingAdmin = null;
 	sessionId = (await deploymentSession(appDb, USER)).session.id;
-	requireSessionMock.mockReset();
-	readSessionMock.mockReset();
-	readSessionMock.mockResolvedValue(sessionFor(USER));
+	getSessionMock.mockReset();
+	getSessionMock.mockResolvedValue(sessionFor(USER));
 });
 afterEach(async () => {
 	await closeStreamListener();
@@ -594,7 +589,6 @@ describe("dead-run fallback", () => {
 
 describe("auth posture", () => {
 	it("404s an unknown stream", async () => {
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		const res = await GET(
 			new Request("http://localhost/api/chat/nope/stream"),
 			{ params: Promise.resolve({ streamId: "nope" }) },
@@ -606,7 +600,6 @@ describe("auth posture", () => {
 	it("404s a scope denial identically to a missing stream", async () => {
 		await seedRow("s8", 0, [delta(0)]);
 		await removeMembership();
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		const res = await GET(new Request("http://localhost/api/chat/s8/stream"), {
 			params: Promise.resolve({ streamId: "s8" }),
 		});
@@ -682,9 +675,11 @@ describe("auth posture", () => {
 								PEER,
 							]);
 					else if (reason === "session refusal")
-						readSessionMock.mockResolvedValue(null);
+						getSessionMock.mockResolvedValue(null);
 					else if (reason === "identity change")
-						readSessionMock.mockResolvedValue(sessionFor(PEER));
+						getSessionMock.mockResolvedValue(
+							await deploymentSession(appDb, PEER),
+						);
 					else if (reason === "actor change")
 						await h
 							.pool()
@@ -759,7 +754,6 @@ describe("materialized conversation access", () => {
 				},
 			]),
 		});
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		return {
 			designSessionId,
 			threadId,
@@ -932,7 +926,6 @@ describe("thread resolution", () => {
 			expectedProjectId: PROJECT,
 		});
 		await removeMembership();
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		const res = await GET(
 			new Request("http://localhost/api/chat/thread-foreign/stream"),
 			{ params: Promise.resolve({ streamId: "thread-foreign" }) },

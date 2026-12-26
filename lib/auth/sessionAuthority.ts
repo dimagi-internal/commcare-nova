@@ -1,6 +1,6 @@
-import { sql } from "kysely";
+import { type Kysely, sql } from "kysely";
 import type { Session } from "@/lib/auth";
-import { getAuthDb } from "./db";
+import type { AuthDatabase } from "./db";
 
 export function bootstrapAdminIds(): string[] {
 	return process.env.ADMIN_USER_IDS?.split(",").filter(Boolean) ?? [];
@@ -18,9 +18,11 @@ export function actorMayImpersonate() {
 /** A cached cookie can outlive its session. Verify the exact row without
  * extending it. An acting admin may investigate a disabled target, but a
  * ban or loss of the admin's own authority ends the investigation. */
-export async function sessionRowIsCurrent(original: Session): Promise<boolean> {
+export async function sessionRowIsCurrent(
+	original: Session,
+	db: Kysely<AuthDatabase>,
+): Promise<boolean> {
 	const { id, impersonatedBy } = original.session;
-	const db = await getAuthDb();
 	const result = await sql`SELECT 1 FROM auth_session s
 		JOIN auth_user AS actor ON actor.id = COALESCE(s."impersonatedBy", s."userId")
 		WHERE s.id = ${id} AND s."userId" = ${original.user.id}

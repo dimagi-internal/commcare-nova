@@ -25,10 +25,10 @@
  *   - A gap (first delivered seq isn't cursor+1) emits `event: reload`.
  *   - A fold horizon above the cursor reauthorizes and reloads before any
  *     row behind it is parsed.
- *   - Bounded revocation, CONFIRMED-only: a ban (`isUserActive → false`), a
+ *   - Bounded revocation, CONFIRMED-only: a ban, a
  *     membership loss (`AppAccessError`), and a session-identity change each
  *     close the stream with `event: revoked`; a TRANSIENT blip (a session read error,
- *     an `isUserActive` throw, a non-`AppAccessError` scope throw) does NOT.
+ *     an authority lookup error, a non-`AppAccessError` scope throw) does NOT.
  *   - The mutation frame carries the projected reconciler shape, `runId` ridden
  *     through, no server-only `ts` on the wire.
  *   - Presence roster snapshots in the projected client shape (`updatedAt` is
@@ -55,9 +55,9 @@ import { type Kysely, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { testUuid } from "@/__tests__/helpers/uuid";
+import * as authority from "@/lib/auth/sessionAuthority";
 import { createReconciler, type MutationFrame } from "@/lib/collab/reconciler";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
-import * as apiKeys from "@/lib/db/api-keys";
 import * as appAccess from "@/lib/db/appAccess";
 import { RETENTION_COUNT } from "@/lib/db/constants";
 import type { AppDatabase } from "@/lib/db/pg";
@@ -73,15 +73,11 @@ import {
 import { proseText } from "@/lib/domain/prose";
 import { log } from "@/lib/logger";
 
-// Session extraction is the authentication boundary; database authorization is real.
-const { requireSessionMock, readSessionMock } = vi.hoisted(() => ({
-	requireSessionMock: vi.fn(),
-	readSessionMock: vi.fn(),
-}));
-
-vi.mock("@/lib/auth-utils", () => ({
-	requireSession: requireSessionMock,
-	readSession: readSessionMock,
+// Supply only Better Auth's cookie projection. Nova checks the live rows.
+const getSessionMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/auth", async (importOriginal) => ({
+	...(await importOriginal<typeof import("@/lib/auth")>()),
+	getAuth: async () => ({ api: { getSession: getSessionMock } }),
 }));
 const originalCadence = process.env.NOVA_STREAM_CADENCE_MS;
 process.env.NOVA_STREAM_CADENCE_MS = "150";
@@ -490,7 +486,6 @@ function parseFrames(raw: string): Frame[] {
 async function collectUntil(
 	appId: string,
 	opts: {
-		userId?: string;
 		since?: number;
 		lastEventId?: string;
 		predicate: (frames: Frame[]) => boolean;
@@ -509,8 +504,6 @@ async function collectUntil(
 	const url = new URL(`http://localhost/api/apps/${appId}/stream`);
 	url.searchParams.set("since", String(GENESIS_SEQ + (opts.since ?? 0)));
 	const req = new Request(url, { headers, signal: controller.signal });
-
-	requireSessionMock.mockResolvedValue(sessionFor(opts.userId ?? USER));
 
 	const res = await GET(req, { params: Promise.resolve({ id: appId }) });
 	const reader = res.body?.getReader();
@@ -570,9 +563,8 @@ beforeEach(async () => {
 	await h.seedProjectMember(USER, PROJECT, "editor");
 	await h.seedProjectMember(USER, OTHER_PROJECT, "editor");
 	sessionId = (await deploymentSession(appDb, USER)).session.id;
-	requireSessionMock.mockReset();
-	readSessionMock.mockReset();
-	readSessionMock.mockResolvedValue(sessionFor(USER));
+	getSessionMock.mockReset();
+	getSessionMock.mockResolvedValue(sessionFor(USER));
 });
 afterEach(async () => {
 	__setStreamReadTestHooksForTests(null);
@@ -1973,11 +1965,12 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 
 	it("revokes when a different user's session is resolved on the cadence re-check", async () => {
 		const appId = await seedApp(0);
-		// A cookie that now resolves to a DIFFERENT user: the cadence closes on
-		// the identity mismatch.
-		readSessionMock.mockResolvedValue(sessionFor(OTHER_USER));
-
+		await h.seedProjectMember(OTHER_USER, PROJECT, "editor");
+		const otherSession = await deploymentSession(appDb, OTHER_USER);
 		const { frames } = await collectUntil(appId, {
+			onOpen() {
+				getSessionMock.mockResolvedValue(otherSession);
+			},
 			since: 0,
 			timeoutMs: 3_000,
 			predicate: (f) => f.some((x) => x.event === "revoked"),
@@ -1994,9 +1987,9 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 				since: 0,
 				predicate: () => false, // Read through server closure.
 				async onOpen() {
-					if (reason === "refused") readSessionMock.mockResolvedValue(null);
+					if (reason === "refused") getSessionMock.mockResolvedValue(null);
 					else if (reason === "replaced")
-						readSessionMock.mockResolvedValue(
+						getSessionMock.mockResolvedValue(
 							await deploymentSession(appDb, USER),
 						);
 					else
@@ -2020,24 +2013,24 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 			const appId = await seedApp(0);
 			await warmStreamListener();
 			let attempts = 0;
-			const realAccount = apiKeys.isUserActive;
+			const realAuthority = authority.sessionRowIsCurrent;
 			const realScope = appAccess.reauthorizeStreamScope;
-			if (boundary === "session read")
-				readSessionMock.mockImplementation(async () => {
-					if (++attempts <= 2) throw new Error("Connection terminated");
-					return sessionFor(USER);
-				});
-			if (boundary === "account read")
-				vi.spyOn(apiKeys, "isUserActive").mockImplementation(
-					async (...args) => {
-						if (++attempts <= 2) throw new Error("pool exhausted");
-						return realAccount(...args);
-					},
-				);
 			const { frames } = await collectUntil(appId, {
 				predicate: (current) =>
 					current.some((frame) => frame.event === "mutation"),
 				onOpen: async () => {
+					if (boundary === "session read")
+						getSessionMock.mockImplementation(async () => {
+							if (++attempts <= 2) throw new Error("Connection terminated");
+							return sessionFor(USER);
+						});
+					if (boundary === "account read")
+						vi.spyOn(authority, "sessionRowIsCurrent").mockImplementation(
+							async (...args) => {
+								if (++attempts <= 2) throw new Error("pool exhausted");
+								return realAuthority(...args);
+							},
+						);
 					if (boundary === "scope read")
 						vi.spyOn(appAccess, "reauthorizeStreamScope").mockImplementation(
 							async (...args) => {
@@ -2085,7 +2078,6 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 
 	it("returns the IDOR-safe 404 when connect-time authorization denies", async () => {
 		const appId = await seedApp(0);
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		await removeMembership();
 
 		const res = await GET(
@@ -2114,7 +2106,6 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 				lookupAttempts += 1;
 			},
 		});
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		const controller = new AbortController();
 		const startedIntervals = vi.spyOn(globalThis, "setInterval");
 		const stoppedIntervals = vi.spyOn(globalThis, "clearInterval");
@@ -2172,7 +2163,6 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 				lookupAttempts += 1;
 			},
 		});
-		requireSessionMock.mockResolvedValue(sessionFor(USER));
 		const controller = new AbortController();
 		const startedIntervals = vi.spyOn(globalThis, "setInterval");
 		const stoppedIntervals = vi.spyOn(globalThis, "clearInterval");

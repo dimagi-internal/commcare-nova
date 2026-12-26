@@ -58,13 +58,10 @@
 
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import {
-	requireStreamSession,
-	streamSessionIsCurrent,
-} from "@/lib/auth/streamSession";
+import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import { requireSession } from "@/lib/auth-utils";
 import { PRIVATE_HOLDER_NONCE_CHUNK_TYPE } from "@/lib/chat/privateHolderNonce";
 import { CHAT_STREAM_HEADERS } from "@/lib/chat/streamHeaders";
-import { isUserActive } from "@/lib/db/api-keys";
 import { AppAccessError } from "@/lib/db/appAccess";
 import { createCoalescedStreamPump } from "@/lib/db/coalescedStreamPump";
 import {
@@ -143,7 +140,7 @@ export async function GET(
 	let cursor: number;
 	let tailHeader: string | undefined;
 	try {
-		session = await requireStreamSession(req);
+		session = await requireSession(req);
 		({ streamId } = await params);
 		userId = session.user.id;
 
@@ -434,20 +431,6 @@ function openStream(args: {
 						teardown();
 						return;
 					}
-
-					try {
-						if (
-							!(await isUserActive(
-								args.session.session.impersonatedBy ?? userId,
-							))
-						) {
-							teardown();
-							return;
-						}
-					} catch {
-						return; // transient: leave the stream open, re-check next tick
-					}
-					if (closed) return;
 
 					try {
 						const latest = await resolveGenerationTargetScope(

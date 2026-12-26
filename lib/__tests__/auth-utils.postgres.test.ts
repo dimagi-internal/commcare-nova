@@ -1,6 +1,7 @@
 /** Cached session projections are controlled; live user authority is read from migrated Postgres. */
 import { APIError } from "better-auth/api";
 import { beforeEach, expect, it, vi } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 
@@ -35,13 +36,15 @@ const database = setupAppStateTestDb("auth_live_gate_", {
 	authSchema: "migrated",
 });
 const request = new Request("http://localhost/api/admin");
+let sessionId: string;
 function cached(role: string, id = "actor") {
-	return { user: { id, role }, session: {} };
+	return { user: { id, role }, session: { id: sessionId } };
 }
 beforeEach(async () => {
 	getSession.mockReset();
 	signOut.mockReset();
 	await database.seedProjectMember("actor", "project", "owner");
+	sessionId = (await deploymentSession(database.db(), "actor")).session.id;
 });
 async function role(value: string) {
 	await database
@@ -163,23 +166,41 @@ it("a live ban overrides the cached session until its actual expiry", async () =
 	expect((await requireSession(request)).user.id).toBe("actor");
 });
 
-it("a missing live user cannot authenticate through the cached session", async () => {
-	getSession.mockResolvedValue(cached("user", "removed-user"));
+it("requires the session's own account and stops accepting it after deletion", async () => {
+	await database.seedProjectMember("other", "project", "viewer");
+	getSession.mockResolvedValue(cached("user", "other"));
+	await expect(requireSession(request)).rejects.toMatchObject({ status: 401 });
+
+	getSession.mockResolvedValue(cached("user"));
+	expect((await requireSession(request)).user.id).toBe("actor");
+	await database.pool().query("DELETE FROM auth_user WHERE id = 'actor'");
 	await expect(requireSession(request)).rejects.toMatchObject({ status: 401 });
 });
 
-it("a failed live read follows the explicit fail-open availability policy", async () => {
-	getSession.mockResolvedValue(cached("user"));
+it("a failed account check is retryable and leaves the session alone", async () => {
+	getSession.mockResolvedValue(cached("admin"));
+	await role("admin");
+	await expect(requireAdmin(request)).resolves.toMatchObject(cached("admin"));
 	await database
 		.pool()
 		.query("ALTER TABLE auth_user RENAME TO auth_user_unavailable");
 	try {
-		expect((await requireSession(request)).user.id).toBe("actor");
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 503,
+		});
+		await expect(requireAdmin(request)).rejects.toMatchObject({ status: 503 });
+		await expect(adminPageQueries()).rejects.toMatchObject({ code: "42P01" });
+		await expect(resolveOpenAIKey(request)).resolves.toMatchObject({
+			ok: false,
+			status: 503,
+		});
+		expect(signOut).not.toHaveBeenCalled();
 	} finally {
 		await database
 			.pool()
 			.query("ALTER TABLE auth_user_unavailable RENAME TO auth_user");
 	}
+	await expect(requireAdmin(request)).resolves.toMatchObject(cached("admin"));
 });
 
 it("impersonation reads the acting admin ban and never grants chained admin authority", async () => {

@@ -182,8 +182,13 @@ export function __setAuthDbForTests(db: Kysely<AuthDatabase> | null): void {
  * leave every later auth query throwing "Cannot use a pool after calling end".
  */
 export async function getAuthDb(): Promise<Kysely<AuthDatabase>> {
-	if (injectedForTests) return injectedForTests;
-	const pool = await getCaseStorePool();
+	return injectedForTests ?? authDbForPool(await getCaseStorePool());
+}
+
+/** Bind direct auth reads to the same pool that owns this Better Auth instance. */
+export function authDbForPool(
+	pool: Awaited<ReturnType<typeof getCaseStorePool>>,
+): Kysely<AuthDatabase> {
 	return new Kysely<AuthDatabase>({
 		dialect: new PostgresDialect({ pool: pool as unknown as PostgresPool }),
 	});

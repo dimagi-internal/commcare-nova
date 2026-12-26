@@ -1,19 +1,10 @@
-import { ApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { readSession, requireSession } from "@/lib/auth-utils";
-import { sessionRowIsCurrent } from "./sessionAuthority";
+import { readSession } from "@/lib/auth-utils";
 
-/** A reconnect can replay all the data it missed before the first timer tick. */
-export async function requireStreamSession(req: Request): Promise<Session> {
-	const session = await requireSession(req);
-	if (!(await sessionRowIsCurrent(session))) {
-		throw new ApiError("Authentication required", 401);
-	}
-	return session;
-}
-
-/** Only a confirmed refusal ends the relay. Let lookup errors reach the
- * cadence so it can retry without disconnecting an authorized viewer. */
+/** readSession rechecks the live row and acting account on every tick.
+ * Require the same identity that opened the stream, even if the replacement
+ * session would have access too. Let lookup errors reach the cadence so it
+ * can retry without disconnecting an authorized viewer. */
 export async function streamSessionIsCurrent(
 	req: Request,
 	original: Session,
@@ -24,7 +15,6 @@ export async function streamSessionIsCurrent(
 		live.user.id === original.user.id &&
 		live.session.id === original.session.id &&
 		(live.session.impersonatedBy ?? null) ===
-			(original.session.impersonatedBy ?? null) &&
-		(await sessionRowIsCurrent(original))
+			(original.session.impersonatedBy ?? null)
 	);
 }

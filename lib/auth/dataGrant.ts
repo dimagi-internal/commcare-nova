@@ -28,7 +28,7 @@ export function dataAccessLost(): never {
 /** Lock the user that must still be active for this grant: `userId`, or for a
  * session the acting user. During admin impersonation Better Auth puts the
  * session on the TARGET user and records the acting admin in
- * `impersonatedBy` (`lib/auth-utils.ts::sessionUserIsActive`). The admin's
+ * `impersonatedBy` (`sessionAuthority.ts::sessionRowIsCurrent`). The admin's
  * ban or demotion ends the grant, and a banned target an active admin is investigating
  * does not. Project membership stays the effective user's, which the caller
  * checks with `userId`. */

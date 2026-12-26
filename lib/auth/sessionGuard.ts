@@ -1,12 +1,16 @@
+import { createAuthEndpoint } from "@better-auth/core/api";
 import type { BetterAuthPlugin } from "better-auth";
 import { getSession, NO_STORE_HEADERS } from "better-auth/api";
+import { deleteSessionCookie } from "better-auth/cookies";
+import type { Kysely } from "kysely";
 import type { Auth } from "@/lib/auth";
+import type { AuthDatabase } from "./db";
 import { sessionRowIsCurrent } from "./sessionAuthority";
 
 // Default to checking the session, including endpoints like OAuth client
 // registration that can use a browser login even when one isn't required.
 // Only exact routes for recovery, public data or independently authenticated
-// operations may proceed with a stale impersonation cookie.
+// operations may proceed with a stale session cookie.
 const independentRequests = new Set([
 	"POST /api/auth/sign-out",
 	"POST /api/auth/admin/stop-impersonating",
@@ -28,11 +32,21 @@ const independentRequests = new Set([
 	"DELETE /api/auth/mcp",
 ]);
 
+// Match Better Auth's signed-out session response, including expiry of the
+// token and any cache chunks. This never deletes a row or runs a sign-out.
+const signedOut = createAuthEndpoint.serverOnly(
+	{ method: "GET", metadata: { noStore: true } },
+	async (ctx) => {
+		deleteSessionCookie(ctx);
+		return ctx.json(null);
+	},
+);
+
 /** Better Auth HTTP handlers bypass Nova's session readers. Its onRequest
  * plugins run after disabled paths and rate limiting, before body parsing.
  * Propagate lookup failures to the route's opaque error boundary. */
-export const impersonationGuard: BetterAuthPlugin = {
-	id: "nova-impersonation-guard",
+export const sessionGuard = (db: Kysely<AuthDatabase>): BetterAuthPlugin => ({
+	id: "nova-session-guard",
 	async onRequest(request, context) {
 		if (!request.headers.has("cookie")) return;
 		const { pathname } = new URL(request.url);
@@ -53,21 +67,35 @@ export const impersonationGuard: BetterAuthPlugin = {
 				},
 			},
 		});
+		if (!session || (await sessionRowIsCurrent(session, db))) return;
+
+		// The switch-back flow needs the impersonation cookie. Keep it in
+		// place even when the acting admin has lost access to the target.
+		const acting = session.session.impersonatedBy != null;
 		if (
-			session?.session.impersonatedBy == null ||
-			(await sessionRowIsCurrent(session))
-		)
-			return;
+			!acting &&
+			request.method === "GET" &&
+			pathname === "/api/auth/get-session"
+		) {
+			return {
+				response: await signedOut({
+					context,
+					headers: request.headers,
+					asResponse: true,
+				}),
+			};
+		}
 		await request.body?.cancel();
 		return {
 			response: Response.json(
 				{
 					code: "UNAUTHORIZED",
-					message:
-						"This session has ended. You can switch back to your account or sign out.",
+					message: acting
+						? "This session has ended. You can switch back to your account or sign out."
+						: "This session has ended. You can sign in again.",
 				},
 				{ status: 401, headers: NO_STORE_HEADERS },
 			),
 		};
 	},
-};
+});

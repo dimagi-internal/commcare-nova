@@ -178,12 +178,9 @@ export const DATABASE_CONNECTION_OPTIONS = `-c search_path=${DATABASE_SEARCH_PAT
 
 /**
  * Cap on how long a query waits to ACQUIRE a pooled connection before erroring.
- * Without it `pg.Pool` queues indefinitely; since the auth migration funnels a
- * per-request `isUserActive` read onto this small shared pool (which also serves
- * case-store/preview queries), a saturated pool could otherwise hang requests to
- * the route's 300s ceiling. A bounded timeout fails fast instead — the auth read
- * is fail-open on error (`sessionUserIsActive` allows the request), and
- * case-store queries surface a clear error rather than stalling.
+ * Without it pg.Pool queues indefinitely. Auth and case-store reads share
+ * this pool, so saturation could hang every session check until the route
+ * times out. An unavailable check can be retried without signing anyone out.
  */
 export const POOL_CONNECTION_TIMEOUT_MS = 10_000;
 

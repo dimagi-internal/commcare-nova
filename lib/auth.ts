@@ -35,7 +35,7 @@ import { APIError } from "better-auth/api";
 import { admin, jwt, oneTimeToken, organization } from "better-auth/plugins";
 import { novaMcpPlugin } from "@/app/api/mcp/auth-plugin";
 import { mintAndroidPreviewGrant } from "./auth/androidPreviewGrant";
-import { impersonationGuard } from "./auth/impersonationGuard";
+import { authDbForPool } from "./auth/db";
 // Custom "Projects" roles + access control, shared with the client config.
 import {
 	ac,
@@ -46,6 +46,7 @@ import {
 } from "./auth/projectRoles";
 import { ensurePersonalProject } from "./auth/provisionProject";
 import { bootstrapAdminIds } from "./auth/sessionAuthority";
+import { sessionGuard } from "./auth/sessionGuard";
 import { SIGN_IN_ERROR } from "./auth-errors";
 import { forwardBetterAuthLog } from "./auth-logger";
 import { NOVA_API_KEY_PREFIX, NOVA_API_KEY_SCOPES } from "./auth-public";
@@ -516,21 +517,10 @@ export function createAuth(
 			updateAge: 60 * 60 * 12, // refresh every 12h of activity
 
 			/**
-			 * Session cookie cache — avoids the Better Auth session-row read on
-			 * every request.
-			 *
-			 * Compact strategy (Base64url + HMAC) has the smallest cookie payload.
-			 * 5-minute maxAge means the cached session payload is re-fetched from
-			 * Postgres at most every 5 minutes. Admin checks (`requireAdminAccess`)
-			 * bypass the cache entirely — they read `auth_user` directly — so
-			 * cached role staleness is a display-only concern, not a security one.
-			 *
-			 * Account REVOCATION (ban / delete) does NOT ride this cache: the two
-			 * session choke points (`auth-utils.ts::{getSessionSafe,getSession}`)
-			 * run a live `isUserActive` read on every authenticated request, so a
-			 * banned or deleted user is denied within the window rather than after
-			 * it. The cache still spares the session-row read; the live check is a
-			 * separate `auth_user` read.
+			 * Cache the full profile for five minutes. Nova's session readers
+			 * and the HTTP session guard still check the exact session row and
+			 * acting account together on every authenticated request. Nova's
+			 * admin gates also read the current role directly from auth_user.
 			 */
 			cookieCache: {
 				enabled: true,
@@ -687,8 +677,8 @@ export function createAuth(
 		 *   5. `apiKey`: long-lived bearer credentials for non-interactive MCP
 		 *      consumers.
 		 *   6. `organization`: Projects, the tenancy and sharing unit.
-		 *   7. `impersonationGuard`: checks the acting admin after HTTP rate
-		 *      limiting and before session-backed requests reach any endpoint.
+		 *   7. `sessionGuard`: checks session and actor after HTTP rate limiting
+		 *      and before session-backed requests reach any endpoint.
 		 *   8. `novaMcpPlugin`: mounts the MCP endpoint inside the auth router
 		 *      so it sits behind the same rate limiter.
 		 *
@@ -1023,7 +1013,7 @@ export function createAuth(
 				schema: ORGANIZATION_SCHEMA,
 				organizationHooks: NOVA_ORGANIZATION_HOOKS,
 			}),
-			impersonationGuard,
+			sessionGuard(authDbForPool(pool)),
 			novaMcpPlugin(),
 		],
 

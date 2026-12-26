@@ -2,8 +2,17 @@ import { applySetCookies } from "better-auth/cookies";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as authModule from "@/lib/auth";
 import { sessionCookieName, signSessionCookie } from "@/lib/auth/sessionCookie";
+import { getSession, requireSession } from "@/lib/auth-utils";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { GET, POST } from "../route";
+
+// Supply the request context for the same cookie on a Server Component read.
+const pageHeaders = vi.hoisted(() => ({ current: new Headers() }));
+vi.mock("next/headers", () => ({ headers: async () => pageHeaders.current }));
+vi.mock("next/server", async (importOriginal) => ({
+	...(await importOriginal<typeof import("next/server")>()),
+	connection: async () => undefined,
+}));
 
 const db = setupAppStateTestDb("auth_impersonation_", {
 	authSchema: "migrated",
@@ -14,6 +23,7 @@ const organizationId = "target-project";
 let auth: authModule.Auth;
 
 beforeEach(() => {
+	pageHeaders.current = new Headers();
 	vi.stubEnv("BETTER_AUTH_SECRET", secret);
 	vi.stubEnv("BETTER_AUTH_URL", origin);
 	vi.stubEnv("ADMIN_USER_IDS", "");
@@ -95,10 +105,127 @@ function rename(cookie: string, name: string) {
 	});
 }
 
+function sessionRequest(cookie: string) {
+	return new Request(`${origin}/api/auth/get-session`, { headers: { cookie } });
+}
+
+async function ordinarySession() {
+	await db.seedProjectMember("target", organizationId, "owner");
+	const { internalAdapter } = await auth.$context;
+	const login = await internalAdapter.createSession("target");
+	const headers = new Headers({
+		cookie: `${sessionCookieName(origin)}=${signSessionCookie(login.token, secret)}`,
+	});
+	const response = await GET(
+		new Request(`${origin}/api/auth/get-session`, { headers }),
+	);
+	expect(await response.json()).toMatchObject({ session: { id: login.id } });
+	applySetCookies(headers, response.headers.getSetCookie());
+	const cookie = headers.get("cookie") ?? "";
+	expect(cookie).toContain("better-auth.session_data=");
+	pageHeaders.current = headers;
+	return { cookie, id: login.id };
+}
+
+it.each(["deleted", "expired", "banned"] as const)(
+	"refuses a cached ordinary session when %s and clears the browser's stale cookies",
+	async (reason) => {
+		const { cookie, id } = await ordinarySession();
+		const request = sessionRequest(cookie);
+		const identity = { session: { id }, user: { id: "target" } };
+		await expect(getSession()).resolves.toMatchObject(identity);
+		await expect(requireSession(request)).resolves.toMatchObject(identity);
+		expect((await rename(cookie, "Allowed")).status).toBe(200);
+		if (reason === "banned") {
+			await db
+				.pool()
+				.query("UPDATE auth_user SET banned = true WHERE id = 'target'");
+		} else {
+			await db
+				.pool()
+				.query(
+					reason === "deleted"
+						? "DELETE FROM auth_session WHERE id = $1"
+						: 'UPDATE auth_session SET "expiresAt" = now() WHERE id = $1',
+					[id],
+				);
+		}
+		// The signed projection is still accepted by the provider's raw reader.
+		// Keep using that exact cookie for every protected request.
+		await expect(
+			auth.api.getSession({ headers: request.headers }),
+		).resolves.toMatchObject(identity);
+		await expect(getSession()).resolves.toBeNull();
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 401,
+		});
+		expect((await rename(cookie, "Denied")).status).toBe(401);
+		expect(
+			(
+				await db
+					.pool()
+					.query("SELECT name FROM auth_organization WHERE id = $1", [
+						organizationId,
+					])
+			).rows,
+		).toEqual([{ name: "Allowed" }]);
+
+		const denied = await GET(request);
+		expect(await denied.json()).toBeNull();
+		expect(denied.status).toBe(200);
+		expect(denied.headers.get("cache-control")).toBe("no-store");
+		const updates = denied.headers.getSetCookie();
+		for (const name of [
+			sessionCookieName(origin),
+			"better-auth.session_data",
+		]) {
+			expect(updates.find((line) => line.startsWith(`${name}=`))).toContain(
+				"Max-Age=0",
+			);
+		}
+		applySetCookies(pageHeaders.current, updates);
+		const signedOut = await GET(
+			sessionRequest(pageHeaders.current.get("cookie") ?? ""),
+		);
+		expect(await signedOut.json()).toBeNull();
+		expect(signedOut.status).toBe(200);
+		expect((await post("sign-out", cookie)).status).toBe(200);
+	},
+);
+
+it("keeps the cookie for retry when the ordinary session row cannot be checked", async () => {
+	const { cookie, id } = await ordinarySession();
+	await db
+		.pool()
+		.query("ALTER TABLE auth_session RENAME TO unavailable_session");
+	try {
+		const request = sessionRequest(cookie);
+		await expect(getSession()).rejects.toMatchObject({ code: "42P01" });
+		await expect(requireSession(request)).rejects.toMatchObject({
+			status: 503,
+		});
+		const failed = await GET(request);
+		expect(await failed.text()).toBe("");
+		expect(failed.status).toBe(500);
+		expect(failed.headers.getSetCookie()).toEqual([]);
+	} finally {
+		await db
+			.pool()
+			.query("ALTER TABLE unavailable_session RENAME TO auth_session");
+	}
+	const identity = { session: { id } };
+	await expect(getSession()).resolves.toMatchObject(identity);
+	await expect(requireSession(sessionRequest(cookie))).resolves.toMatchObject(
+		identity,
+	);
+	expect(await (await GET(sessionRequest(cookie))).json()).toMatchObject(
+		identity,
+	);
+});
+
 it("stops serving the target's session and Project permissions on demotion while allowing switch back", async () => {
 	const cookie = await impersonate();
-	const session = () =>
-		GET(new Request(`${origin}/api/auth/get-session`, { headers: { cookie } }));
+	const session = () => GET(sessionRequest(cookie));
 	expect(await (await session()).json()).toMatchObject({
 		user: { id: "target" },
 	});
@@ -108,6 +235,7 @@ it("stops serving the target's session and Project permissions on demotion while
 	const denied = await session();
 	expect(await denied.json()).toMatchObject({ code: "UNAUTHORIZED" });
 	expect(denied.status).toBe(401);
+	expect(denied.headers.getSetCookie()).toEqual([]);
 	expect((await rename(cookie, "Denied")).status).toBe(401);
 	expect(
 		(
@@ -121,6 +249,9 @@ it("stops serving the target's session and Project permissions on demotion while
 	const stopped = await post("admin/stop-impersonating", cookie);
 	expect(stopped.status).toBe(200);
 	expect(stopped.body).toMatchObject({ user: { id: "admin", role: "user" } });
+	const restored = await GET(sessionRequest(stopped.cookie));
+	expect(await restored.json()).toMatchObject({ user: { id: "admin" } });
+	expect(restored.status).toBe(200);
 });
 
 it("refuses consent opened before demotion, without renewing a token-only session, and still signs out", async () => {
