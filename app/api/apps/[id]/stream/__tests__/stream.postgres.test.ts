@@ -1797,12 +1797,12 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 		await writeEntry(appId, 1);
 		await writeEntry(appId, 2, { kind: "blueprint-migration" });
 		const realScope = appAccess.reauthorizeStreamScope;
-		let calls = 0;
-		vi.spyOn(appAccess, "reauthorizeStreamScope").mockImplementation(
+		// Admission holds the Project gate through the last session read.
+		// Remove membership immediately before the first live recheck.
+		vi.spyOn(appAccess, "reauthorizeStreamScope").mockImplementationOnce(
 			async (...args) => {
-				const scope = await realScope(...args);
-				if (++calls === 1) await removeMembership();
-				return scope;
+				await removeMembership();
+				return realScope(...args);
 			},
 		);
 

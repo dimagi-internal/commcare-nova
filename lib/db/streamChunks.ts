@@ -15,14 +15,14 @@
  * here).
  */
 
-import { sql } from "kysely";
+import { sql, type Transaction } from "kysely";
 import { log } from "@/lib/logger";
 import {
 	type GenerationTarget,
 	generationTargetColumns,
 	generationTargetFromColumns,
 } from "./generationTargets";
-import { getAppDb, notifyChatStream } from "./pg";
+import { type AppDatabase, getAppDb, notifyChatStream } from "./pg";
 
 /**
  * How long a stream's chunk rows stay readable after they were written. A
@@ -181,8 +181,9 @@ export interface StreamChunkTail {
 export async function streamChunkTail(
 	target: GenerationTarget,
 	streamId: string,
+	tx?: Transaction<AppDatabase>,
 ): Promise<StreamChunkTail | null> {
-	const db = await getAppDb();
+	const db = tx ?? (await getAppDb());
 	const row = await scopedStreamRows(db, target, streamId)
 		.select([
 			sql<number>`first_index + jsonb_array_length(chunks)`.as("total"),
@@ -204,8 +205,9 @@ export async function streamChunkTail(
  * auth anchor. */
 export async function streamChunkMeta(
 	streamId: string,
+	tx?: Transaction<AppDatabase>,
 ): Promise<{ target: GenerationTarget; runId: string } | null> {
-	const db = await getAppDb();
+	const db = tx ?? (await getAppDb());
 	const row = await db
 		.selectFrom("chat_stream_chunks")
 		.select(["app_id", "design_session_id", "run_id"])

@@ -1,6 +1,5 @@
-import { type Kysely, sql } from "kysely";
+import { type QueryExecutorProvider, sql } from "kysely";
 import type { Session } from "@/lib/auth";
-import type { AuthDatabase } from "./db";
 
 export function bootstrapAdminIds(): string[] {
 	return process.env.ADMIN_USER_IDS?.split(",").filter(Boolean) ?? [];
@@ -20,7 +19,7 @@ export function actorMayImpersonate() {
  * ban or loss of the admin's own authority ends the investigation. */
 export async function sessionRowIsCurrent(
 	original: Session,
-	db: Kysely<AuthDatabase>,
+	db: QueryExecutorProvider,
 ): Promise<boolean> {
 	const { id, impersonatedBy } = original.session;
 	const result = await sql`SELECT 1 FROM auth_session s

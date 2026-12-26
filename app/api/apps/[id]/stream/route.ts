@@ -79,7 +79,10 @@ import { sql } from "kysely";
 import { greatestFoldBaselineSeq } from "@/lib/agent/change-set/baseLoader";
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import {
+	authorizeStreamReplay,
+	streamSessionIsCurrent,
+} from "@/lib/auth/streamSession";
 import { requireSession } from "@/lib/auth-utils";
 import type { AppStatusFrame } from "@/lib/collab/appStatusFrame";
 import { lookupManifestFrameSchema } from "@/lib/collab/lookupManifestFrame";
@@ -94,6 +97,7 @@ import {
 	AppAccessError,
 	publishedQuestionsForStream,
 	reauthorizeStreamScope,
+	resolveAppScopeInTransaction,
 	type TransactionalAppScope,
 } from "@/lib/db/appAccess";
 import { readAppChangeStreamRowsSince } from "@/lib/db/appChangeStream";
@@ -209,7 +213,9 @@ export async function GET(
 
 		/* Re-authorize app membership. An `AppAccessError` retains the route's
 		 * IDOR-safe 404 if the user lacks access. */
-		const scope = await reauthorizeStreamScope(appId, userId);
+		const scope = await authorizeStreamReplay(session, (tx) =>
+			resolveAppScopeInTransaction(tx, appId, userId, "view"),
+		);
 
 		return openStream({
 			session,
