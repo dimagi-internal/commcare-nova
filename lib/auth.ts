@@ -36,7 +36,13 @@ import { admin, jwt, oneTimeToken, organization } from "better-auth/plugins";
 import { novaMcpPlugin } from "@/app/api/mcp/auth-plugin";
 import { mintAndroidPreviewGrant } from "./auth/androidPreviewGrant";
 // Custom "Projects" roles + access control, shared with the client config.
-import { ac, MEMBERSHIP_LIMIT, PROJECT_ROLES } from "./auth/projectRoles";
+import {
+	ac,
+	isAssignableProjectRole,
+	MEMBERSHIP_LIMIT,
+	PROJECT_ROLES,
+	roleIsOwner,
+} from "./auth/projectRoles";
 import { ensurePersonalProject } from "./auth/provisionProject";
 import { SIGN_IN_ERROR } from "./auth-errors";
 import { forwardBetterAuthLog } from "./auth-logger";
@@ -56,6 +62,7 @@ import {
 	isPersonalProjectMetadata,
 	PERSONAL_PROJECT_NOT_SHAREABLE_ERROR,
 } from "./projects/invitePolicy";
+import { PERSONAL_PROJECT_SLUG_PREFIX } from "./projects/slug";
 
 /**
  * OAuth scopes Nova's authorization server can grant.
@@ -164,6 +171,22 @@ export const NOVA_PROJECT_LIFECYCLE_OPTIONS = Object.freeze({
 	disableOrganizationDeletion: true,
 } as const);
 
+function requireAssignableRole(role: string) {
+	if (!isAssignableProjectRole(role)) {
+		throw new APIError("BAD_REQUEST", {
+			message: "You can assign Viewer, Editor or Admin access.",
+		});
+	}
+}
+
+function protectProjectOwner(role: string) {
+	if (roleIsOwner(role)) {
+		throw new APIError("BAD_REQUEST", {
+			message: "The Project owner can't be removed or have their role changed.",
+		});
+	}
+}
+
 /**
  * The organization plugin's lifecycle hooks — the SESSION-path enforcement of
  * Nova's Project-sharing policy. The MCP path enforces the same rules with the
@@ -178,6 +201,33 @@ export const NOVA_PROJECT_LIFECYCLE_OPTIONS = Object.freeze({
  * site.
  */
 export const NOVA_ORGANIZATION_HOOKS = {
+	/* Both organization endpoints accept metadata. Only server-side personal
+	 * Project provisioning sets it, and only it can claim a personal slug.
+	 * A shared Project called "Personal" gets a safe slug from slugForName. */
+	beforeCreateOrganization: async ({ organization }) => {
+		if (
+			Object.keys(organization).some(
+				(key) => key !== "name" && key !== "slug",
+			) ||
+			organization.slug?.startsWith(PERSONAL_PROJECT_SLUG_PREFIX)
+		) {
+			throw new APIError("BAD_REQUEST", {
+				message: "You can create a shared Project from the Project switcher.",
+			});
+		}
+	},
+	beforeUpdateOrganization: async ({ organization }) => {
+		// Better Auth merges returned hook data into the submitted update.
+		// Reject extra fields instead of returning a partial replacement.
+		if (
+			!organization.name?.trim() ||
+			Object.keys(organization).some((key) => key !== "name")
+		) {
+			throw new APIError("BAD_REQUEST", {
+				message: "You can change just the Project name.",
+			});
+		}
+	},
 	/* Domain-gate every invitation at creation: a Project may only
 	 * invite dimagi addresses. This is the enforced control behind
 	 * `isInvitableEmail` — belt-and-suspenders over the sign-in
@@ -188,9 +238,10 @@ export const NOVA_ORGANIZATION_HOOKS = {
 		invitation,
 		organization,
 	}: {
-		invitation: { email: string };
+		invitation: { email: string; role: string };
 		organization: { metadata?: unknown };
 	}) => {
+		requireAssignableRole(invitation.role);
 		if (!isInvitableEmail(invitation.email)) {
 			throw new APIError("BAD_REQUEST", {
 				message: `Invitations are limited to ${new Intl.ListFormat("en").format(INVITE_ALLOWED_DOMAINS)} email addresses.`,
@@ -215,15 +266,24 @@ export const NOVA_ORGANIZATION_HOOKS = {
 	 * REMOVES such a guest from the members panel rather than re-roling
 	 * them, since the Project is private now.) */
 	beforeUpdateMemberRole: async ({
+		member,
+		newRole,
 		organization,
 	}: {
+		member: { role: string };
+		newRole: string;
 		organization: { metadata?: unknown };
 	}) => {
+		protectProjectOwner(member.role);
+		requireAssignableRole(newRole);
 		if (isPersonalProjectMetadata(organization.metadata)) {
 			throw new APIError("BAD_REQUEST", {
 				message: PERSONAL_PROJECT_NOT_SHAREABLE_ERROR,
 			});
 		}
+	},
+	beforeRemoveMember: async ({ member }) => {
+		protectProjectOwner(member.role);
 	},
 	/* Close the acceptance side: `beforeCreateInvitation` blocks NEW
 	 * invites to a personal Project, but a PENDING invite created under
@@ -231,10 +291,23 @@ export const NOVA_ORGANIZATION_HOOKS = {
 	 * access to a now-private space. Reject acceptance too, so a stale
 	 * invite can never turn into membership. */
 	beforeAcceptInvitation: async ({
+		invitation,
 		organization,
 	}: {
+		invitation: { role: string };
 		organization: { metadata?: unknown };
 	}) => {
+		// A pending invitation predating the assignment guard must not
+		// create an additional owner when accepted.
+		if (
+			invitation.role !== "member" &&
+			!isAssignableProjectRole(invitation.role)
+		) {
+			throw new APIError("BAD_REQUEST", {
+				message:
+					"You can ask for a new invitation as a Viewer, Editor or Admin.",
+			});
+		}
 		if (isPersonalProjectMetadata(organization.metadata)) {
 			throw new APIError("BAD_REQUEST", {
 				message: PERSONAL_PROJECT_NOT_SHAREABLE_ERROR,

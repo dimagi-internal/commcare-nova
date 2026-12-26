@@ -6,6 +6,7 @@ import { signSessionCookie } from "@/lib/auth/sessionCookie";
 import { authMigrateOptions } from "@/lib/auth-migrate-options";
 import { setupPerTestDatabase } from "@/lib/case-store/sql/__tests__/perTestDatabase";
 import { MCP_RESOURCE_URL } from "@/lib/hostnames";
+import { slugForName } from "@/lib/projects/slug";
 
 const database = setupPerTestDatabase({
 	databaseNamePrefix: "auth_configuration_",
@@ -241,59 +242,212 @@ it("actual OAuth registration records allowed capabilities without granting user
 	}
 });
 
-it("actual organization deletion refuses before changing sessions, membership or project", async () => {
+const organizationId = "configuration-project";
+
+async function projectFixture() {
 	const auth = createAuth(database.pool);
 	const context = await auth.$context;
+	await context.adapter.create({
+		model: "organization",
+		forceAllowId: true,
+		data: {
+			id: organizationId,
+			name: "Protected",
+			slug: organizationId,
+			createdAt: new Date(),
+		},
+	});
+	return auth;
+}
+
+async function projectSession(
+	auth: ReturnType<typeof createAuth>,
+	id: string,
+	role?: string,
+) {
+	const context = await auth.$context;
 	const now = new Date();
+	const userId = `${id}-user`;
+	const token = `${id}-token`;
 	await context.adapter.create({
 		model: "user",
 		forceAllowId: true,
 		data: {
-			id: "configuration-user",
-			name: "Owner",
-			email: "configuration@dimagi.com",
+			id: userId,
+			name: id,
+			email: `${id}@dimagi.com`,
 			emailVerified: true,
 			createdAt: now,
 			updatedAt: now,
 		},
 	});
-	await context.adapter.create({
-		model: "organization",
-		forceAllowId: true,
-		data: {
-			id: "configuration-project",
-			name: "Protected",
-			slug: "configuration-project",
-			createdAt: now,
-		},
-	});
-	await context.adapter.create({
-		model: "member",
-		forceAllowId: true,
-		data: {
-			id: "configuration-membership",
-			userId: "configuration-user",
-			organizationId: "configuration-project",
-			role: "owner",
-			createdAt: now,
-		},
-	});
+	if (role)
+		await context.adapter.create({
+			model: "member",
+			forceAllowId: true,
+			data: {
+				id: `${id}-membership`,
+				userId,
+				organizationId,
+				role,
+				createdAt: now,
+			},
+		});
 	await context.adapter.create({
 		model: "session",
 		data: {
-			token: "configuration-token",
-			userId: "configuration-user",
-			activeOrganizationId: "configuration-project",
+			token,
+			userId,
+			activeOrganizationId: role ? organizationId : null,
 			expiresAt: new Date(Date.now() + 60000),
 			createdAt: now,
 			updatedAt: now,
 		},
 	});
-	const headers = new Headers({
-		cookie: `better-auth.session_token=${signSessionCookie("configuration-token", secret)}`,
+	return new Headers({
+		cookie: `better-auth.session_token=${signSessionCookie(token, secret)}`,
 		origin,
 		"content-type": "application/json",
 	});
+}
+
+it("reserves Project renaming for the owner while admins can still invite and manage members", async () => {
+	const auth = await projectFixture();
+	const owner = await projectSession(auth, "owner", "owner");
+	const rename = (headers: Headers) =>
+		auth.api.updateOrganization({
+			headers,
+			body: { organizationId, data: { name: "Renamed" } },
+		});
+	for (const role of ["member", "viewer", "editor", "admin"]) {
+		const headers = await projectSession(auth, role, role);
+		await expect(rename(headers)).rejects.toMatchObject({ statusCode: 403 });
+		await expect(
+			auth.api.deleteOrganization({ headers, body: { organizationId } }),
+		).rejects.toMatchObject({
+			statusCode: 404,
+			body: { code: "ORGANIZATION_DELETION_DISABLED" },
+		});
+		if (role !== "admin") continue;
+		await auth.api.createInvitation({
+			headers,
+			body: { organizationId, email: "invitee@dimagi.com", role: "editor" },
+		});
+		await auth.api.updateMemberRole({
+			headers,
+			body: { organizationId, memberId: "viewer-membership", role: "editor" },
+		});
+		await auth.api.removeMember({
+			headers,
+			body: { organizationId, memberIdOrEmail: "member-membership" },
+		});
+	}
+	expect(
+		(await database.pool.query("SELECT name FROM auth_organization")).rows,
+	).toEqual([{ name: "Protected" }]);
+	expect(
+		(await database.pool.query("SELECT role FROM auth_invitation")).rows,
+	).toEqual([{ role: "editor" }]);
+	expect(
+		(
+			await database.pool.query(
+				"SELECT id, role FROM auth_member WHERE id IN ('viewer-membership','member-membership')",
+			)
+		).rows,
+	).toEqual([{ id: "viewer-membership", role: "editor" }]);
+	await rename(owner);
+	expect(
+		(await database.pool.query("SELECT name FROM auth_organization")).rows,
+	).toEqual([{ name: "Renamed" }]);
+});
+
+it("keeps personal Project identity and classification server-owned", async () => {
+	const auth = await projectFixture();
+	const headers = await projectSession(auth, "owner", "owner");
+	for (const data of [
+		{ name: "Personal", slug: "personal-someone" },
+		{ name: "Team", slug: "team", metadata: { personal: true } },
+	]) {
+		await expect(
+			auth.api.createOrganization({ headers, body: data }),
+		).rejects.toMatchObject({ statusCode: 400 });
+	}
+	for (const extra of [
+		{ slug: "personal-someone" },
+		{ metadata: { personal: true } },
+		{ logo: "logo" },
+	]) {
+		await expect(
+			auth.api.updateOrganization({
+				headers,
+				body: { organizationId, data: { name: "Different", ...extra } },
+			}),
+		).rejects.toMatchObject({ statusCode: 400 });
+	}
+	expect(
+		(
+			await database.pool.query(
+				"SELECT name, slug, metadata, logo FROM auth_organization",
+			)
+		).rows,
+	).toEqual([
+		{ name: "Protected", slug: organizationId, metadata: null, logo: null },
+	]);
+	const name = "Personal care";
+	const project = await auth.api.createOrganization({
+		headers,
+		body: { name, slug: slugForName(name) },
+	});
+	expect(project.name).toBe(name);
+	expect(project.slug).not.toMatch(/^personal-/);
+});
+
+it("keeps ownership out of role changes, new invitations and pending invitations", async () => {
+	const auth = await projectFixture();
+	const headers = await projectSession(auth, "owner", "owner");
+	await projectSession(auth, "member", "viewer");
+	const invited = await projectSession(auth, "invitee");
+	await expect(
+		auth.api.updateMemberRole({
+			headers,
+			body: { organizationId, memberId: "member-membership", role: "owner" },
+		}),
+	).rejects.toMatchObject({ statusCode: 400 });
+	const email = "invitee@dimagi.com";
+	await expect(
+		auth.api.createInvitation({
+			headers,
+			body: { organizationId, email, role: ["editor", "owner"] },
+		}),
+	).rejects.toMatchObject({ statusCode: 400 });
+	const invitation = await auth.api.createInvitation({
+		headers,
+		body: { organizationId, email, role: "viewer" },
+	});
+	for (const role of ["owner", "viewer, owner"]) {
+		await database.pool.query(
+			"UPDATE auth_invitation SET role=$2 WHERE id=$1",
+			[invitation.id, role],
+		);
+		await expect(
+			auth.api.acceptInvitation({
+				headers: invited,
+				body: { invitationId: invitation.id },
+			}),
+		).rejects.toMatchObject({ statusCode: 400 });
+	}
+	expect(
+		(await database.pool.query("SELECT role FROM auth_member ORDER BY role"))
+			.rows,
+	).toEqual([{ role: "owner" }, { role: "viewer" }]);
+	expect(
+		(await database.pool.query("SELECT status FROM auth_invitation")).rows,
+	).toEqual([{ status: "pending" }]);
+});
+
+it("actual organization deletion refuses before changing sessions, membership or project", async () => {
+	const auth = await projectFixture();
+	const headers = await projectSession(auth, "configuration", "owner");
 	const request = new Request(`${origin}/api/auth/organization/delete`, {
 		method: "POST",
 		headers,
