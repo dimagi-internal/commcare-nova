@@ -2,7 +2,11 @@
 
 import { Chat } from "@ai-sdk/react";
 import type { ChatInit, UIMessage } from "ai";
-import type { NovaChatTransport } from "./novaChatTransport";
+import {
+	type NovaChatTransport,
+	pendingReplayPart,
+	type ReplaySeed,
+} from "./novaChatTransport";
 
 /**
  * A cold Chat.resumeStream() creates a fresh assistant response. Its first
@@ -14,10 +18,21 @@ export class NovaChat<M extends UIMessage> extends Chat<M> {
 	constructor(init: ChatInit<M> & { transport: NovaChatTransport<M> }) {
 		// Only the live SDK response receives a prefix. A tool answer updates
 		// the published snapshot (which already has it), as does a later POST.
-		const prefixes = new WeakMap<M, M>();
+		const prefixes = new WeakMap<M, ReplaySeed<M>>();
 		const snapshot = (response: M): M => {
-			const seed = prefixes.get(response);
-			if (!seed) return response;
+			const replay = prefixes.get(response);
+			if (!replay) return response;
+			const { prefix: seed, saved } = replay;
+			// Parsing a pending step again must not rewind what the user
+			// can see or answer, even if the reconnect fails halfway through.
+			const rebuilding = saved.parts.length - seed.parts.length;
+			if (
+				rebuilding > 0 &&
+				(response.parts.length < rebuilding ||
+					(response.parts.length === rebuilding &&
+						response.parts.some(pendingReplayPart)))
+			)
+				return saved;
 			return {
 				...response,
 				metadata:

@@ -55,10 +55,25 @@ type WorkflowSend<UI_MESSAGE extends UIMessage> =
 type WorkflowReconnect<UI_MESSAGE extends UIMessage> =
 	WorkflowChatTransport<UI_MESSAGE>["reconnectToStream"];
 
+export type ReplaySeed<M extends UIMessage> = {
+	saved: M;
+	prefix: M;
+};
+
 type ReplayStart<M extends UIMessage> = {
 	signal?: AbortSignal;
-	seed?: M;
+	seed?: ReplaySeed<M>;
 };
+
+export function pendingReplayPart(part: UIMessage["parts"][number]): boolean {
+	return (
+		"state" in part &&
+		(part.state === "streaming" ||
+			part.state === "input-streaming" ||
+			part.state === "input-available" ||
+			(part.state === "output-available" && part.preliminary === true))
+	);
+}
 
 /** A legacy step boundary could precede retry cleanup. Rebuild that
  * entire step from its opens if the snapshot still holds pending parts.
@@ -71,16 +86,7 @@ function completedPrefix<M extends UIMessage>(
 		(part) => part.type === "step-start",
 	);
 	if (start < 0) return message;
-	const pending = message.parts
-		.slice(start + 1)
-		.some(
-			(part) =>
-				"state" in part &&
-				(part.state === "streaming" ||
-					part.state === "input-streaming" ||
-					part.state === "input-available" ||
-					(part.state === "output-available" && part.preliminary)),
-		);
+	const pending = message.parts.slice(start + 1).some(pendingReplayPart);
 	if (!pending || countHydratedSteps([message], message.id) <= seedOffset)
 		return message;
 	return { ...message, parts: message.parts.slice(0, start) };
@@ -158,10 +164,14 @@ export class NovaChatTransport<
 
 	/** The first write of a replay names the assistant it replaces. Take its
 	 * saved prefix once, never on a subsequent tool update or a new POST. */
-	takeReplaySeed(messageId: string): UI_MESSAGE | undefined {
+	takeReplaySeed(messageId: string): ReplaySeed<UI_MESSAGE> | undefined {
 		const replay = this.replay;
 		this.replay = undefined;
-		if (!replay || replay.signal?.aborted || replay.seed?.id !== messageId)
+		if (
+			!replay ||
+			replay.signal?.aborted ||
+			replay.seed?.saved.id !== messageId
+		)
 			return;
 		return replay.seed;
 	}
@@ -194,8 +204,11 @@ export class NovaChatTransport<
 					(message) => message.role === "assistant" && message.id === messageId,
 				);
 				if (!message) return [];
-				replay.seed = completedPrefix(message, seedOffset);
-				return [replay.seed];
+				replay.seed = {
+					saved: message,
+					prefix: completedPrefix(message, seedOffset),
+				};
+				return [replay.seed.prefix];
 			}),
 		);
 	}

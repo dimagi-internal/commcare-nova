@@ -156,6 +156,60 @@ it.each(["before", "after"] as const)(
 	},
 );
 
+it("keeps the saved question and its text when replay stops inside that step", async () => {
+	const paused: UIMessage = {
+		id: "assistant",
+		role: "assistant",
+		parts: [
+			{ type: "step-start" },
+			{ type: "text", text: "One last detail", state: "done" },
+			{
+				type: "tool-askQuestions",
+				toolCallId: "team",
+				state: "input-available",
+				input: {
+					header: "Team",
+					questions: [{ question: "Who?", options: [] }],
+				},
+			},
+		],
+	};
+	const partial: UIMessageChunk[] = [
+		{ type: "data-seed-steps", data: { steps: 0 }, transient: true },
+		{ type: "start", messageId: paused.id },
+		{ type: "start-step" },
+		...text("One last detail"),
+		{ type: "tool-input-start", toolName: "askQuestions", toolCallId: "team" },
+		{ type: "data-check", data: {}, transient: true },
+	];
+	let requests = 0;
+	const seen: UIMessage[][] = [];
+	const chat = coldChat(
+		[paused],
+		async () => {
+			if (++requests > 1) return new Response("Unavailable", { status: 503 });
+			return new Response(
+				partial.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join(""),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		},
+		{
+			onData({ type }) {
+				if (type === "data-check") seen.push(chat.messages);
+			},
+		},
+	);
+	try {
+		await chat.resumeStream();
+		expect(requests).toBe(2);
+		expect(chat.error?.message).toContain("503");
+		expect(seen).toEqual([[paused]]);
+		expect(chat.messages).toEqual([paused]);
+	} finally {
+		await chat.stop();
+	}
+});
+
 it("leaves a pending part from an earlier stream in the prefix", async () => {
 	const original: UIMessage = {
 		id: "assistant",
