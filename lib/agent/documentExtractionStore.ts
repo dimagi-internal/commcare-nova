@@ -226,9 +226,8 @@ async function waitForInflight(
 }
 
 /**
- * Read a ready result that superseded this exact claim. Project relocation can
- * install a copied ready extract while the model is running; the old job must
- * reuse that published pair rather than overwrite it.
+ * Read a ready result that superseded this exact claim. A duplicate can
+ * publish while the model is running. Reuse that published pair.
  */
 async function readReadyExtract(
 	asset: MediaAssetRecord,
@@ -325,7 +324,7 @@ function publicationFallback(
 
 /**
  * Publish a terminal failure only while this exact claim still owns the slot.
- * Deletion, relocation, and a newer extraction are all valid winners, so a lost
+ * Deletion, duplicate publication, and a newer extraction are valid winners, so a lost
  * claim is observed rather than overwritten.
  */
 async function publishFailure(
@@ -404,8 +403,7 @@ async function publishFailure(
 /**
  * Run the model, then publish the extract object and matching ready metadata
  * under the asset's canonical extension-independent Project/hash content lock.
- * That is the same lock Project
- * relocation and deletion cleanup use. The exact claim is rechecked under the
+ * That is the same lock deletion cleanup uses. The exact claim is rechecked under the
  * row lock before GCS is touched, so a deletion winner cannot be followed by an
  * orphan extract recreation.
  *
@@ -583,10 +581,9 @@ async function runExtraction(opts: {
  *   3. A `"wait"` that comes back empty (the eager job failed or died) falls
  *      through to producing the extract ourselves — the backstop's real job.
  *
- * `condenser` is injected so the route can pass the standalone (unmetered)
- * extraction backend and the chat path can pass its usage-tracked
- * `GenerationContext`; only the actual `claimAndExtract` path consumes it, so
- * the common reuse/fast paths meter nothing.
+ * Only the claiming caller invokes its condenser. Standalone preparation
+ * accrues directly to the editor's usage month and chat records the call
+ * through its run. Waiting and reusing a result incur no model cost.
  */
 export async function ensureStoredExtract(opts: {
 	asset: MediaAssetRecord;
@@ -736,6 +733,13 @@ async function ensureStoredExtractWithinDeadline(opts: {
 			staleMs: EXTRACTING_STALE_MS,
 			currentVersion: EXTRACTOR_VERSION,
 			model: MODEL_ROLES.documentExtractor.modelId,
+			// Only a ready pair observed BEFORE the object miss can need repair.
+			// A publication between that miss and our claim wins, even if the
+			// status reload above has already seen it.
+			missingReady:
+				stored === null && asset.extract?.status === "ready"
+					? asset.extract
+					: undefined,
 		});
 	let claimed: AssetExtractionClaimResult;
 	try {

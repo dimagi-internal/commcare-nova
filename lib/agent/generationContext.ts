@@ -1282,8 +1282,8 @@ export class GenerationContext
 				providerOptions: opts.providerOptions,
 				abortSignal: opts.signal,
 				onProgress: opts.onProgress,
+				onUsage: (usage) => this.trackSubGeneration(usage, opts.model),
 			});
-			if (result.usage) this.trackSubGeneration(result.usage, opts.model);
 			return {
 				object: result.object,
 				truncated: result.finishReason === "length",

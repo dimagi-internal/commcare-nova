@@ -185,7 +185,24 @@ Project/hash session lock, rechecks the exact base-object key and the extract's
 `(Project, hash, version)` references separately, and removes each object only
 when unshared.
 
-Document extraction permissions follow the side effect: preview/status `GET` needs Project view, while extraction `POST` spends model cost and writes status/extract data, so it requires Project edit. A claim's `(version, model, extractedAt)` is a fencing token, and an older server cannot claim over any higher-version state. After model work, terminal publication takes the asset's canonical extension-independent Project/hash content lock, re-locks the row, and writes GCS only if that exact `extracting` claim still owns the slot. A committed ready Project/hash/version sibling wins: extraction and Project-copy adopt its exact metadata/object, while a first publisher advances every non-newer duplicate row to the same metadata in its transaction. Deletion cleanup takes the same content lock. Thus delete-first never recreates an orphan extract, publication-first exposes a matching object/metadata pair before delete can clean it, a copied equal/newer ready result supersedes the stale model job safely, and identical `.txt`/`.md` bytes cannot split one shared object from per-row metadata. If GCS succeeds but the metadata transaction rejects, cleanup under the still-held content lock deletes the unpublished extract unless a committed deduplicated sibling already names that Project/hash/version.
+Document preview and status reads require Project view. Extraction requires
+Project edit. The standalone route accrues reported usage against the requesting
+editor's admission month before publishing the result. Embedded preparation
+uses its chat run's meter.
+
+The locked row's `(version, model, extractedAt)` identifies an extraction.
+A claim preserves higher-version state and any current ready result published
+since the caller checked storage. A missing object allows repair only of the
+ready result the caller saw before that miss.
+
+After model work, publication takes the extension-independent Project/hash
+content lock, locks duplicate rows in order and writes GCS only while the exact
+`extracting` claim still owns its slot. A committed ready sibling at the same
+version wins. A first publisher advances every non-newer duplicate to the same
+metadata so identical `.txt` and `.md` bytes share a matching extract. Deletion
+cleanup uses the same lock. If deletion won, publication cannot recreate the
+object. If GCS succeeds but the metadata transaction rejects, cleanup under
+the lock removes unpublished bytes unless a committed sibling names the pair.
 
 
 ### Files chosen for a language

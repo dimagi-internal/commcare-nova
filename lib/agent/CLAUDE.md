@@ -69,6 +69,12 @@ preparation to its metered run and cancellation signal. MCP has no preparation
 callback: an unprepared document returns `preparation_required` without starting
 a model call; preparation or retry remains available in the Library.
 
+The upload route supplies `createExtractionCondenser` with a required monthly
+usage writer for the initiating editor. The shared structured stream joins
+its SDK result promises and delivers one token receipt even when a provider
+error precedes that receipt. Standalone preparation awaits the write before
+publishing an extract. Embedded preparation reports to the run's meter only.
+
 Successful admission copies the exact model-readable text or image into
 immutable `thread_source_contents`, once per thread/revision, with an immutable
 `thread_source_links` reference for each message attachment or explicit selection.

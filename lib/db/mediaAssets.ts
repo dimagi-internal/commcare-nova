@@ -68,6 +68,18 @@ export interface AssetExtractionClaim {
 	readonly extractedAt: number;
 }
 
+function matchesExtraction(
+	current: MediaAssetExtract,
+	expected: AssetExtractionClaim | undefined,
+): boolean {
+	return (
+		expected !== undefined &&
+		current.version === expected.version &&
+		current.model === expected.model &&
+		current.extractedAt === expected.extractedAt
+	);
+}
+
 export type AssetExtractionClaimResult =
 	| { readonly kind: "claimed"; readonly claim: AssetExtractionClaim }
 	| { readonly kind: "in_flight" }
@@ -926,9 +938,7 @@ export async function publishClaimedAssetExtract(
 			row.extract === null ? null : mediaAssetExtractSchema.parse(row.extract);
 		const ownsClaim =
 			current?.status === "extracting" &&
-			current.version === args.claim.version &&
-			current.model === args.claim.model &&
-			current.extractedAt === args.claim.extractedAt;
+			matchesExtraction(current, args.claim);
 		if (!ownsClaim) return { kind: "superseded", extract: current };
 
 		if (args.sharedReadyExtract !== undefined) {
@@ -995,7 +1005,8 @@ export async function publishClaimedAssetExtract(
  * supersedes an older binary's request, regardless of status, so a rolling
  * server fleet cannot regress ready metadata. Returns the exact fencing claim
  * when this caller acquired it, `in_flight` for a live same-version job,
- * `superseded` for any higher-version state, or `not_found` when deletion won.
+ * `superseded` for newer state or an intervening ready publication, or
+ * `not_found` when deletion won.
  *
  * This is the lock that stops two concurrent eager extractions from both running
  * the model: the plain read-decide-then-write it backs let both pass the check
@@ -1005,7 +1016,14 @@ export async function publishClaimedAssetExtract(
  */
 export async function claimExtractionIfIdle(
 	assetId: MediaAssetId,
-	opts: { now: number; staleMs: number; currentVersion: number; model: string },
+	opts: {
+		now: number;
+		staleMs: number;
+		currentVersion: number;
+		model: string;
+		/** The previously observed ready receipt whose object was missing. */
+		missingReady?: AssetExtractionClaim;
+	},
 ): Promise<AssetExtractionClaimResult> {
 	return withAppTx(async (tx) => {
 		const row = await tx
@@ -1018,6 +1036,13 @@ export async function claimExtractionIfIdle(
 		const extract =
 			row.extract === null ? null : mediaAssetExtractSchema.parse(row.extract);
 		if (extract !== null && extract.version > opts.currentVersion) {
+			return { kind: "superseded", extract };
+		}
+		if (
+			extract?.status === "ready" &&
+			extract.version === opts.currentVersion &&
+			!matchesExtraction(extract, opts.missingReady)
+		) {
 			return { kind: "superseded", extract };
 		}
 		const liveJob =

@@ -6,8 +6,7 @@
 // `extractDocument` entry point. Two callers drive it:
 //
 //   - the upload-time extract route (`/api/media/[assetId]/extract`), via the
-//     standalone `createExtractionCondenser()` — a separate request, off the
-//     chat run, so it builds its own provider-bound condenser;
+//     standalone `createExtractionCondenser`, with its own usage sink;
 //   - explicit Library preparation during authoring, via `GenerationContext`
 //     (which satisfies `AttachmentCondenser` and tracks the call's usage).
 // Office conversion lives in the bounded `officeProcess` child lifecycle.
@@ -21,9 +20,11 @@
 
 import { z } from "zod";
 import { createNovaOpenAI } from "@/lib/agent/openaiProvider";
+import type { LLMCallUsage } from "@/lib/db/usage";
 import type { DocumentKind } from "@/lib/domain/multimedia";
 import { MODEL_ROLES, reasoningProviderOptions } from "@/lib/models";
 import { figuresNote, planFigureAttachments } from "./documentFigures";
+import { subGenerationTokens } from "./modelRunContext";
 import { convertOfficeDocument } from "./officeProcess";
 import {
 	type SubGenerationImage,
@@ -395,7 +396,7 @@ export async function extractDocument(opts: {
  * The production document condenser, bound to the document-extractor role,
  * `AttachmentCondenser` over the provider-agnostic `subGeneration` helpers.
  * Built per call (cheap) by the upload-time extract route, which runs OUTSIDE a
- * chat `GenerationContext` and so needs its own provider-bound backend.
+ * chat `GenerationContext` and must supply its own monthly usage writer.
  *
  * Fails loud if `OPENAI_API_KEY` is unset — extraction is a platform
  * feature, not something to silently skip. It ignores the `model` / `label` /
@@ -404,14 +405,17 @@ export async function extractDocument(opts: {
  * propagates to the route's catch. `truncated` is derived from the structured
  * call's `finishReason`.
  */
-export function createExtractionCondenser(): AttachmentCondenser {
+export function createExtractionCondenser(
+	recordUsage: (model: string, usage: LLMCallUsage) => Promise<void>,
+): AttachmentCondenser {
 	const apiKey = process.env.OPENAI_API_KEY;
 	if (!apiKey) {
 		throw new Error(
 			"OPENAI_API_KEY is unset. Document feature extraction needs the OpenAI key to reach the summarizer model. Set it in the environment so uploaded documents can be condensed into the requirements extract Nova reads.",
 		);
 	}
-	const model = createNovaOpenAI(apiKey)(MODEL_ROLES.documentExtractor.modelId);
+	const { modelId } = MODEL_ROLES.documentExtractor;
+	const model = createNovaOpenAI(apiKey)(modelId);
 	return {
 		async extractDocumentStructured(args) {
 			const r = await streamObjectWith({
@@ -426,6 +430,7 @@ export function createExtractionCondenser(): AttachmentCondenser {
 				providerOptions: args.providerOptions,
 				abortSignal: args.signal,
 				onProgress: args.onProgress,
+				onUsage: (usage) => recordUsage(modelId, subGenerationTokens(usage)),
 			});
 			return { object: r.object, truncated: r.finishReason === "length" };
 		},

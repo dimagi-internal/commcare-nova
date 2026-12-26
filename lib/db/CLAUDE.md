@@ -1107,7 +1107,11 @@ never disturbs the other:
   tokens before run aggregation; which with a
   direct OpenAI key is the deterministic bill). Resets never touch it. Its
   sole gate consumer is the invisible dollar backstop (`COST_BACKSTOP_USD`),
-  read via `getMonthlyUsage`.
+  read via `getMonthlyUsage`. Standalone document preparation captures the
+  requesting editor and period at this check. Each paid attempt accrues once
+  through the same monthly upsert, including failed and superseded results.
+  Waiting for another caller and reusing a ready extract incur no charge.
+  Only chat uses a run summary and credit reservation.
 - `credit_months` (`CreditMonthDoc`) — the **resettable** user-facing gate.
   Balance is derived, not stored: `allowance(2000) + bonus − consumed`.
 - `credit_grants` (`CreditGrantDoc`) — append-only admin audit of every

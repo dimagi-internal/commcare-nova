@@ -25,11 +25,8 @@
  * Project-gated on every path (a non-member reads as 404, never enumerable):
  * POST requires edit because it writes metadata/GCS and incurs model cost;
  * GET remains view-only.
- * Not on a chat run, so it passes the standalone extraction condenser rather than
- * a `GenerationContext`: the summarizer call's cost isn't folded into a run's usage
- * accumulator. It IS gated by the same monthly actual-cost backstop as the chat
- * route, though: a `POST` from a user already over budget 429s before any model
- * work, so eager extraction can't keep billing past the backstop.
+ * The standalone condenser records the initiating editor's actual usage in
+ * the same month checked by the gate. It has no chat credit reservation.
  */
 
 import { type NextRequest, NextResponse } from "next/server";
@@ -43,7 +40,8 @@ import { requireSession } from "@/lib/auth-utils";
 import { userInProject } from "@/lib/db/appAccess";
 import { COST_BACKSTOP_USD } from "@/lib/db/creditPolicy";
 import { loadAssetById } from "@/lib/db/mediaAssets";
-import { getMonthlyUsage } from "@/lib/db/usage";
+import { getCurrentPeriod } from "@/lib/db/period";
+import { accrueStandaloneUsage, getMonthlyUsage } from "@/lib/db/usage";
 import {
 	asMediaAssetId,
 	EXTRACTOR_VERSION,
@@ -132,8 +130,9 @@ export async function POST(
 		// CLOSED, exactly like the chat route: if we can't read usage we can't rule
 		// out being over budget, so a 503 is safer than risking uncapped spend, a
 		// transient read error pauses extraction rather than waving it through.
+		const billing = { userId: session.user.id, period: getCurrentPeriod() };
 		try {
-			const usage = await getMonthlyUsage(session.user.id);
+			const usage = await getMonthlyUsage(billing.userId, billing.period);
 			// Same trip condition as the chat route, so the two paid surfaces
 			// can't drift apart on when a month is over cap.
 			const monthlySpend = usage?.cost_estimate ?? 0;
@@ -172,7 +171,9 @@ export async function POST(
 					const result = await ensureStoredExtract({
 						asset,
 						documentKind,
-						condenser: createExtractionCondenser(),
+						condenser: createExtractionCondenser((model, usage) =>
+							accrueStandaloneUsage(billing, model, usage),
+						),
 						// Eager fan-out surface: report an in-flight job rather than
 						// waiting, so a concurrent caller gets a fast `done`/extracting and
 						// polls instead of holding open behind the running job.
