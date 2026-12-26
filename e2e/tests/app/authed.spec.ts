@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Page, Request, Route } from "@playwright/test";
+import type { InputRound } from "../../../lib/chat/inputRound";
 import { EXTRACTOR_VERSION } from "../../../lib/domain/multimedia";
 import { CROSS_PROJECT_MOVE_DISCLOSURE } from "../../../lib/projects/moveTargets";
 import { expect, seedFor, test } from "../../lib/appFixtures";
@@ -134,6 +135,11 @@ async function stubChatSends(
 
 type ScriptedChunk = { type: string; [key: string]: unknown };
 
+const scriptedDesignRun = {
+	runId: "00000000-0000-4000-8000-000000000021",
+	holderNonce: "00000000-0000-4000-8000-000000000022",
+};
+
 /** Three deterministic responses exercise the real chat/UI state machine:
  * pre-app question → materialized but still locked question → completion.
  * The route never reaches Nova's server, provider, or usage meter. */
@@ -144,35 +150,37 @@ async function stubDesignBuildJourney(
 	let sends = 0;
 	const requests: unknown[] = [];
 	const sessionId = activation.designSessionId;
+	let pending: InputRound | undefined;
 	const ask = (
 		toolCallId: string,
 		assistantMessageId: string,
 		header: string,
 		question: string,
 		options: { label: string }[],
-	): ScriptedChunk[] => [
-		{ type: "tool-input-start", toolCallId, toolName: "askQuestions" },
-		{
-			type: "tool-input-available",
-			toolCallId,
-			toolName: "askQuestions",
-			input: { header, questions: [{ question, options }] },
-		},
-		{
-			type: "data-input-round",
-			transient: true,
-			data: {
-				round: {
-					id: `round-${toolCallId}`,
-					kind: "questions",
-					assistantMessageId,
-					toolCallIds: [toolCallId],
-					state: "pending",
-					acceptedStreamId: null,
-				},
+	): ScriptedChunk[] => {
+		pending = {
+			id: `round-${toolCallId}`,
+			kind: "questions",
+			assistantMessageId,
+			toolCallIds: [toolCallId],
+			state: "pending",
+			acceptedStreamId: null,
+		};
+		return [
+			{ type: "tool-input-start", toolCallId, toolName: "askQuestions" },
+			{
+				type: "tool-input-available",
+				toolCallId,
+				toolName: "askQuestions",
+				input: { header, questions: [{ question, options }] },
 			},
-		},
-	];
+			{
+				type: "data-input-round",
+				transient: true,
+				data: { round: pending },
+			},
+		];
+	};
 	const textChunks = (id: string, text: string): ScriptedChunk[] => [
 		{ type: "text-start", id },
 		{ type: "text-delta", id, delta: text },
@@ -186,15 +194,45 @@ async function stubDesignBuildJourney(
 		}
 		requests.push(route.request().postDataJSON());
 		sends += 1;
+		const streamId = `00000000-0000-4000-8000-00000000001${sends}`;
+		const receipts: ScriptedChunk[] = [];
+		if (pending) {
+			receipts.push({
+				type: "data-input-round",
+				data: {
+					round: { ...pending, state: "consumed", acceptedStreamId: streamId },
+				},
+				transient: true,
+			});
+			pending = undefined;
+		}
+		// Like an authenticated POST, each turn establishes the run and
+		// privately confirms the holder before publishing the next pause.
+		receipts.push(
+			{
+				type: "data-run-id",
+				data: { runId: scriptedDesignRun.runId },
+				transient: true,
+			},
+			{
+				type: "data-design-session",
+				data: {
+					designSessionId: sessionId,
+					materializedAppId: sends < 3 ? null : activation.appId,
+				},
+				transient: true,
+			},
+			{
+				type: "data-holder-nonce",
+				data: { holderNonce: scriptedDesignRun.holderNonce },
+				transient: true,
+			},
+		);
 		let chunks: ScriptedChunk[];
 		if (sends === 1) {
 			chunks = [
 				{ type: "start", messageId: "scripted-design-1" },
 				{ type: "start-step" },
-				{
-					type: "data-design-session",
-					data: { designSessionId: sessionId, materializedAppId: null },
-				},
 				{
 					type: "data-authoring-progress",
 					data: { sessionId, revision: 1, stage: "reviewing-plan" },
@@ -229,10 +267,6 @@ async function stubDesignBuildJourney(
 			chunks = [
 				{ type: "start", messageId: "scripted-design-2" },
 				{ type: "start-step" },
-				{
-					type: "data-design-session",
-					data: { designSessionId: sessionId, materializedAppId: null },
-				},
 				...textChunks(
 					"scripted-build-text",
 					"Thanks. I’m building the referral workflow now.",
@@ -256,13 +290,6 @@ async function stubDesignBuildJourney(
 			chunks = [
 				{ type: "start", messageId: "scripted-design-3" },
 				{ type: "start-step" },
-				{
-					type: "data-design-session",
-					data: {
-						designSessionId: sessionId,
-						materializedAppId: activation.appId,
-					},
-				},
 				...textChunks(
 					"scripted-finish-text",
 					"Your referral app is ready to try.",
@@ -283,9 +310,9 @@ async function stubDesignBuildJourney(
 			status: 200,
 			headers: {
 				"content-type": "text/event-stream",
-				"x-workflow-run-id": `00000000-0000-4000-8000-00000000001${sends}`,
+				"x-workflow-run-id": streamId,
 			},
-			body: `${chunks
+			body: `${[...receipts, ...chunks]
 				.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
 				.join("")}data: [DONE]\n\n`,
 		});
@@ -4788,6 +4815,11 @@ test.describe("authenticated builder", () => {
 		/* Genesis activates the real tree, but the initial-build latch keeps every
 		 * direct editor locked and the center canvas on progress. */
 		await page.waitForURL(`/build/${activation.appId}`, { timeout: 20_000 });
+		expect(journey.requests[1]).toMatchObject({
+			...scriptedDesignRun,
+			designSessionId: activation.designSessionId,
+			inputRoundId: "round-scripted-design-question",
+		});
 		await expect(
 			page.getByText("Who should see the follow-up queue?"),
 		).toBeVisible();
@@ -4954,6 +4986,7 @@ test.describe("authenticated builder", () => {
 			await page.getByRole("button", { name: "Send", exact: true }).click();
 			await expect.poll(() => journey.requests.length).toBe(3);
 			expect(journey.requests[2]).toMatchObject({
+				...scriptedDesignRun,
 				appId: activation.appId,
 				designSessionId: activation.designSessionId,
 				inputRoundId: "round-scripted-build-question",
