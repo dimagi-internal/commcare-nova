@@ -165,6 +165,24 @@ export async function accrueStandaloneUsage(
 	model: string,
 	usage: LLMCallUsage,
 ): Promise<void> {
+	const {
+		inputTokens,
+		outputTokens,
+		cacheReadTokens = 0,
+		cacheWriteTokens = 0,
+	} = usage;
+	// Provider data must never reduce an accumulate-only ledger. A failed
+	// request may legitimately have only input tokens.
+	if (
+		![inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens].every(
+			(count) => Number.isSafeInteger(count) && count >= 0,
+		) ||
+		cacheReadTokens + cacheWriteTokens > inputTokens
+	) {
+		throw new Error(
+			"Nova couldn't verify the usage reported for this document.",
+		);
+	}
 	const costEstimate = estimateCallCost(model, usage);
 	if (costEstimate === 0) return;
 	const recorded = await accrueMonthlyUsageBestEffort(billing, {

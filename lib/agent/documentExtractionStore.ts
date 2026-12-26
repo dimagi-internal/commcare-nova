@@ -232,6 +232,7 @@ async function waitForInflight(
 async function readReadyExtract(
 	asset: MediaAssetRecord,
 	extract: MediaAssetRecord["extract"],
+	signal?: AbortSignal,
 ): Promise<StoredExtractResult | null> {
 	if (extract?.status !== "ready") return null;
 	const key = extractGcsObjectKeyFor(
@@ -239,7 +240,10 @@ async function readReadyExtract(
 		asset.contentHash,
 		extract.version,
 	);
-	const text = await readTextObject(key, EXTRACT_MAX_BYTES).catch(() => null);
+	const text = await readTextObject(key, EXTRACT_MAX_BYTES, signal).catch(
+		() => null,
+	);
+	signal?.throwIfAborted();
 	return text === null
 		? null
 		: readyResult(text, extract.truncated, extract.version);
@@ -250,6 +254,7 @@ async function readReadyContentPair(
 	key: string,
 	version: number,
 	lockedDb: Parameters<typeof findReadyExtractForProjectAndHash>[3],
+	signal?: AbortSignal,
 ): Promise<{
 	extract: NonNullable<MediaAssetRecord["extract"]>;
 	text: string;
@@ -261,7 +266,10 @@ async function readReadyContentPair(
 		lockedDb,
 	);
 	if (extract === null) return null;
-	const text = await readTextObject(key, EXTRACT_MAX_BYTES).catch(() => null);
+	const text = await readTextObject(key, EXTRACT_MAX_BYTES, signal).catch(
+		() => null,
+	);
+	signal?.throwIfAborted();
 	return text === null ? null : { extract, text };
 }
 
@@ -272,7 +280,7 @@ async function resolveSupersedingClaim(
 	signal?: AbortSignal,
 ): Promise<StoredExtractResult> {
 	signal?.throwIfAborted();
-	const ready = await readReadyExtract(asset, extract);
+	const ready = await readReadyExtract(asset, extract, signal);
 	if (ready) return ready;
 	if (extract.status === "extracting") {
 		if (onInflight === "report") return { status: "extracting" };
@@ -344,12 +352,20 @@ async function publishFailure(
 		const publication = await withMediaObjectKeyLock(
 			asset.gcsObjectKey,
 			async (lockedDb) => {
-				const shared = await readReadyContentPair(
-					asset,
-					key,
-					claim.version,
-					lockedDb,
-				);
+				// Retire a cancelled claim without starting another download. If
+				// cancellation wins during this cleanup, still settle our own row.
+				const shared = signal?.aborted
+					? null
+					: await readReadyContentPair(
+							asset,
+							key,
+							claim.version,
+							lockedDb,
+							signal,
+						).catch((error: unknown) => {
+							if (signal?.aborted) return null;
+							throw error;
+						});
 				const result = await publishClaimedAssetExtract(
 					{
 						assetId: asset.id,
@@ -474,6 +490,7 @@ async function runExtraction(opts: {
 						key,
 						claim.version,
 						lockedDb,
+						signal,
 					);
 					const result = await publishClaimedAssetExtract(
 						{
@@ -614,7 +631,9 @@ export async function ensureStoredExtract(opts: {
 		? AbortSignal.any([opts.signal, deadline.signal])
 		: deadline.signal;
 	try {
-		return await ensureStoredExtractWithinDeadline({ ...opts, signal });
+		const result = await ensureStoredExtractWithinDeadline({ ...opts, signal });
+		signal.throwIfAborted();
+		return result;
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -680,6 +699,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 					key,
 					EXTRACTOR_VERSION,
 					lockedDb,
+					signal,
 				);
 				if (shared === null) return null;
 				const installed = await installCopiedReadyExtract(
@@ -692,6 +712,7 @@ async function ensureStoredExtractWithinDeadline(opts: {
 					: null;
 			},
 		).catch((err: unknown) => {
+			signal.throwIfAborted();
 			log.warn("[extract-store] ready sibling adoption failed", {
 				assetId: asset.id,
 				err,

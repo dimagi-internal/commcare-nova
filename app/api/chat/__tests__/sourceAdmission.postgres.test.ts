@@ -714,18 +714,37 @@ it("reuses a result published after a concurrent cache miss and bills only the w
 	});
 });
 
-it("keeps a valid extract unpublished if the provider omits its usage receipt", async () => {
-	await withPreparationPeer(async (peer) => {
-		const extraction = peer.response();
-		extraction.text(validExtraction);
-		extraction.finish({ omitUsage: true });
-		const response = await startPreparation();
-		expect(await response.text()).toContain('"status":"failed"');
-		expect(peer.requests).toHaveLength(1);
-		expect(writeTextObject).not.toHaveBeenCalled();
-		expect(await getMonthlyUsage(USER)).toBeNull();
-	});
-});
+it.each([
+	{ omitUsage: true },
+	{ outputTokens: -3 },
+	{ outputTokens: 0.5 },
+	{ outputTokens: 0 },
+])(
+	"keeps an extract unpublished without a valid receipt (%o)",
+	async (receipt) => {
+		await withPreparationPeer(async (peer) => {
+			const extraction = peer.response();
+			extraction.text(validExtraction);
+			extraction.finish(receipt);
+			const response = await startPreparation();
+			expect(await response.text()).toContain('"status":"failed"');
+			expect(peer.requests).toHaveLength(1);
+			expect(writeTextObject).not.toHaveBeenCalled();
+			// A reported input-only request is still billable, but no generated
+			// output can be accepted with a zero output count.
+			const recorded = await getMonthlyUsage(USER);
+			if ("outputTokens" in receipt && receipt.outputTokens === 0) {
+				expect(recorded).toMatchObject({
+					input_tokens: 10,
+					output_tokens: 0,
+					request_count: 1,
+				});
+			} else {
+				expect(recorded).toBeNull();
+			}
+		});
+	},
+);
 
 it("keeps a successful response unpublished if its usage write fails", async () => {
 	await h

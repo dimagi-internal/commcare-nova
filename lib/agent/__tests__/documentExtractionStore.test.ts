@@ -537,6 +537,49 @@ describe("ensureStoredExtract (orchestration)", () => {
 		expect(writeTextObject).not.toHaveBeenCalled();
 	});
 
+	it("cancels the winner's storage read after losing the claim to a simultaneous publication", async () => {
+		const controller = new AbortController();
+		const reading = Promise.withResolvers<AbortSignal>();
+		const response = Promise.withResolvers<string>();
+		readTextObjectMock
+			.mockResolvedValueOnce(null)
+			.mockImplementationOnce(
+				(_key: string, _limit: number, signal: AbortSignal) => {
+					reading.resolve(signal);
+					return response.promise;
+				},
+			);
+		loadAssetByIdMock.mockResolvedValue(docAsset());
+		claimExtractionIfIdleMock.mockResolvedValue({
+			kind: "superseded",
+			extract: extractRecord("ready"),
+		});
+		const pending = ensureStoredExtract({
+			asset: docAsset(),
+			documentKind: "pdf",
+			condenser: stubCondenser,
+			onInflight: "report",
+			signal: controller.signal,
+		});
+		const outcome = pending.then(
+			() => null,
+			(error: unknown) => error,
+		);
+		try {
+			const signal = await reading.promise;
+			controller.abort();
+			expect(signal.aborted).toBe(true);
+			response.resolve("late storage response");
+			expect(await outcome).toMatchObject({ name: "AbortError" });
+			expect(publishClaimedAssetExtract).not.toHaveBeenCalled();
+			expect(structuredResultMock).not.toHaveBeenCalled();
+		} finally {
+			controller.abort();
+			response.resolve("teardown");
+			await outcome;
+		}
+	});
+
 	it("reuses a higher-version ready result instead of regressing it", async () => {
 		readTextObjectMock
 			.mockResolvedValueOnce(null)
