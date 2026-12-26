@@ -3,7 +3,10 @@
 import { sql } from "kysely";
 import { expect, it } from "vitest";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
-import { lockProjectDataGrant } from "@/lib/auth/dataGrant";
+import {
+	lockProjectDataGrant,
+	type ProjectDataGrant,
+} from "@/lib/auth/dataGrant";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import { projectRoleForInTransaction } from "@/lib/db/projectMembership";
 
@@ -154,3 +157,84 @@ it("waits for the membership gate before locking a session, so accepting an invi
 		);
 	expect(accepted.rows[0]?.active).toBe("invited-project");
 });
+
+it.each(["session", "api-key", "oauth"] as const)(
+	"rejects %s expiry while an unchanged credential row is locked",
+	async (kind) => {
+		await database.seedProjectMember("worker", "project");
+		const pool = database.pool();
+		// The deadline starts just before the
+		// grant read, so neither database setup nor fixture creation spend it.
+		let grant: ProjectDataGrant;
+		let holdSql: string;
+		if (kind === "session") {
+			await session("own", "worker");
+			grant = { kind, sessionId: "own" };
+			holdSql = "SELECT 1 FROM auth_session WHERE id='own' FOR UPDATE";
+		} else if (kind === "api-key") {
+			await pool.query(`INSERT INTO auth_apikey(id,key,"referenceId","configId","createdAt","updatedAt",enabled,permissions)
+				VALUES ('key','synthetic','worker','default',now(),now(),true,'{"scope":["nova.read"]}')`);
+			grant = { kind, keyId: "key" };
+			holdSql = "SELECT 1 FROM auth_apikey WHERE id='key' FOR UPDATE";
+		} else {
+			await pool.query(`INSERT INTO auth_oauth_client(id,"clientId","redirectUris","createdAt","updatedAt")
+				VALUES ('client','client','[]'::jsonb,now(),now());
+				INSERT INTO auth_oauth_consent(id,"clientId","userId",scopes,"createdAt","updatedAt")
+				VALUES ('consent','client','worker','["nova.read"]'::jsonb,now(),now());
+				INSERT INTO auth_oauth_grant_revocation("clientId","userId","revokedAt")
+				VALUES ('client','worker',now()-interval '2 days')`);
+			grant = {
+				kind,
+				clientId: "client",
+				scopes: ["nova.read"],
+				issuedAt: Math.floor(Date.now() / 1000) - 10,
+				expiresAt: Math.floor(Date.now() / 1000) + 3600,
+			};
+			holdSql = `SELECT 1 FROM auth_oauth_grant_revocation WHERE "clientId"='client' FOR UPDATE`;
+		}
+		const authorize = () =>
+			database.withTransaction((tx) =>
+				lockProjectDataGrant(tx, "worker", grant, ["nova.read"]),
+			);
+		expect((await authorize())[0]).toBe(kind);
+		let deadline: Date;
+		await expect(
+			whileBlocked(
+				database,
+				async (pg) => {
+					deadline = (
+						await pool.query<{ until: Date }>(
+							"SELECT clock_timestamp() + interval '1.5 seconds' AS until",
+						)
+					).rows[0].until;
+					if (grant.kind === "oauth")
+						grant.expiresAt = deadline.getTime() / 1000;
+					else if (grant.kind === "session")
+						await pool.query(
+							`UPDATE auth_session SET "expiresAt"=$1 WHERE id='own'`,
+							[deadline],
+						);
+					else
+						await pool.query(
+							`UPDATE auth_apikey SET "expiresAt"=$1 WHERE id='key'`,
+							[deadline],
+						);
+					await pg.query(holdSql);
+				},
+				authorize,
+				async (settled, pg) => {
+					expect(settled).toBe(false);
+					const expired = async () =>
+						(
+							await pg.query<{ expired: boolean }>(
+								"SELECT clock_timestamp() >= $1 AS expired",
+								[deadline],
+							)
+						).rows[0].expired;
+					expect(await expired()).toBe(false);
+					await expect.poll(expired, { timeout: 5000 }).toBe(true);
+				},
+			),
+		).rejects.toMatchObject({ code: "not_found" });
+	},
+);
