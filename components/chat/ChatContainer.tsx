@@ -1075,6 +1075,9 @@ export function ChatContainer({
 	const sharedRound = continuation?.round;
 	const inputRound = continuation?.actionableRound ?? null;
 	const continuationNeedsReload = continuation?.requiresReconciliation === true;
+	const recoveryPending = continuation?.recoveryPending === true;
+	const hideActiveStatus =
+		recoveryPending || continuation?.observingPause === true;
 	const sourceRejection =
 		status === "error" && chatError instanceof SourceAdmissionRejectionError
 			? chatError
@@ -2278,9 +2281,12 @@ export function ChatContainer({
 			interactionBlockedRecovery={
 				continuationNeedsReload
 					? {
-							title: "Conversation updated",
-							message:
-								"This conversation has changed. Reload to open its latest state.",
+							title: recoveryPending
+								? "Conversation paused"
+								: "Conversation updated",
+							message: recoveryPending
+								? "Nova stopped before it could finish saving this turn. Once the last request expires, you can reload to continue."
+								: "This conversation has changed. Reload to open its latest state.",
 							actionLabel: "Reload page",
 							onAction: () => window.location.reload(),
 						}
@@ -2386,7 +2392,7 @@ export function ChatContainer({
 				) : undefined
 			}
 			designProgressStatus={
-				designProgressOwnsStatus ? (
+				designProgressOwnsStatus && !hideActiveStatus ? (
 					<DesignProgressStatus view={designProgress} />
 				) : undefined
 			}
@@ -2405,7 +2411,7 @@ export function ChatContainer({
 			/* The design session owns the one activity row until the complete
 			 * frame and transport close. Its details collapse after materialization,
 			 * but its status remains the authoritative current slice/build phase. */
-			activityStatusHidden={designProgressOwnsStatus}
+			activityStatusHidden={designProgressOwnsStatus || hideActiveStatus}
 			activityOverride={
 				contextCompacting
 					? {

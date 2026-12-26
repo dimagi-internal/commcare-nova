@@ -157,6 +157,8 @@ export type ThreadTarget = GenerationTarget;
 export type LoadedThreadMeta = ThreadMeta & { resume_interrupted?: boolean };
 export type LoadedThread = ThreadDoc & {
 	resume_interrupted?: boolean;
+	/** A sealed failure whose lease still owns the request. */
+	recovery_pending?: boolean;
 	run_paused?: boolean;
 	/** A reaped build has no live invitation. The kind selects the explicit
 	 * recovery action without returning an old nonce or round id. */
@@ -1448,14 +1450,13 @@ export async function loadThread(
 	} = reconciled;
 	// A failed cleanup can leave the reservation live. Let expiry decide
 	// recovery and charges, but never reconnect to that sealed failure.
+	const recoveryPending = holder?.live && sealedFailure;
 	const doc = threadDocSchema.parse(
-		holder?.live && sealedFailure
-			? { ...publicRow, active_stream_id: null }
-			: publicRow,
+		recoveryPending ? { ...publicRow, active_stream_id: null } : publicRow,
 	);
 	let holderNonce: string | undefined;
 	let runPaused = false;
-	if (holder) {
+	if (holder && !recoveryPending) {
 		const identity = holder.holderIdentity;
 		const threadRunHoldsTarget = identity?.runId === doc.run_id;
 		runPaused =
@@ -1493,6 +1494,7 @@ export async function loadThread(
 	// `LoadedThread`.
 	return {
 		...projected,
+		...(recoveryPending ? { recovery_pending: true } : {}),
 		...(reconciled.resume_interrupted ? { resume_interrupted: true } : {}),
 		...(runPaused ? { run_paused: true } : {}),
 		...(storedHolderNonce !== null &&

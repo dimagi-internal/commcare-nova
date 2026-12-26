@@ -637,7 +637,7 @@ describe("design-session build turns", () => {
 		});
 		const response = await POST(buildRequest());
 		const wire = await responseText(response);
-		expect(wire).toContain("This conversation could not pause safely");
+		expect(wire).toContain("Nova couldn't confirm this pause");
 		expect(wire).not.toContain('"type":"data-input-round-reconciliation"');
 		expect(wire).not.toContain('"type":"data-credit-refund"');
 		expect(wire).not.toContain('"type":"data-input-round"');
@@ -656,6 +656,20 @@ describe("design-session build turns", () => {
 		);
 		expect(loaded?.active_stream_id).toBeNull();
 		expect(loaded?.resume_interrupted).toBeUndefined();
+		expect(loaded?.recovery_pending).toBe(true);
+		expect(loaded?.holder_nonce).toBeUndefined();
+		await appDb
+			.updateTable("design_sessions")
+			.set({ run_lease_expires_at: new Date(0) })
+			.where("id", "=", session.id)
+			.execute();
+		const expired = await loadThread(
+			{ kind: "design-session", designSessionId: session.id },
+			THREAD,
+			USER,
+		);
+		expect(expired?.recovery_pending).toBeUndefined();
+		expect(expired?.resume_interrupted).toBe(true);
 	});
 
 	for (const materialize of [false, true]) {

@@ -6,6 +6,7 @@ export type InputRoundActivation = {
 	holderNonce?: string;
 	inputRound?: InputRound | null;
 	legacyInputPause?: boolean;
+	recoveryPending?: boolean;
 	expiredBuildPause?: InputRound["kind"];
 };
 
@@ -18,7 +19,8 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	let expiredBuildPause = initial.expiredBuildPause;
 	let runId = expiredBuildPause ? undefined : initial.runId;
 	let holderNonce = runId ? initial.holderNonce : undefined;
-	let suspended = false;
+	const recoveryPending = initial.recoveryPending === true;
+	let suspended = recoveryPending;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
 		!suspended && holderNonce && round?.state === "pending" ? round : null;
@@ -30,6 +32,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		);
 	};
 	return {
+		recoveryPending,
 		get runId() {
 			return runId;
 		},

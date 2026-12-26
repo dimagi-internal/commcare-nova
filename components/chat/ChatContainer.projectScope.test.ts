@@ -357,6 +357,23 @@ describe("authoritative thread activation", () => {
 			initialThreadDesignSessionId({ design_session_id: "saved" }, "page"),
 		).toBe("saved");
 	});
+	it("keeps a sealed request with a live lease idle until a fresh load", () => {
+		const activation = authoritativeThreadActivationOptions(
+			{
+				run_id: "run-failed",
+				active_stream_id: null,
+				recovery_pending: true,
+				messages: [],
+			},
+			true,
+		);
+		expect(activation).toMatchObject({ resume: false, redrive: false });
+		const continuation = createInputRoundContinuation(activation);
+		expect(continuation.recoveryPending).toBe(true);
+		expect(continuation.requiresReconciliation).toBe(true);
+		expect(continuation.canContinueReview).toBe(false);
+		expect(continuation.actionableRound).toBeNull();
+	});
 	it("passes through the actor-bound holder nonce and clears it when omitted", () => {
 		expect(
 			authoritativeThreadActivationOptions(

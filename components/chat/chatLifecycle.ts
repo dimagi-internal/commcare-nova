@@ -539,6 +539,7 @@ export function authoritativeThreadActivationOptions(
 		| "holder_nonce"
 		| "active_stream_id"
 		| "resume_interrupted"
+		| "recovery_pending"
 		| "run_paused"
 		| "expired_build_pause"
 		| "messages"
@@ -555,6 +556,7 @@ export function authoritativeThreadActivationOptions(
 		holderNonce: thread.holder_nonce,
 		inputRound: thread.input_round ?? null,
 		legacyInputPause: thread.input_round == null && thread.run_paused === true,
+		recoveryPending: thread.recovery_pending,
 		expiredBuildPause: thread.expired_build_pause,
 		resume,
 		redrive,

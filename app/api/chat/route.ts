@@ -1793,7 +1793,7 @@ export async function POST(req: Request) {
 						failure ??= {
 							type: "internal",
 							message:
-								"This conversation could not pause safely. Refresh to continue.",
+								"Nova couldn't confirm this pause. You can reload to check whether the conversation can continue.",
 							recoverable: true,
 							raw: "pause_commit_failed",
 						};

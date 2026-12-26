@@ -247,7 +247,9 @@ review status without finding counts or severity language. Its cards scroll
 with the transcript, while the one live design stage line is the final status
 directly above the composer. A terminal design-build error replaces any stale
 working stage; automatic recovery never invents a user-authored retry message
-in the transcript.
+in the transcript. A sealed failure whose lease is still live shows a reload
+action instead of activity or a retry. A teammate observing someone else's
+pause sees who can reply without an active work indicator.
 
 The design-only `waitForInput` terminal is also protocol-internal. It renders
 no mutation row or interactive card. Its completed durable tool part still
