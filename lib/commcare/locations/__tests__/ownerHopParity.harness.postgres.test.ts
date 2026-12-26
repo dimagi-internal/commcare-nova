@@ -60,7 +60,7 @@ describe("owner SQL over service-admitted organization rows", () => {
 				second = await branch("South");
 			const db = h
 				.db()
-				.withTables<{ [Table in keyof Database]: Database[Table] }>();
+				.$extendTables<{ [Table in keyof Database]: Database[Table] }>();
 			await db
 				.insertInto("cases")
 				.values({

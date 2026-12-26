@@ -15,12 +15,10 @@
  * — before it can merge. The local-Postgres Playwright smoke can't catch this
  * class: it never touches that outbound network layer.
  *
- * `google-auth-library` is declared as a devDependency at the connector's own
- * range (`^10.6.2`), so npm dedupes it to the SINGLE shared copy the connector
- * uses — the test exercises the exact library the connector depends on. Keep
- * this range in lockstep with the connector's: nothing enforces it
- * automatically, and a divergent range would split off a second copy this test
- * no longer shares.
+ * The lockfile resolves Nova's `google-auth-library` devDependency and the
+ * Cloud SQL connector's dependency to one shared copy. Check that resolution
+ * on upgrades. A nested copy under the connector would leave this probe
+ * exercising a different library from the one used at runtime.
  *
  * What it deliberately does NOT cover: the connector's OWN code — the Cloud SQL
  * Admin-API cert mint and the mTLS socket to the instance. That can only run
