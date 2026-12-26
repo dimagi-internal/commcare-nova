@@ -10,7 +10,7 @@ import {
 import { appendChild } from "domutils";
 import { SaxesParser } from "saxes";
 import { recordFromEntries } from "@/lib/domain/records";
-import { HeldByText } from "./heldByText";
+import { FORM_TEXTS_HELD_CHARACTERS, HeldByText } from "./heldByText";
 import {
 	XML_DOCUMENT_MAX_DEPTH,
 	XML_DOCUMENT_MAX_NAMESPACE_DECLARATIONS,
@@ -220,16 +220,11 @@ export function tryParseXml(
  * (measured over the retained corpus's forms). Every reader of one form in a
  * reading shares its parse, and Nova's emission of the forms, which the fixed
  * point reads again, takes the room the source's held once the first reading,
- * which keeps its own documents, no longer needs it: the cache holds what will
- * be read next, and what it holds outlives a request, so it is weighed by
- * what it holds, never by the length of the texts.
+ * which keeps its own documents, no longer needs it. The cache also caps
+ * retained source characters independently. A single text node or a failed
+ * parse can have a large source key.
  */
 export const PARSED_FORM_NODES_HELD = 160_000;
-
-const heldParses = new HeldByText<ReturnType<typeof tryParseXml>>(
-	PARSED_FORM_NODES_HELD,
-	(answer) => ("doc" in answer ? answer.nodes : 1),
-);
 
 /** Every node of `node`, frozen, so no reader of a shared document can write it.
  *  The parse bounds its depth (`XmlLimits.depth`), so the recursion does too. */
@@ -240,6 +235,24 @@ function frozenTree(node: Document | ChildNode): void {
 		Object.freeze(node.children);
 		for (const child of node.children) frozenTree(child);
 	}
+}
+
+/** Bound both the shared trees and their source keys, including failures. */
+export function createHeldXmlParser(
+	nodeBudget: number,
+	characterBudget: number,
+) {
+	const parses = new HeldByText<ReturnType<typeof tryParseXml>>(
+		nodeBudget,
+		(answer) => ("doc" in answer ? answer.nodes : 1),
+		characterBudget,
+	);
+	return (xml: string) =>
+		parses.of(xml, (text) => {
+			const parsed = tryParseXml(text);
+			if ("doc" in parsed) frozenTree(parsed.doc);
+			return Object.freeze(parsed);
+		});
 }
 
 /**
@@ -254,13 +267,10 @@ function frozenTree(node: Document | ChildNode): void {
  * `reader/xform/index.ts` and the reading's own count of its forms' nodes
  * (`lib/deployment/reading/formStructure.ts`).
  */
-export function heldXmlParse(xml: string): ReturnType<typeof tryParseXml> {
-	return heldParses.of(xml, (text) => {
-		const parsed = tryParseXml(text);
-		if ("doc" in parsed) frozenTree(parsed.doc);
-		return Object.freeze(parsed);
-	});
-}
+export const heldXmlParse = createHeldXmlParser(
+	PARSED_FORM_NODES_HELD,
+	FORM_TEXTS_HELD_CHARACTERS,
+);
 
 export function xmlParseIssue(xml: string): string | undefined {
 	const result = tryParseXml(xml);

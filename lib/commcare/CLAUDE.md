@@ -1610,9 +1610,9 @@ elements nested 256 deep and 512 namespace declarations a document), since a tex
 none of them: `<a/>` is a node in four characters and each declaring element copies its scope.
 `tryParseXml` names which of the four a failure is (`doctype`, `xml-version`, `malformed`,
 `over-limit`), answers the nodes a parse built, and no caller reads a message to tell. Every form
-text CommCare HQ holds is parsed through `heldXmlParse`, whose process-wide cache is weighed by
-those nodes (`PARSED_FORM_NODES_HELD`, about 64 MiB of trees), and a bring-in counts its forms'
-nodes before anything reads them, refusing an app past `HQ_BRING_IN_READING_MAX_XML_NODES` as
+text CommCare HQ holds is parsed through `heldXmlParse`. Its process-wide cache caps both the
+nodes it holds (`PARSED_FORM_NODES_HELD`) and the source keys of successes and failures together
+(`FORM_TEXTS_HELD_CHARACTERS`). A bring-in counts its forms' nodes before anything reads them, refusing an app past `HQ_BRING_IN_READING_MAX_XML_NODES` as
 `too-large` (`lib/deployment/reading/gather.ts::formsWithinReading`). Every JSON text CommCare HQ
 wrote becomes values through one function, `hq/jsonText.ts::parseHqJsonText` (an answer's body, a
 write's acknowledgement, a stored baseline, the JSON a form's source holds): each object of it has
