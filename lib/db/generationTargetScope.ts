@@ -94,6 +94,20 @@ export async function resolveGenerationTargetScopeInTransaction(
 	};
 }
 
+/** A first save can transfer a run after admission and before the very
+ * next pause. This lookup only directs the caller to the correct row.
+ * The writer must still lock it and prove the exact current holder. */
+export async function currentGenerationHolderTarget(
+	target: GenerationTarget,
+): Promise<GenerationTarget | null> {
+	if (target.kind === "app") return target;
+	const session = await loadDesignSession(target.designSessionId);
+	if (!session || session.state === "retired") return null;
+	return session.app_id === null
+		? target
+		: { kind: "app", appId: session.app_id };
+}
+
 /**
  * Whether ANY run currently holds this target live — the stream endpoint's
  * dead-run fallback signal, target-polymorphic (`appHeldLive` /
@@ -110,11 +124,11 @@ export async function resolveGenerationTargetScopeInTransaction(
 export async function generationTargetHeldLive(
 	target: GenerationTarget,
 ): Promise<boolean> {
-	if (target.kind === "app") return appHeldLive(target.appId);
-	const session = await loadDesignSession(target.designSessionId);
-	if (!session || session.state === "retired") return false;
-	if (session.app_id !== null) return appHeldLive(session.app_id);
-	return designSessionHeldLive(target.designSessionId);
+	const holder = await currentGenerationHolderTarget(target);
+	if (!holder) return false;
+	return holder.kind === "app"
+		? appHeldLive(holder.appId)
+		: designSessionHeldLive(holder.designSessionId);
 }
 
 /** Load the design session behind a target, for callers that already

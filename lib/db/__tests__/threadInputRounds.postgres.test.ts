@@ -125,7 +125,6 @@ async function seed(
 	});
 	const round = await commitThreadInputPause({
 		target,
-		holderTarget: target,
 		threadId: THREAD,
 		streamId: "initial-stream",
 		runId: RUN,
@@ -190,7 +189,6 @@ for (const kind of ["app", "design-session"] as const)
 			await expect(
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: "initial-stream",
 					runId: RUN,
@@ -216,7 +214,6 @@ for (const kind of ["app", "design-session"] as const)
 			await expect(
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: "initial-stream",
 					runId: RUN,
@@ -323,7 +320,6 @@ for (const kind of ["app", "design-session"] as const)
 			await expect(
 				commitThreadInputPause({
 					target,
-					holderTarget: target,
 					threadId: THREAD,
 					streamId: won.thread.active_stream_id as string,
 					runId: RUN,

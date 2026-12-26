@@ -879,12 +879,8 @@ async function main() {
 				const responseMessage = await foldTrialChunks(uiChunks, responseSeed);
 				if (!responseMessage)
 					throw new Error("The paused trial has no assistant response.");
-				const session = await loadDesignSession(claim.designSessionId);
 				const round = await commitThreadInputPause({
 					target: threadTarget,
-					holderTarget: session?.app_id
-						? { kind: "app", appId: session.app_id }
-						: threadTarget,
 					threadId,
 					streamId,
 					runId,

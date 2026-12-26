@@ -92,6 +92,7 @@ import {
 	loadMaterializedSessionForApp,
 	reacquireDesignSessionLease,
 } from "@/lib/db/designSessions";
+import { currentGenerationHolderTarget } from "@/lib/db/generationTargetScope";
 import type { GenerationTarget } from "@/lib/db/generationTargets";
 import { materializeCaseStoreSchemas } from "@/lib/db/materializeCaseStoreSchemas";
 import { pruneChatStreamChunks } from "@/lib/db/streamChunks";
@@ -511,8 +512,9 @@ export async function POST(req: Request) {
 	 * a fresh chat build (a session is created + claimed in one gated
 	 * transaction), a presented `designSessionId` continuation still building,
 	 * and an app-target BUILD claim whose app has a bound materialized session
-	 * (a re-drive of an interrupted design build). `materialized` decides
-	 * which authority row the run holds: the session pre-app, the app after.
+	 * (a re-drive of an interrupted design build). `materialized` describes
+	 * admission only. A first save transfers the holder to the app, so a
+	 * pause or failure resolves the current binding after orchestration.
 	 * Undefined for an EDIT turn — including the edit continuation of a
 	 * materialized session's thread, whose lineage rides
 	 * `designLineageSessionId` below instead. */
@@ -524,9 +526,9 @@ export async function POST(req: Request) {
 		  }
 		| undefined;
 	/* The thread-lineage binding: set whenever this turn belongs to a design
-	 * session's conversation — every `designSessionRun` case PLUS the edit
-	 * continuation of a session that already materialized and completed. A
-	 * build thread stays design-session-targeted for its whole life
+	 * session's conversation, including edits after materialization. An app
+	 * thread can also continue a materialized build while addressing the app.
+	 * A session thread stays design-session-targeted for its whole life
 	 * (`lib/db/threads.ts` guards rows by exact target), so the turn's
 	 * generation target derives from THIS binding, not from whether the
 	 * orchestrator runs. */
@@ -1645,14 +1647,6 @@ export async function POST(req: Request) {
 								throw new Error("A question pause requires pending questions");
 							committedInputRound = await commitThreadInputPause({
 								target,
-								holderTarget:
-									designSessionRun !== undefined &&
-									!designSessionRun.materialized
-										? {
-												kind: "design-session",
-												designSessionId: designSessionRun.designSessionId,
-											}
-										: { kind: "app", appId },
 								threadId,
 								streamId,
 								runId: effectiveRunId,
@@ -1685,7 +1679,8 @@ export async function POST(req: Request) {
 								if (
 									!(
 										error instanceof CommitReauthError ||
-										error instanceof AppProjectChangedError
+										error instanceof AppProjectChangedError ||
+										error instanceof RunHolderLostError
 									)
 								)
 									throw error;
@@ -1790,8 +1785,10 @@ export async function POST(req: Request) {
 					 * reserved nothing. Every other terminal path: the drain-end finally,
 					 * `failRun`, the paused arm: is a POST that owns or continues the
 					 * holding run, so it defaults true. */
-					if (paused && !committedInputRound) {
+					const pauseCommitFailed = paused && !committedInputRound;
+					if (pauseCommitFailed) {
 						paused = false;
+						opts = { ...opts, failureSource: "route:pause-commit-failed" };
 						foldOutcome = "failed";
 						failure ??= {
 							type: "internal",
@@ -1816,29 +1813,6 @@ export async function POST(req: Request) {
 									{ threadId, streamId },
 								);
 							}
-						}
-						if (
-							designSessionRun !== undefined &&
-							!designSessionRun.materialized
-						) {
-							try {
-								await failAndRefundDesignSessionRun(
-									designSessionRun.designSessionId,
-									effectiveRunId,
-									holderNonce,
-									failure.type === "internal"
-										? "pause_commit_failed"
-										: failure.type,
-								);
-							} catch (error) {
-								log.error(
-									"[chat] pause failure session settlement failed",
-									error,
-									{ threadId },
-								);
-							}
-							ctx.emitError(failure, "route:pause-commit-failed");
-							opts = { ...opts, heldApp: false };
 						}
 					}
 					let heldApp = opts?.heldApp ?? true;
@@ -1865,23 +1839,22 @@ export async function POST(req: Request) {
 						let settleOutcome: ReacquireOutcome | "failed" = "failed";
 						let failureAppId: string | null = appId;
 						try {
-							const session =
-								target.kind === "design-session"
-									? await loadDesignSession(target.designSessionId)
-									: undefined;
-							if (session === null) {
+							const holderTarget = await currentGenerationHolderTarget(target);
+							if (!holderTarget) {
 								settleOutcome = "released";
-							} else if (session?.app_id === null) {
+							} else if (holderTarget.kind === "design-session") {
 								failureAppId = null;
 								({ settled: refundSettled, outcome: settleOutcome } =
 									await failAndRefundDesignSessionRun(
-										session.id,
+										holderTarget.designSessionId,
 										effectiveRunId,
 										holderNonce,
-										failure.type,
+										pauseCommitFailed && failure.type === "internal"
+											? "pause_commit_failed"
+											: failure.type,
 									));
 							} else {
-								failureAppId = session?.app_id ?? appId;
+								failureAppId = holderTarget.appId;
 								({ settled: refundSettled, outcome: settleOutcome } =
 									await settleAndRelease(
 										failureAppId,

@@ -1,5 +1,6 @@
 import { insertThreadFixture } from "@/__tests__/helpers/threadFixture";
 import { readOrchestrationHead } from "@/lib/agent/build/orchestratorState";
+import { loadThread } from "@/lib/db/threads";
 import { threadMessagesSql } from "@/lib/db/threadTranscript";
 /**
  * The design-session build turn against a real Postgres testcontainer: the
@@ -546,6 +547,148 @@ describe("design-session build turns", () => {
 		).toMatchObject({ amount: CREDITS_PER_BUILD });
 		expect(wire).toContain('"type":"internal"');
 	}, 30_000);
+
+	for (const revoked of [false, true]) {
+		it(
+			revoked
+				? "refunds the app and publishes no round when edit is lost between first save and pause"
+				: "pauses the transferred app holder on the first save while keeping the session transcript",
+			async () => {
+				runBuildOrchestrationMock.mockImplementation(async (args) => {
+					args.meter?.track({ inputTokens: 100, outputTokens: 50 });
+					args.writer.write({
+						type: "start",
+						messageId: args.responseMessageId,
+					});
+					const receipt = await materializeDesignFixture({
+						actorUserId: USER,
+						projectId: PROJECT,
+						appId: args.proposedAppId,
+						runId: args.runId,
+						holderNonce: args.holderNonce,
+						designSessionId: args.designSessionId,
+					});
+					args.writer.write({
+						type: "data-app-materialized",
+						data: receipt,
+						transient: true,
+					});
+					args.writer.write({ type: "start-step" });
+					args.writer.write({ type: "text-start", id: "more" });
+					args.writer.write({
+						type: "text-delta",
+						id: "more",
+						delta: "What else should the visit record?",
+					});
+					args.writer.write({ type: "text-end", id: "more" });
+					args.writer.write({ type: "finish-step" });
+					args.writer.write({ type: "finish" });
+					if (revoked) await h.seedProjectMember(USER, PROJECT, "viewer");
+					return {
+						kind: "awaiting-input",
+						pause: {
+							kind: "message",
+							origin: args.responseMessageId,
+							toolCallIds: [],
+							orchestration: {
+								expectedHead: await readOrchestrationHead(args.designSessionId),
+								state: { kind: "awaiting-input" },
+							},
+						},
+					};
+				});
+				const response = await POST(buildRequest());
+				expect(response.status).toBe(200);
+				const wire = await responseText(response);
+				const frames = wireChunks(wire);
+				const session = await sessionRow();
+				expect(session).toMatchObject({
+					state: "materialized",
+					run_id: null,
+					run_holder_nonce: null,
+					res_settled: null,
+					awaiting_input: false,
+				});
+				const app = await appDb
+					.selectFrom("apps")
+					.selectAll()
+					.where("id", "=", session.app_id ?? "")
+					.executeTakeFirstOrThrow();
+				const thread = await appDb
+					.selectFrom("threads")
+					.select([
+						"input_round",
+						"active_stream_id",
+						"active_holder_nonce",
+						"design_session_id",
+						"app_id",
+					])
+					.where("thread_id", "=", THREAD)
+					.executeTakeFirstOrThrow();
+				expect(thread).toMatchObject({
+					app_id: null,
+					design_session_id: session.id,
+					active_stream_id: null,
+				});
+				const credit = await appDb
+					.selectFrom("credit_months")
+					.select("consumed")
+					.where("user_id", "=", USER)
+					.executeTakeFirstOrThrow();
+				const head = await readOrchestrationHead(session.id);
+				const rounds = frames.filter(
+					(frame) => frame.type === "data-input-round",
+				);
+				const refunds = frames.filter(
+					(frame) => frame.type === "data-credit-refund",
+				);
+				if (revoked) {
+					expect(wire).toContain('"type":"access_revoked"');
+					expect(app).toMatchObject({
+						status: "error",
+						error_type: "access_revoked",
+						awaiting_input: false,
+						res_settled: true,
+					});
+					expect(thread.input_round).toBeNull();
+					expect(head?.state.kind).not.toBe("awaiting-input");
+					expect(rounds).toHaveLength(0);
+					expect(refunds).toHaveLength(1);
+					expect(credit.consumed).toBe(0);
+					return;
+				}
+				const [args] = runBuildOrchestrationMock.mock.calls[0];
+				expect(app).toMatchObject({
+					status: "generating",
+					run_id: args.runId,
+					run_holder_nonce: args.holderNonce,
+					awaiting_input: true,
+					res_reserved: CREDITS_PER_BUILD,
+					res_settled: false,
+				});
+				expect(thread.active_holder_nonce).toBe(args.holderNonce);
+				expect(thread.input_round).toMatchObject({
+					kind: "message",
+					state: "pending",
+					assistantMessageId: args.responseMessageId,
+				});
+				expect(rounds.map((frame) => frame.data)).toEqual([
+					{ round: thread.input_round },
+				]);
+				expect(head?.state.kind).toBe("awaiting-input");
+				expect(refunds).toHaveLength(0);
+				expect(credit.consumed).toBe(CREDITS_PER_BUILD);
+				expect(
+					await loadThread({ kind: "app", appId: app.id }, THREAD, USER),
+				).toMatchObject({
+					design_session_id: session.id,
+					run_paused: true,
+					holder_nonce: args.holderNonce,
+					input_round: thread.input_round,
+				});
+			},
+		);
+	}
 
 	it("a completed build lands data-app-materialized before data-done and settles under the transferred holder", async () => {
 		runBuildOrchestrationMock.mockImplementation(async (args) => {

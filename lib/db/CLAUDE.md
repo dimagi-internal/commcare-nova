@@ -937,7 +937,10 @@ retains mid-batch replay and empty terminal markers with one round trip per poll
 conversation: kind (`questions`, `message`, or `review`), assistant message and
 question-call identities, pending/consumed state, and accepted stream identity.
 Pause publication commits it with the paused transcript, orchestration awaiting
-state, and holder state. The route holds `finish` until that commit; a failed pause
+state, and holder state. The transcript keeps its original target. Pause and
+failure settlement resolve the current holder after orchestration, since the
+first save can transfer the run and its reservation to the app in that same
+request. The route holds `finish` until the commit. A failed pause
 closes honestly through the failure/cleanup path and publishes no pending receipt.
 Continuation checks the exact pending invitation under actor, target, and thread
 locks before renewing or replacing the holder, then admits history and consumes

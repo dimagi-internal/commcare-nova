@@ -2899,7 +2899,6 @@ export async function createSmokeBuilders(
 				});
 				const round = await commitThreadInputPause({
 					target: { kind: "app", appId: scrollAppId },
-					holderTarget: { kind: "app", appId: scrollAppId },
 					runId,
 					holderNonce: claimed.holderNonce,
 					mode: "edit",
