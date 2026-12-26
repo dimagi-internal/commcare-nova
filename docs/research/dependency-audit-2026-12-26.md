@@ -150,6 +150,8 @@ assemblies with JDK 17 and Android SDK 36. The separate hosted emulator workflow
   A question from a failed step closes without asking for an answer.
   An interrupted hosted tool search stays visible in the transcript. Only a complete
   search and its result can travel together on the next model request.
+  If the projection drops a tool, it also drops the reasoning immediately preceding it
+  while keeping the separate reasoning that belongs to a later answered question.
 - The [model-aware options](https://github.com/vercel/ai/releases/tag/ai@7.1.8) and
   [cache breakpoint filter](https://github.com/vercel/ai/releases/tag/@ai-sdk%2Fopenai@4.0.136) retain
   the current strictness, compaction, encrypted reasoning and cache requests. Provider 4.0.43 and

@@ -4,6 +4,7 @@
 
 import { convertToModelMessages, type UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
+import { askQuestionsTool } from "@/lib/agent/tools/askQuestions";
 import { sanitizeHistoricalReasoningParts } from "../sanitizeReasoningParts";
 import { sanitizeHistoricalToolParts } from "../sanitizeToolParts";
 
@@ -245,6 +246,69 @@ describe("sanitizeHistoricalReasoningParts", () => {
 		expect(twice).toEqual(once);
 	});
 });
+
+it.each([
+	{
+		type: "tool-toolSearch",
+		state: "output-error",
+		toolCallId: "failed",
+		providerExecuted: true,
+		input: undefined,
+		errorText: "Interrupted",
+	},
+	{
+		type: "tool-retired",
+		state: "input-available",
+		toolCallId: "retired",
+		input: {},
+	},
+] as const)(
+	"omits only the reasoning paired with a removed $type before the answered retry",
+	async (removed) => {
+		const tools = { askQuestions: askQuestionsTool };
+		const parts: Part[] = [
+			{ type: "step-start" },
+			reasoning("earlier"),
+			text("Looking for an action."),
+			reasoning("interrupted"),
+			removed,
+			{ type: "step-start" },
+			reasoning("retry"),
+			askQuestions(true),
+		];
+		const history = [assistant("response", parts, { model: MODEL })];
+		const original = structuredClone(history);
+		const converted = await sanitizeHistoricalToolParts(history, tools);
+		const safe = sanitizeHistoricalReasoningParts(converted, MODEL);
+		expect(await convertToModelMessages(safe, { tools })).toMatchObject([
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "reasoning",
+						providerOptions: { openai: { itemId: "rs_earlier" } },
+					},
+					{ type: "text", text: "Looking for an action." },
+				],
+			},
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "reasoning",
+						providerOptions: { openai: { itemId: "rs_retry" } },
+					},
+					{ type: "tool-call", toolName: "askQuestions" },
+				],
+			},
+			{
+				role: "tool",
+				content: [{ type: "tool-result", toolName: "askQuestions" }],
+			},
+		]);
+		expect(history).toEqual(original);
+	},
+);
 
 describe("reasoning repair after native retired-tool conversion", () => {
 	it.each([MODEL, OLD_MODEL])(

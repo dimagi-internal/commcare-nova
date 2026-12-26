@@ -44,6 +44,13 @@
 
 import { safeValidateUIMessages, type ToolSet, type UIMessage } from "ai";
 
+/** Encrypted reasoning must keep its original following item. If we drop
+ * that tool, drop the immediately preceding reasoning too. Never cross
+ * another item or step into the reasoning a later question needs. */
+function dropPairedReasoning(parts: UIMessage["parts"]): void {
+	while (parts.at(-1)?.type === "reasoning") parts.pop();
+}
+
 export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 	messages: M[],
 	tools: ToolSet,
@@ -65,15 +72,18 @@ export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 			out.push(m);
 			continue;
 		}
-		let parts = m.parts.filter((part) => {
+		let parts: MessagePart[] = [];
+		for (const part of m.parts) {
 			if (
-				part.type === "tool-toolSearch" ||
-				(part.type === "dynamic-tool" && part.toolName === "toolSearch")
+				(part.type === "tool-toolSearch" ||
+					(part.type === "dynamic-tool" && part.toolName === "toolSearch")) &&
+				(part.state !== "output-available" || part.preliminary)
 			) {
-				return part.state === "output-available" && !part.preliminary;
+				dropPairedReasoning(parts);
+				continue;
 			}
-			return true;
-		});
+			parts.push(part);
+		}
 		// Only a message carrying typed tool parts can fail the schema
 		// probe — everything else validates trivially.
 		if (parts.some((p) => p.type.startsWith("tool-"))) {
@@ -93,6 +103,8 @@ export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 					const single = await probe({ ...m, parts: [p] });
 					if (single.success) {
 						kept.push(applyNativeConversion(p, single.data[0]?.parts[0]));
+					} else {
+						dropPairedReasoning(kept);
 					}
 				}
 				parts = kept;

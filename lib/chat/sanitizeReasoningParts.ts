@@ -24,8 +24,8 @@
  * https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-across-calls
  * Durable build/peer histories preserve their own reasoning separately.
  *
- * The repair, applied AFTER `sanitizeHistoricalToolParts` (which may drop
- * tool parts and thereby change what pairing survives):
+ * The repair runs after `sanitizeHistoricalToolParts` drops unplayable
+ * tool parts along with the reasoning immediately preceding each one:
  *
  *   1. HISTORICAL assistant messages (everything but a trailing assistant
  *      continuation) drop their reasoning parts. Text and tool parts stay —
