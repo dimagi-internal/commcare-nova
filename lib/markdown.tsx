@@ -117,7 +117,8 @@ export const PREVIEW_LABEL_RENDERING: LabelMarkdownRendering = Object.freeze({
 	images: "shown",
 });
 
-/** With raw HTML parsing off, tags such as `<b>` and `</b>` are text. */
+/** With HTML parsing disabled, Android's inline tags are boundaries between
+ * displayed text runs. React escapes each run, including literal brackets. */
 const RAW_HTML_TAGS = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/g;
 
 /** The parser normalizes line endings and emits explicit Markdown breaks as
@@ -135,11 +136,23 @@ function labelTextRule(
 		// A tag between soft breaks keeps them separate until it is dropped.
 		if (rendering.singleNewline === "space")
 			text = text.replace(/\n+/g, (run) => (run.length === 1 ? " " : run));
-		if (rendering.html === "dropped") text = text.replace(RAW_HTML_TAGS, "");
-		// Give chips and their fallback the same cleaned text. Rendering it
-		// as a child would run this rule again and strip newly adjacent text.
-		if (chipRule === undefined) return text;
-		return chipRule(() => text, { ...node, text }, renderChildren, state);
+		// A removed tag must never join two pieces into new markup or a
+		// reference marker. Give each run to React or the chip renderer once.
+		if (rendering.html === "dropped" && text.includes("<")) {
+			const runs = text.split(RAW_HTML_TAGS);
+			if (chipRule === undefined) return runs;
+			return runs.map((run, index) =>
+				run === ""
+					? null
+					: chipRule(() => run, { ...node, text: run }, renderChildren, {
+							...state,
+							key: `${state.key}:${index}`,
+						}),
+			);
+		}
+		return chipRule === undefined
+			? text
+			: chipRule(() => text, { ...node, text }, renderChildren, state);
 	};
 }
 

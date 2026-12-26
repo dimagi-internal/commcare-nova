@@ -291,6 +291,29 @@ describe("breaks behavior", () => {
 });
 
 describe("reference chips in a label", () => {
+	it("renders Android references and literal brackets independently across inline tags", () => {
+		const output = html(
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={ANDROID}
+				label={{
+					parts: [
+						{ kind: "text", text: "<b>" },
+						{ kind: "case-ref", caseType: "case", property: "region" },
+						{ kind: "text", text: "</b> &lt;<i>name</i>&gt; <b>" },
+						{ kind: "case-ref", caseType: "case", property: "district" },
+						{ kind: "text", text: "</b>" },
+					],
+				}}
+			/>,
+		);
+		expect(output.match(/data-reference-repair="case-ref"/g)).toHaveLength(2);
+		expect(output).toContain(" &lt;name&gt; ");
+		expect(output).not.toContain("<name>");
+		expect(output).not.toContain("&lt;b&gt;");
+	});
+
 	it("applies the runtime's soft break rule on both sides of a reference chip", () => {
 		// Without a provider the typed reference draws its repair chip. The
 		// chip consumes its text node, so a text-only break rule missed both.
