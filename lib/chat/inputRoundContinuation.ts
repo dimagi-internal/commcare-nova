@@ -22,7 +22,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	let holderNonce = runId ? initial.holderNonce : undefined;
 	const recoveryPending = initial.recoveryPending === true;
 	let suspended = recoveryPending;
-	let submitted = 0;
+	let transcriptGeneration = 0;
 	let resumeHealPending: "reconnect" | "redrive" | null = null;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
@@ -100,7 +100,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		},
 		acceptsAnswer,
 		markSubmitted(redrive = false) {
-			submitted++;
+			transcriptGeneration++;
 			resumeHealPending = redrive ? "redrive" : null;
 			const invitation = actionableRound();
 			if (invitation) attempted.add(invitation.id);
@@ -177,11 +177,13 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 				};
 			});
 		},
-		/** A GET that predates a newer POST cannot replace its transcript,
-		 * even when that POST has already finished on the same Chat. */
-		guardTranscriptRead() {
-			const atStart = submitted;
-			return () => atStart === submitted;
+		/** A newer POST or explicit refresh of this conversation takes
+		 * priority even after it has finished. Navigation to another thread
+		 * retires this Chat only once the other thread is available. */
+		guardTranscriptRead({ refresh = false } = {}) {
+			if (refresh) transcriptGeneration++;
+			const atStart = transcriptGeneration;
+			return () => atStart === transcriptGeneration;
 		},
 		suspend() {
 			suspended = true;

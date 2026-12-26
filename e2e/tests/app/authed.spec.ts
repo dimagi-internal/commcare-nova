@@ -5385,6 +5385,118 @@ test.describe("authenticated builder", () => {
 		await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
 	});
 
+	test("a delayed question refresh cannot replace the reply to a restored conversation", {
+		tag: "@seed:scroll",
+	}, async ({ scenario, page }) => {
+		const seed = seedFor(scenario, "scroll");
+		const routes = removableRoutes(page);
+		const release = Promise.withResolvers<void>();
+		const stream = "00000000-0000-4000-8000-000000000098";
+		const stub = await stubChatSends(page);
+		const threadUrl = `**/api/apps/${seed.scrollAppId}/threads/${seed.scrollQuestionThreadId}`;
+		let replay: ScriptedChunk[] = [];
+		let refreshing = false;
+		await routes.route(threadUrl, async (route) => {
+			const response = await route.fetch();
+			try {
+				if (replay.length > 0) {
+					// This GET saw the pending invitation. Deliver it after the
+					// user's answer and its completed response on the same Chat.
+					refreshing = true;
+					await release.promise;
+					await route.fulfill({ response });
+					return;
+				}
+				const body = await response.json();
+				const thread = body.thread;
+				const round = thread.input_round;
+				// The barrier is visible before the final pause receipt. Its
+				// saved step must survive the SDK starting a fresh response.
+				replay = [
+					{ type: "data-seed-steps", transient: true, data: { steps: 0 } },
+					{
+						type: "data-run-id",
+						transient: true,
+						data: { runId: thread.run_id },
+					},
+					{
+						type: "data-holder-nonce",
+						transient: true,
+						data: { holderNonce: thread.holder_nonce },
+					},
+					{ type: "start", messageId: round.assistantMessageId },
+					{ type: "start-step" },
+					{
+						type: "tool-input-available",
+						toolCallId: round.toolCallIds[0],
+						toolName: "askQuestions",
+						input: thread.messages.at(-1).parts.at(-1).input,
+					},
+					{ type: "finish-step" },
+					{ type: "data-input-round", transient: true, data: { round } },
+					{ type: "finish" },
+				];
+				await route.fulfill({
+					response,
+					json: {
+						...body,
+						thread: {
+							...thread,
+							run_paused: false,
+							holder_nonce: undefined,
+							input_round: null,
+							active_stream_id: stream,
+						},
+					},
+				});
+			} finally {
+				await response.dispose();
+			}
+		});
+		await routes.route(
+			`**/api/chat/${seed.scrollQuestionThreadId}/stream**`,
+			async (route) => {
+				await route.fulfill({
+					headers: {
+						"content-type": "text/event-stream",
+						"x-workflow-run-id": stream,
+					},
+					body: `${replay.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+				});
+			},
+		);
+		try {
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", {
+					name: new RegExp(seed.scrollQuestionThreadUserText),
+				})
+				.click();
+			await expect.poll(() => refreshing).toBe(true);
+			await page
+				.getByRole("button", { name: "Community health workers", exact: true })
+				.click();
+			await page
+				.getByRole("button", { name: seed.scrollQuestionFinalOption })
+				.click();
+			await expect(page.getByText(stub.reply(1))).toBeVisible();
+			const refreshed = page.waitForResponse(threadUrl);
+			release.resolve();
+			await (await refreshed).finished();
+			const composer = page.getByPlaceholder("What would you like to change?");
+			await composer.fill("A follow-up for this conversation");
+			await expect(page.getByText(stub.reply(1))).toBeVisible();
+			await expect(page.getByText(seed.scrollQuestionOneText)).toHaveCount(0);
+		} finally {
+			release.resolve();
+			await routes.removeAll();
+		}
+	});
+
 	for (const withAttachment of [false, true])
 		test(`a hydrated question round sends its identity once even when the reply has no step frames (${withAttachment ? "with attachment" : "answers only"})`, {
 			tag: "@seed:scroll",

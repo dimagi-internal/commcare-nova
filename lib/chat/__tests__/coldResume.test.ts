@@ -26,12 +26,13 @@ function coldChat(
 	messages: UIMessage[],
 	fetch: typeof globalThis.fetch,
 	callbacks: Pick<ChatInit<UIMessage>, "onData" | "onFinish"> = {},
+	barrier?: readonly UIMessage[],
 ): NovaChat<UIMessage> {
 	const chat: NovaChat<UIMessage> = new NovaChat<UIMessage>({
 		id: "thread",
 		messages,
 		messageMetadataSchema,
-		transport: new NovaChatTransport({ fetch }, () => chat.messages),
+		transport: new NovaChatTransport({ fetch }, () => chat.messages, barrier),
 		...callbacks,
 	});
 	return chat;
@@ -69,6 +70,67 @@ const saved: UIMessage = {
 		{ type: "text", text: "Saved step", state: "done" },
 	],
 };
+
+it("uses only completed steps to resume a second time after an interrupted step", async () => {
+	const local: UIMessage = {
+		...saved,
+		parts: [
+			...saved.parts,
+			{ type: "step-start" },
+			{ type: "text", text: "Part", state: "streaming" },
+		],
+	};
+	const previous: UIMessage = {
+		id: "previous",
+		role: "assistant",
+		parts: [{ type: "text", text: "An earlier complete reply" }],
+	};
+	const chat = coldChat(
+		[previous, local],
+		async () =>
+			response(
+				{ type: "data-seed-steps", data: { steps: 1 }, transient: true },
+				{ type: "start", messageId: saved.id },
+				{ type: "start-step" },
+				...text("Saved step"),
+				{ type: "finish-step" },
+				{ type: "start-step" },
+				...text("Part two"),
+				{
+					type: "tool-input-available",
+					toolName: "askQuestions",
+					toolCallId: "followup",
+					input: {},
+				},
+				{ type: "finish-step" },
+			),
+		{},
+		[{ ...previous, parts: [] }, saved],
+	);
+	try {
+		await chat.resumeStream();
+		expect(chat.error).toBeUndefined();
+		expect(chat.messages).toEqual([
+			previous,
+			{
+				...saved,
+				parts: [
+					...saved.parts,
+					{ type: "step-start" },
+					{ type: "text", text: "Part two", state: "done" },
+					{
+						type: "tool-askQuestions",
+						toolCallId: "followup",
+						input: {},
+						state: "input-available",
+					},
+				],
+			},
+		]);
+	} finally {
+		await chat.stop();
+	}
+});
 
 it("keeps prior answers and saved steps in the replay and an immediate answer POST before any refresh", async () => {
 	const snapshots: UIMessage[][] = [];

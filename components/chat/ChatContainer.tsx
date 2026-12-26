@@ -161,6 +161,7 @@ import { PendingChatWork } from "./PendingChatWork";
 interface ActiveThreadInit {
 	threadId: string;
 	messages: NovaUIMessage[];
+	replayBarrier?: readonly NovaUIMessage[];
 }
 
 const chatOwnerEpochs = new WeakMap<Chat<NovaUIMessage>, number>();
@@ -366,6 +367,7 @@ function createChatInstance(
 			},
 		},
 		() => hydratedMessages(),
+		init.replayBarrier,
 	);
 
 	const instance = new NovaChat<NovaUIMessage>({
@@ -1378,7 +1380,6 @@ export function ChatContainer({
 			const roundState = chatInputRounds.get(chat);
 			if (!roundState) return;
 			const currentRead = roundState.guardTranscriptRead();
-			const selection = threadSelectionRef.current;
 			const start = sessionStoreRef.current?.getState();
 			if (start?.accessPhase !== "authorized") return;
 			const target = threadResumeHealTarget(
@@ -1395,7 +1396,6 @@ export function ChatContainer({
 					!controller.signal.aborted &&
 					mountedRef.current &&
 					activeChatRef.current === chat &&
-					selection === threadSelectionRef.current &&
 					currentRead() &&
 					chat.status !== "submitted" &&
 					chat.status !== "streaming" &&
@@ -1471,6 +1471,7 @@ export function ChatContainer({
 						activateThread(
 							{
 								threadId: thread.thread_id,
+								replayBarrier: thread.messages as NovaUIMessage[],
 								messages: adoptTranscriptKeepingRicherLocal(
 									thread.messages as NovaUIMessage[],
 									messagesRef.current,
@@ -1556,7 +1557,12 @@ export function ChatContainer({
 			if (!source) return false;
 			if (threadId === chat.id && !source.observingPause) return true;
 			const selection = ++threadSelectionRef.current;
-			const currentRead = source.guardTranscriptRead();
+			// Switching away can fail. Keep the active conversation's recovery
+			// alive until a switch commits. Reselecting that same conversation
+			// is an explicit refresh and takes priority over an older GET.
+			const currentRead = source.guardTranscriptRead({
+				refresh: threadId === chat.id,
+			});
 			const start = sessionStoreRef.current?.getState();
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;

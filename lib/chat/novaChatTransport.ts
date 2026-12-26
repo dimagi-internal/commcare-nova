@@ -88,12 +88,15 @@ export class NovaChatTransport<
 	readonly resumeStreamIsReplay = true;
 	private readonly hydratedMessages: () => readonly UI_MESSAGE[];
 	private replay?: ReplayStart<UI_MESSAGE>;
+	private replayBarrier?: readonly UI_MESSAGE[];
 
 	constructor(
 		options: WorkflowChatTransportOptions<UI_MESSAGE>,
-		/** The Chat's CURRENT messages — read per replay, never captured:
-		 *  the filter must window on what the client holds at that moment. */
+		/** A fresh Chat starts with the stored transcript. When reattaching
+		 * mid-turn, its display can also hold part of the next step. Only the
+		 * server's barrier can establish which steps are complete. */
 		hydratedMessages: () => readonly UI_MESSAGE[],
+		replayBarrier?: readonly UI_MESSAGE[],
 	) {
 		const request = options.fetch ?? globalThis.fetch.bind(globalThis);
 		super({
@@ -121,6 +124,7 @@ export class NovaChatTransport<
 			},
 		});
 		this.hydratedMessages = hydratedMessages;
+		this.replayBarrier = replayBarrier;
 	}
 
 	/** The first write of a replay names the assistant it replaces. Take its
@@ -137,6 +141,7 @@ export class NovaChatTransport<
 		options: Parameters<WorkflowSend<UI_MESSAGE>>[0],
 	): ReturnType<WorkflowSend<UI_MESSAGE>> {
 		this.replay = undefined;
+		this.replayBarrier = undefined;
 		return (await super.sendMessages(options)).pipeThrough(
 			sourceRejectionFilter(),
 		);
@@ -149,11 +154,13 @@ export class NovaChatTransport<
 			signal: options.abortSignal,
 		};
 		this.replay = replay;
+		const barrier = this.replayBarrier;
+		this.replayBarrier = undefined;
 		const stream = await super.reconnectToStream(options);
 		if (!stream) return stream;
 		return stream.pipeThrough(sourceRejectionFilter()).pipeThrough(
 			createHydratedStepSkipFilter<UIMessageChunk>((messageId) => {
-				const messages = this.hydratedMessages();
+				const messages = barrier ?? this.hydratedMessages();
 				replay.seed = messages.find(
 					(message) => message.role === "assistant" && message.id === messageId,
 				);

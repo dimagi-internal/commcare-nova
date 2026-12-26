@@ -27,6 +27,20 @@ const transcript: UIMessage[] = [
 ];
 
 describe("server-owned input invitation", () => {
+	it("keeps a pending recovery through an unsuccessful switch but yields to an explicit refresh and a send", () => {
+		const continuation = createInputRoundContinuation({});
+		const recovery = continuation.guardTranscriptRead();
+		const switchAway = continuation.guardTranscriptRead({ refresh: false });
+		expect(switchAway()).toBe(true);
+		expect(recovery()).toBe(true);
+		const refresh = continuation.guardTranscriptRead({ refresh: true });
+		expect(recovery()).toBe(false);
+		expect(switchAway()).toBe(false);
+		expect(refresh()).toBe(true);
+		continuation.markSubmitted();
+		expect(refresh()).toBe(false);
+	});
+
 	it.each(["redrive", "reconnect"] as const)(
 		"checks a clean %s once and distinguishes a fresh invitation from a replay",
 		(source) => {

@@ -173,7 +173,10 @@ identity, even if the SDK reused the recovery request options.
 The builder pairs `NovaChat` with `NovaChatTransport`. On a cold reconnect the
 SDK builds a fresh response. The transport skips steps already in the saved
 message named by the stream, and the Chat keeps that exact prefix in each
-snapshot. This includes answers from an earlier stream. A new assistant id
+snapshot. A second reconnect can start with a partially displayed step.
+Only the stored transcript determines the replay window and saved prefix,
+so that step streams again. Earlier completed replies retain their local
+text. This includes answers from an earlier stream. A new assistant id
 starts fresh even if the preceding message was another assistant response.
 
 Chat continuations are server-issued input rounds, hydrated with the thread and
@@ -188,10 +191,12 @@ re-driving or retaining a richer local copy. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may
 accept a deliberate fresh text turn, never automatic question replay.
 
-A clean reconnect or re-drive without an actionable receipt refetches the
-thread once. A committed invitation keeps its card and staged files in place.
-Terminal failures keep their error state. A later send or conversation change
-invalidates outstanding transcript reads. Refreshing the same conversation
+A clean reconnect refetches the thread once even when it replayed an invitation.
+A re-drive does this only without an actionable receipt. A committed invitation
+keeps its card and staged files in place. Terminal failures keep their error
+state. A later send, explicit refresh or successful conversation change retires
+an older read. A failed switch leaves recovery of the open conversation intact.
+Refreshing the same conversation
 retains its plan only within the same Project epoch, design session and app.
 
 A client leaf that branches its render on `useAuth().isPending` will hydration-mismatch: the auth client resolves the session synchronously client-side (`isPending` false on first paint) while SSR has none (`isPending` true), so server and client first-render differ. Gate the first render on a `mounted` flag (see `AccountMenu`).
