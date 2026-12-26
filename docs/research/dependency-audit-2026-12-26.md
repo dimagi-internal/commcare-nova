@@ -39,10 +39,12 @@ pins, existing React peer overrides and strict install-script policy stay in pla
 
 ## Android proof
 
-[Gradle Actions 6](https://github.com/gradle/actions/releases/tag/v6.0.0) introduces a separately
-licensed caching component.
-[Gradle's announcement](https://blog.gradle.org/github-actions-for-gradle-v6) makes acceptance part of
-the upgrade. The workflow now reads the version, HTTPS URL and expected SHA-256 from the
+[Gradle Actions 6](https://github.com/gradle/actions/releases/tag/v6.0.0) defaults to a separately
+licensed caching component. Gradle also offers
+[open-source Basic Caching since 6.1](https://blog.gradle.org/choice-clarity-future-caching-gradle-actions).
+The [action inputs](https://github.com/gradle/actions/blob/v6.1.0/setup-gradle/action.yml)
+take a version but have no input for Nova's pinned distribution checksum.
+The workflow now reads the version, HTTPS URL and expected SHA-256 from the
 [existing proof pin](../../proof/android/toolchain.json), checks the distribution before extraction and
 uses the existing
 [setup-java cache](https://github.com/actions/setup-java/blob/v6/README.md#caching-packages-dependencies).
