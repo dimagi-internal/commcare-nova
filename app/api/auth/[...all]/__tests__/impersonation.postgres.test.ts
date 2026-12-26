@@ -80,6 +80,14 @@ async function demote() {
 		.query("UPDATE auth_user SET role = 'user' WHERE id = 'admin'");
 }
 
+function tokenOnly(cookie: string) {
+	const token = cookie
+		.split("; ")
+		.find((pair) => pair.startsWith(`${sessionCookieName(origin)}=`));
+	if (!token) throw new Error("No impersonation token");
+	return token;
+}
+
 function rename(cookie: string, name: string) {
 	return post("organization/update", cookie, {
 		organizationId,
@@ -140,13 +148,19 @@ it("refuses consent opened before demotion, without renewing a token-only sessio
 	await authorize.body?.cancel();
 	const consent = new URL(authorize.headers.get("location") ?? "", origin);
 	expect(consent.pathname).toBe("/consent");
+	const decision = (cookie: string, accept: boolean) =>
+		post("oauth2/consent", cookie, {
+			accept,
+			oauth_query: consent.search.slice(1),
+		});
+	// The signed request reaches the provider while the admin is authorized.
+	const declined = await decision(cookie, false);
+	expect(declined.status).toBe(200);
+	const declineUrl = new URL((declined.body as { url: string }).url);
+	expect(declineUrl.searchParams.get("error")).toBe("access_denied");
 	await demote();
 	// The short-lived session is eligible for refresh without its cache or
 	// don't-remember cookie. A denied request must leave the row untouched.
-	const token = cookie
-		.split("; ")
-		.find((pair) => pair.startsWith(`${sessionCookieName(origin)}=`));
-	if (!token) throw new Error("No impersonation token");
 	const sessions = async () =>
 		(
 			await db
@@ -157,17 +171,43 @@ it("refuses consent opened before demotion, without renewing a token-only sessio
 		).rows;
 	const before = await sessions();
 	expect(before).toHaveLength(1);
-	const result = await post("oauth2/consent", token, {
-		accept: true,
-		oauth_query: consent.search.slice(1),
-	});
-	expect(result.status).toBe(401);
+	for (const accept of [false, true]) {
+		const result = await decision(tokenOnly(cookie), accept);
+		expect(result.status).toBe(401);
+		expect(result.body).toMatchObject({ code: "UNAUTHORIZED" });
+	}
 	expect(await sessions()).toEqual(before);
 	expect(
 		(await db.pool().query("SELECT id FROM auth_oauth_consent")).rows,
 	).toEqual([]);
 	expect((await post("sign-out", cookie)).status).toBe(200);
 	expect(await sessions()).toEqual([]);
+});
+
+it("counts refused impersonation and checks disabled paths and throttling before a token lookup", async () => {
+	const cookie = tokenOnly(await impersonate());
+	await demote();
+	const { rateLimit } = await auth.$context;
+	rateLimit.enabled = true;
+	rateLimit.max = 1;
+	rateLimit.window = 60;
+	async function read(path: string, ip = "192.0.2.1") {
+		const response = await GET(
+			new Request(`${origin}/api/auth/${path}`, {
+				headers: { cookie, "x-nova-client-ip": ip },
+			}),
+		);
+		await response.body?.cancel();
+		return response.status;
+	}
+	expect(await read("get-session")).toBe(401);
+	// Make an attempted session lookup observable, even on a denied request.
+	await db
+		.pool()
+		.query("ALTER TABLE auth_session RENAME TO unavailable_session");
+	expect(await read("get-session")).toBe(429);
+	expect(await read("token")).toBe(404);
+	expect(await read("get-session", "192.0.2.2")).toBe(500);
 });
 
 it("fails closed when the live authority read is unavailable despite a good cached cookie", async () => {

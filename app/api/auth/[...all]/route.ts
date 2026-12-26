@@ -15,7 +15,6 @@ import {
 	readBodyBytes,
 } from "@/lib/apiError";
 import { getAuth } from "@/lib/auth";
-import { sessionRowIsCurrent } from "@/lib/auth/sessionAuthority";
 import { recordOAuthGrantRevocationForToken } from "@/lib/db/oauth-consents";
 import { log } from "@/lib/logger";
 import {
@@ -47,20 +46,6 @@ async function readErrorBody(response: Response): Promise<unknown> {
 		.clone()
 		.json()
 		.catch(() => undefined);
-}
-
-/** Even after revocation, the person can leave the session or start a
- * fresh sign-in. Google authenticates that new login through OAuth state
- * and provider credentials. Starting an account link and granting consent
- * still need the current session. */
-function isSessionRecovery(req: Request, pathname: string): boolean {
-	return (
-		pathname === "/api/auth/callback/google" ||
-		(req.method === "POST" &&
-			(pathname === "/api/auth/sign-in/social" ||
-				pathname === "/api/auth/sign-out" ||
-				pathname === "/api/auth/admin/stop-impersonating"))
-	);
 }
 
 const handler = async (req: Request) => {
@@ -107,29 +92,6 @@ const handler = async (req: Request) => {
 	let response: Response;
 	try {
 		const auth = await getAuth();
-		// Better Auth's own HTTP endpoints bypass Nova's session readers.
-		if (req.headers.has("cookie") && !isSessionRecovery(req, url.pathname)) {
-			// Read the same signed session as the router, without renewing it.
-			// Ordinary sessions keep Better Auth's normal cookie-cache policy.
-			const session = await auth.api.getSession({
-				headers: req.headers,
-				query: { disableRefresh: true },
-			});
-			if (
-				session?.session.impersonatedBy != null &&
-				!(await sessionRowIsCurrent(session))
-			) {
-				await authReq.body?.cancel();
-				return Response.json(
-					{
-						code: "UNAUTHORIZED",
-						message:
-							"This session has ended. You can switch back to your account or sign out.",
-					},
-					{ status: 401, headers: { "cache-control": "no-store" } },
-				);
-			}
-		}
 		response = await auth.handler(authReq);
 	} catch (err) {
 		/* Better Auth catches its OWN failures and routes them through the

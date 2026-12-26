@@ -35,6 +35,7 @@ import { APIError } from "better-auth/api";
 import { admin, jwt, oneTimeToken, organization } from "better-auth/plugins";
 import { novaMcpPlugin } from "@/app/api/mcp/auth-plugin";
 import { mintAndroidPreviewGrant } from "./auth/androidPreviewGrant";
+import { impersonationGuard } from "./auth/impersonationGuard";
 // Custom "Projects" roles + access control, shared with the client config.
 import {
 	ac,
@@ -686,7 +687,9 @@ export function createAuth(
 		 *   5. `apiKey`: long-lived bearer credentials for non-interactive MCP
 		 *      consumers.
 		 *   6. `organization`: Projects, the tenancy and sharing unit.
-		 *   7. `novaMcpPlugin`: mounts the MCP endpoint inside the auth router
+		 *   7. `impersonationGuard`: checks the acting admin after HTTP rate
+		 *      limiting and before session-backed requests reach any endpoint.
+		 *   8. `novaMcpPlugin`: mounts the MCP endpoint inside the auth router
 		 *      so it sits behind the same rate limiter.
 		 *
 		 * The session-cookie login flow on commcare.app is unaffected: the
@@ -1020,6 +1023,7 @@ export function createAuth(
 				schema: ORGANIZATION_SCHEMA,
 				organizationHooks: NOVA_ORGANIZATION_HOOKS,
 			}),
+			impersonationGuard,
 			novaMcpPlugin(),
 		],
 

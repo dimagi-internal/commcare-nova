@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { getMigrations } from "better-auth/db/migration";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { POST } from "@/app/api/auth/[...all]/route";
+import { GET, POST } from "@/app/api/auth/[...all]/route";
 import { OAUTH_REVOKE_MAX_BYTES } from "@/lib/apiError";
 import * as authModule from "@/lib/auth";
 import { runAuthAppMigrations } from "@/lib/auth/migrate";
@@ -129,7 +129,7 @@ async function signedInMcpClient() {
 			refresh_token: refreshToken,
 			resource: MCP_RESOURCE_URL,
 		});
-	return { auth, clientId: client.client_id, tokens, refresh };
+	return { auth, clientId: client.client_id, tokens, refresh, cookie };
 }
 
 it("revokes one refresh token and records its grant at the exact form byte limit", async () => {
@@ -204,4 +204,64 @@ it("a refresh the client sends twice returns the same tokens and keeps it signed
 	const afterwards = await refresh(next.refresh_token);
 	expect(afterwards.status).toBe(200);
 	await afterwards.body?.cancel();
+});
+
+it("honors client credentials for token exchange and revocation despite an unrelated stale browser session", async () => {
+	const { auth, clientId, tokens, cookie } = await signedInMcpClient();
+	vi.spyOn(authModule, "getAuth").mockResolvedValue(auth);
+	vi.spyOn(connection, "getCaseStorePool").mockResolvedValue(database.pool);
+	// The signed cookie now represents an impersonation with no live actor.
+	await database.pool.query(
+		`UPDATE auth_session SET "impersonatedBy" = 'departed-admin' WHERE token = 'mcp-session'`,
+	);
+	const read = (path: string) =>
+		GET(new Request(`${origin}/api/auth/${path}`, { headers: { cookie } }));
+	const session = await read("get-session");
+	await session.body?.cancel();
+	expect(session.status).toBe(401);
+	const jwks = await read("jwks");
+	expect(await jwks.json()).toMatchObject({ keys: expect.any(Array) });
+	expect(jwks.status).toBe(200);
+
+	async function send(path: string, form: Record<string, string>) {
+		const request = new Request(`${origin}/api/auth/oauth2/${path}`, {
+			method: "POST",
+			headers: {
+				cookie,
+				origin,
+				"content-type": "application/x-www-form-urlencoded",
+			},
+			body: new URLSearchParams({ client_id: clientId, ...form }),
+		});
+		try {
+			return await POST(request);
+		} finally {
+			if (!request.bodyUsed) await request.body?.cancel();
+		}
+	}
+	const token = await send("token", {
+		grant_type: "refresh_token",
+		refresh_token: tokens.refresh_token,
+		resource: MCP_RESOURCE_URL,
+	});
+	const rotated = (await token.json()) as Tokens;
+	expect(token.status).toBe(200);
+	expect(rotated.refresh_token).toBeTruthy();
+	const revoked = await send("revoke", {
+		token: rotated.refresh_token,
+		token_type_hint: "refresh_token",
+	});
+	await revoked.body?.cancel();
+	expect(revoked.status).toBe(200);
+	const recorded = await database.pool.query(
+		`SELECT t.revoked IS NOT NULL AS revoked, r."revokedAt" IS NOT NULL AS recorded
+		 FROM auth_oauth_refresh_token t
+		 LEFT JOIN auth_oauth_grant_revocation r USING ("userId", "clientId")
+		 WHERE t."userId" = 'mcp-user' AND t."clientId" = $1 AND t.token = $2`,
+		[
+			clientId,
+			createHash("sha256").update(rotated.refresh_token).digest("base64url"),
+		],
+	);
+	expect(recorded.rows).toEqual([{ revoked: true, recorded: true }]);
 });
