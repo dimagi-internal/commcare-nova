@@ -2,6 +2,10 @@
 
 The builder's "where you are" and "what's focused" state lives in the URL, not in any store. This directory holds the path parser/serializer/validator and the React hooks that translate between path segments and the typed `Location` discriminated union.
 
+Case detail URLs contain the original case ID. Keep the route check in
+`caseAddress.ts` aligned with the serializer so browser diagnostics and the
+client error relay can recognize that segment without decoding the value.
+
 ## URL schema
 
 ```

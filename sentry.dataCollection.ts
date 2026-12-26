@@ -4,15 +4,7 @@ import type {
 	Event as SentryEvent,
 } from "@sentry/nextjs";
 
-/** The builder represents an open case as a URL segment. Case IDs are
- * arbitrary text, including percent-encoded slashes and spaces. */
-export function includesCaseAddress(value: unknown): boolean {
-	return (
-		typeof value === "string" &&
-		value.includes("/cases/") &&
-		/\/build\/[^/?#]+\/[^/?#]+\/cases\/[^/?#]/.test(value)
-	);
-}
+import { includesCaseAddress } from "./lib/routing/caseAddress";
 
 /** The recorder's initial URL is inside the compressed DOM snapshot.
  * A Replay processor can reject that recording together with its metadata.

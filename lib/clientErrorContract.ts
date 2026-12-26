@@ -7,6 +7,8 @@
  * for serializing application state.
  */
 
+import { includesCaseAddress } from "./routing/caseAddress";
+
 export const CLIENT_ERROR_LIMITS = {
 	message: 2_000,
 	stack: 8_000,
@@ -163,7 +165,11 @@ export function normalizeClientErrorPayload(
 		payload.componentStack,
 		CLIENT_ERROR_LIMITS.stack,
 	);
-	const url = truncate(payload.url, CLIENT_ERROR_LIMITS.url);
+	// The public relay enforces this again for reports from older tabs.
+	const url = truncate(
+		includesCaseAddress(payload.url) ? "[Filtered]" : payload.url,
+		CLIENT_ERROR_LIMITS.url,
+	);
 	const diagnostics = payload.diagnostics ?? {};
 	const diagnosticFields =
 		diagnostics.truncation?.diagnosticFields

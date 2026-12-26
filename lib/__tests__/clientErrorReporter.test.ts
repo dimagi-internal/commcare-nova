@@ -20,6 +20,26 @@ afterEach(() => {
 });
 
 describe("client error reporting", () => {
+	it("keeps a case detail address out of both the beacon and the Sentry context", async () => {
+		const sendBeacon = vi.fn((_url: string, _body: Blob) => true);
+		vi.stubGlobal("navigator", { sendBeacon });
+		reportClientError({
+			message: "Could not render this case",
+			source: "error-boundary",
+			url: "https://app.example/build/app-1/module/cases/private%2Fidentifier?tab=details",
+		});
+		expect(Sentry.captureException).toHaveBeenCalledWith(
+			expect.any(Error),
+			expect.objectContaining({
+				extra: expect.objectContaining({ url: "[Filtered]" }),
+			}),
+		);
+		expect(JSON.parse(await sendBeacon.mock.calls[0][1].text())).toMatchObject({
+			message: "Could not render this case",
+			url: "[Filtered]",
+		});
+	});
+
 	it("preserves the original Error and adds bounded structured Sentry context", () => {
 		const sendBeacon = vi.fn((_url: string, _body: Blob) => true);
 		vi.stubGlobal("navigator", { sendBeacon });

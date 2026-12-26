@@ -4,11 +4,8 @@
 
 import * as Sentry from "@sentry/nextjs";
 import { SENTRY_TUNNEL_PATH } from "./lib/hostnames";
-import {
-	browserReplayPrivacy,
-	caseReplayGuard,
-	includesCaseAddress,
-} from "./sentry.dataCollection";
+import { includesCaseAddress } from "./lib/routing/caseAddress";
+import { browserReplayPrivacy, caseReplayGuard } from "./sentry.dataCollection";
 
 Sentry.init({
 	tunnel: { path: SENTRY_TUNNEL_PATH },
