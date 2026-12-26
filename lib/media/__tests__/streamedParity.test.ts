@@ -198,8 +198,8 @@ describe("the gate over a file read by position", () => {
 			validated: { mediaFormat: "m4a" },
 		});
 
-		// Only the block containing the moov header fails. The initial sniff
-		// and the parser's separate trailer probe must both succeed.
+		// The initial sniff succeeds. Only the range containing the moov
+		// header fails when the parser reaches the movie metadata.
 		const movie = bytes.indexOf("moov") - 4;
 		expect(movie).toBeGreaterThan(0);
 		const failure = new BodyReadError("The movie header range failed.");

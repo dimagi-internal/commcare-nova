@@ -238,9 +238,10 @@ await build({
 	// Load the binding before any request. A runtime failure must fail the
 	// reader process before the media validator can classify it as a bad image.
 	external: [RUNTIME],
-	// music-metadata 13 declares sideEffects:false. Dropping its Node entry
-	// bypasses initialization of ParserFactory in the core ↔ factory cycle.
-	// Keep just this entry alive, using the same Node export as the server.
+	// The Node entry re-exports parseFromTokenizer from core. With the
+	// package's sideEffects:false, esbuild keeps that function but drops
+	// the call that initializes ParserFactory. Keep the entry so the
+	// bundled reader can read audio, including the hq-media fixtures.
 	plugins: [
 		{
 			name: "initialize-music-metadata",
