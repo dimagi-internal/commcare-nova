@@ -1,4 +1,55 @@
-import type { ExhaustiveDataCollection } from "@sentry/nextjs";
+import type {
+	ExhaustiveDataCollection,
+	replayIntegration,
+} from "@sentry/nextjs";
+
+/** Replay records a separate DOM snapshot and its own interaction paths.
+ * Keep the SDK's three default masks when supplying additional attribute
+ * names. A rich editor can carry a whole link or reference in its markup. */
+export const browserReplayPrivacy = {
+	// Replay resolves hrefs before masking attributes. An address, phone
+	// number or app handoff can come straight from a case or form answer.
+	// Record the bounds of these elements, without their contents.
+	block: [".ProseMirror", "a[href]"],
+	maskAttributes: [
+		"title",
+		"placeholder",
+		"aria-label",
+		"aria-description",
+		"aria-valuetext",
+		"alt",
+		"download",
+		"name",
+		"id",
+		"data-sentry-component",
+		"data-sentry-element",
+		"data-case-result-action",
+		"data-detail-case-id",
+		"data-case-write-above-choice",
+		"data-search-for-blank",
+		"data-ref-raw",
+		"data-label",
+		"data-nova-prose-ref",
+		"data-nova-image-src",
+		"data-nova-link-href",
+		"data-tree-field",
+		"data-field-id",
+		"data-instance-path",
+		"data-banner-source",
+	],
+	// The replay timeline can locate a click by node ID. Drop the duplicate
+	// selector, which can still name a descendant of a blocked editor.
+	beforeAddRecordingEvent(event) {
+		const { data } = event;
+		if (
+			data.tag === "breadcrumb" &&
+			data.payload.category.startsWith("ui.") &&
+			data.payload.message
+		)
+			data.payload.message = data.payload.category;
+		return event;
+	},
+} satisfies NonNullable<Parameters<typeof replayIntegration>[0]>;
 
 /* Header and query-parameter names that locate a person on the network. */
 const networkIdentity = {

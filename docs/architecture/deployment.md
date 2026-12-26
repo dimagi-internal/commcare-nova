@@ -389,6 +389,17 @@ host. The server SDK leaves interception off so Nova checks the host first.
 The route uses Sentry's POST handler with the server's own DSN. The MCP
 host has no monitoring endpoint.
 
+Browser clicks, input changes and Web Vitals can describe an element using a
+filename, a label or a field name. The [browser configuration](../../instrumentation-client.ts)
+masks breadcrumb attributes, omits component annotations on those breadcrumbs
+and filters selectors, element IDs and resource addresses from Web Vitals.
+[Replay](../../sentry.dataCollection.ts) records the page separately. It masks
+text, inputs and selected attributes, including Preview case identifiers and
+reference text. Recordings keep the layout boxes of rich editors and links
+without their contents or destinations. A link can hold a value from a
+case or form. When adding a control that puts private text in a new attribute,
+include it in the Replay policy and check both initial and changed values.
+
 Server `log.error` and `log.critical` preserve the original thrown value for
 Sentry exception grouping and attach the SDK's returned event ID to the Cloud
 Logging record as `labels.sentryEventId`. Search Cloud Logging by that exact ID

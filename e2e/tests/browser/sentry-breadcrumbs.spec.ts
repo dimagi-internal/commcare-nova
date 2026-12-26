@@ -1,6 +1,7 @@
 import { componentPeer } from "../../lib/componentPeer";
 import { expect, test } from "../../lib/fixtures";
 import type {} from "../../lib/sentry-breadcrumbs-client";
+import type {} from "../../lib/sentry-replay-client";
 
 test("Sentry keeps the clicked and edited element kinds without their private attributes", async ({
 	page,
@@ -47,10 +48,82 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 			]),
 		);
 		expect(JSON.stringify(crumbs)).not.toContain("private-");
+		const spans = await page.evaluate(() => window.sentryBreadcrumbs.measure());
+		expect(spans).toContain("synthetic measurement");
+		expect(spans).toContain("browser.web_vital.lcp.size");
+		expect(spans).toContain("4567");
+		expect(spans).not.toContain("private-");
 	} finally {
 		try {
 			await page.evaluate(async () => {
 				await window.sentryBreadcrumbs?.close();
+			});
+		} finally {
+			await peer.close();
+		}
+	}
+});
+
+test("Replay keeps the page layout without case identifiers, reference text or rich editor content", async ({
+	page,
+}) => {
+	const peer = await componentPeer(
+		"e2e/lib/sentry-replay-client.ts",
+		[],
+		{},
+		{
+			"process.env": "{}",
+		},
+	);
+	try {
+		await page.goto(peer.origin);
+		await page.evaluate(() => {
+			const button = document.createElement("button");
+			button.className = "case-row-layout";
+			button.dataset.caseResultAction = "private-case";
+			button.dataset.refRaw = "private-property";
+			button.name = "private-name";
+			button.title = "private-filename";
+			button.ariaLabel = "private-label";
+			button.textContent = "private-content";
+			const editor = document.createElement("div");
+			editor.className = "ProseMirror";
+			const code = document.createElement("code");
+			code.className = "language-private-author";
+			code.textContent = "private-source";
+			editor.append(code);
+			document.body.append(button, editor);
+			for (const href of [
+				"https://example.test/private-link",
+				"geo:0,0?q=private-place",
+				"tel:private-phone",
+				"/android-preview/start?worker=private-worker",
+			]) {
+				const link = document.createElement("a");
+				link.href = href;
+				document.body.append(link);
+			}
+		});
+		const row = page.getByRole("button", { name: "private-label" });
+		await row.click();
+		await row.evaluate((element) => {
+			element.dataset.caseResultAction = "private-replacement";
+			element.dataset.state = "selected-row";
+			const link = document.querySelector<HTMLAnchorElement>(".initial-view a");
+			if (!link) throw new Error("Missing initial link");
+			link.href = "tel:private-replacement-phone";
+		});
+		await page.locator("code").click();
+		const recording = await page.evaluate(() => window.sentryReplay.read());
+		expect(recording).toContain("initial-view");
+		expect(recording).toContain("case-row-layout");
+		expect(recording).toContain("selected-row");
+		expect(recording).toContain("ui.click");
+		expect(recording).not.toContain("private-");
+	} finally {
+		try {
+			await page.evaluate(async () => {
+				await window.sentryReplay?.close();
 			});
 		} finally {
 			await peer.close();

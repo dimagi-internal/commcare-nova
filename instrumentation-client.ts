@@ -4,6 +4,7 @@
 
 import * as Sentry from "@sentry/nextjs";
 import { SENTRY_TUNNEL_PATH } from "./lib/hostnames";
+import { browserReplayPrivacy } from "./sentry.dataCollection";
 
 Sentry.init({
 	tunnel: { path: SENTRY_TUNNEL_PATH },
@@ -21,15 +22,14 @@ Sentry.init({
 
 	integrations: [
 		// Keep the element path in click and input breadcrumbs. Labels can
-		// contain filenames, and even a CSS class can carry the language
-		// someone typed after a Markdown code fence.
+		// include filenames, and controls can have an authored name.
 		Sentry.breadcrumbsIntegration({
 			dom: { maskAttribute: () => "[Filtered]" },
 		}),
-		Sentry.replayIntegration(),
+		Sentry.replayIntegration(browserReplayPrivacy),
 	],
-	// A Markdown fence can also supply data-sentry-* attributes. The SDK
-	// copies the nearest component annotation separately from its masked path.
+	// The SDK copies the nearest component annotation separately from
+	// its masked path.
 	beforeBreadcrumb(crumb) {
 		if (
 			!crumb.data ||
@@ -38,6 +38,21 @@ Sentry.init({
 			return crumb;
 		const { "ui.component_name": _annotation, ...data } = crumb.data;
 		return { ...crumb, data };
+	},
+	// Streamed Web Vitals build their own DOM selectors. Keep timings and
+	// sizes without the HTML attributes, element IDs or resource addresses.
+	beforeSendSpan(span) {
+		for (const key of Object.keys(span.attributes)) {
+			if (
+				key === "browser.web_vital.inp.target" ||
+				key === "browser.web_vital.lcp.element" ||
+				key === "browser.web_vital.lcp.id" ||
+				key === "browser.web_vital.lcp.url" ||
+				key.startsWith("browser.web_vital.cls.source.")
+			)
+				span.attributes[key] = "[Filtered]";
+		}
+		return span;
 	},
 
 	// Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.

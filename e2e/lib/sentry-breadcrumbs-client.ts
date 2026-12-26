@@ -14,6 +14,30 @@ client.addIntegration(breadcrumbs);
 
 const api = {
 	read: () => Sentry.getIsolationScope().getScopeData().breadcrumbs,
+	measure: async () => {
+		const envelopes: unknown[] = [];
+		const unsubscribe = client.on("beforeEnvelope", (envelope) => {
+			envelopes.push(envelope);
+		});
+		try {
+			Sentry.startInactiveSpan({
+				name: "synthetic measurement",
+				op: "ui.webvital.lcp",
+				attributes: {
+					"browser.web_vital.inp.target": "input#private-id",
+					"browser.web_vital.lcp.element": "button[title=private-name]",
+					"browser.web_vital.lcp.id": "private-id",
+					"browser.web_vital.lcp.url": "https://example.test/private-address",
+					"browser.web_vital.cls.source.2": "input.private-class",
+					"browser.web_vital.lcp.size": 4567,
+				},
+			}).end();
+			await client.flush();
+			return JSON.stringify(envelopes);
+		} finally {
+			unsubscribe();
+		}
+	},
 	close: () => Sentry.close(),
 };
 declare global {
