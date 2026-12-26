@@ -1203,10 +1203,9 @@ async function reconcileDeadMarkers<
 ): Promise<(T & { resume_interrupted?: boolean })[]> {
 	const marked = rows.filter((row) => row.active_stream_id !== null);
 	if (marked.length === 0) return rows;
-	// A full thread read can cause an immediate reconnect. Even under
-	// a live lease, check its seal before offering that stream again.
-	// List reads neither attach nor need a tail query per old marker.
-	if (preReadHolder === undefined) {
+	if (preReadHolder !== undefined) {
+		if (preReadHolder?.live) return rows;
+	} else {
 		try {
 			const projection = await readTargetHolderProjection(target);
 			if (projection?.live) return rows;
@@ -1234,14 +1233,6 @@ async function reconcileDeadMarkers<
 				 * projection; the reconnect endpoint's liveness fallback closes
 				 * any tail attempt, and the next load re-reads. */
 				return row;
-			}
-			if (preReadHolder?.live) {
-				// A failed terminal write can leave the exact marker and the
-				// reservation intact. Let expiry decide recovery and charges,
-				// but never reattach a closing client to its sealed failure.
-				return tail?.terminal && tail.terminalOutcome === "failed"
-					? { ...row, active_stream_id: null }
-					: row;
 			}
 			const sealedFinished =
 				tail?.terminal === true &&
@@ -1418,6 +1409,15 @@ export async function loadThread(
 			"active_holder_nonce",
 			"input_round",
 			"design_session_id",
+			// Read the seal in the same snapshot as the marker. A replacement
+			// stream can inherit both run and nonce before the holder read.
+			sql<boolean | null>`(
+				SELECT terminal AND terminal_outcome = 'failed'
+				FROM chat_stream_chunks AS chunk
+				WHERE chunk.stream_id = threads.active_stream_id
+					AND (chunk.app_id = threads.app_id OR chunk.design_session_id = threads.design_session_id)
+				ORDER BY chunk.first_index DESC LIMIT 1
+			)`.as("sealed_failure"),
 			threadMessagesSql().as("messages"),
 		])
 		.executeTakeFirst();
@@ -1435,8 +1435,18 @@ export async function loadThread(
 	 * A co-member who can view the same transcript receives no nonce. */
 	const holder = await readTargetHolderProjection(target);
 	const [reconciled] = await reconcileDeadMarkers(target, [row], holder);
-	const { active_holder_nonce: storedHolderNonce, ...publicRow } = reconciled;
-	const doc = threadDocSchema.parse(publicRow);
+	const {
+		active_holder_nonce: storedHolderNonce,
+		sealed_failure: sealedFailure,
+		...publicRow
+	} = reconciled;
+	// A failed cleanup can leave the reservation live. Let expiry decide
+	// recovery and charges, but never reconnect to that sealed failure.
+	const doc = threadDocSchema.parse(
+		holder?.live && sealedFailure
+			? { ...publicRow, active_stream_id: null }
+			: publicRow,
+	);
 	let holderNonce: string | undefined;
 	let runPaused = false;
 	if (holder) {
