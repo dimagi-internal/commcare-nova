@@ -8,6 +8,7 @@ import {
 	it,
 	vi,
 } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { whileBlocked } from "@/__tests__/helpers/postgresBarrier";
 import { readSession, requireSession } from "@/lib/auth-utils";
 import { appendStreamChunks } from "../streamChunks";
@@ -58,7 +59,7 @@ beforeEach(async () => {
 			updatedAt: now,
 		},
 		session: {
-			id: "session",
+			id: (await deploymentSession(h.db(), ACTOR)).session.id,
 			token: "fixture-token",
 			userId: ACTOR,
 			expiresAt: new Date(now.getTime() + 60_000),

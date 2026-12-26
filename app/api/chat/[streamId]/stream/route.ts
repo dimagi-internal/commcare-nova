@@ -58,7 +58,8 @@
 
 import { ApiError, handleApiError } from "@/lib/apiError";
 import type { Session } from "@/lib/auth";
-import { readSession, requireSession } from "@/lib/auth-utils";
+import { streamSessionIsCurrent } from "@/lib/auth/streamSession";
+import { requireSession } from "@/lib/auth-utils";
 import { PRIVATE_HOLDER_NONCE_CHUNK_TYPE } from "@/lib/chat/privateHolderNonce";
 import { CHAT_STREAM_HEADERS } from "@/lib/chat/streamHeaders";
 import { isUserActive } from "@/lib/db/api-keys";
@@ -132,13 +133,14 @@ export async function GET(
 	req: Request,
 	{ params }: { params: Promise<{ streamId: string }> },
 ) {
+	let session: Session;
 	let streamId: string;
 	let target: GenerationTarget;
 	let userId: string;
 	let cursor: number;
 	let tailHeader: string | undefined;
 	try {
-		const session = await requireSession(req);
+		session = await requireSession(req);
 		({ streamId } = await params);
 		userId = session.user.id;
 
@@ -192,7 +194,15 @@ export async function GET(
 		);
 	}
 
-	return openStream({ req, streamId, target, userId, cursor, tailHeader });
+	return openStream({
+		session,
+		req,
+		streamId,
+		target,
+		userId,
+		cursor,
+		tailHeader,
+	});
 }
 
 /**
@@ -221,6 +231,7 @@ function finishOnlyResponse(): Response {
  * never throws synchronously.
  */
 function openStream(args: {
+	session: Session;
 	req: Request;
 	streamId: string;
 	target: GenerationTarget;
@@ -380,7 +391,7 @@ function openStream(args: {
 			pollTimer.unref?.();
 
 			/* Continuous revocation + dead-run fallback. Revocation mirrors the
-			 * app relay: close ONLY on a CONFIRMED denial (an identity change, a
+			 * app relay: close ONLY on a CONFIRMED denial (session loss, a
 			 * definitive ban/deletion, an `AppAccessError`), never on a transient
 			 * backend blip. The dead-run fallback closes a terminal-less tail once
 			 * the app has been held by NO live run for consecutive ticks, the
@@ -390,14 +401,14 @@ function openStream(args: {
 				async run() {
 					if (closed) return;
 
-					let live: Session | null;
+					let current: boolean;
 					try {
-						live = await readSession(req);
+						current = await streamSessionIsCurrent(req, args.session);
 					} catch {
 						return; // the check could not run: re-check next tick
 					}
 					if (closed) return;
-					if (live && live.user.id !== userId) {
+					if (!current) {
 						teardown();
 						return;
 					}

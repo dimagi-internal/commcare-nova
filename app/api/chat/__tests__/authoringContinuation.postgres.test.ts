@@ -5,6 +5,7 @@
 import { Chat } from "@ai-sdk/react";
 import type { UIMessage } from "ai";
 import { beforeEach, expect, it, vi } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { withResponsesPeer } from "@/lib/agent/__tests__/responsesPeer";
 import { inputRoundSchema } from "@/lib/chat/inputRound";
 import { createInputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
@@ -95,7 +96,7 @@ const USER = "continuation-owner",
 	THREAD = "continuation-thread";
 beforeEach(async () => {
 	await h.seedProjectMember(USER, PROJECT, "owner");
-	const session = { user: { id: USER } };
+	const session = await deploymentSession(h.db(), USER);
 	resolveOpenAIKey.mockResolvedValue({
 		ok: true,
 		apiKey: "local-only",

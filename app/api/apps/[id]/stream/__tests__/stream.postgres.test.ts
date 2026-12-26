@@ -27,7 +27,7 @@
  *     row behind it is parsed.
  *   - Bounded revocation, CONFIRMED-only: a ban (`isUserActive → false`), a
  *     membership loss (`AppAccessError`), and a session-identity change each
- *     close the stream with `event: revoked`; a TRANSIENT blip (a null session,
+ *     close the stream with `event: revoked`; a TRANSIENT blip (a session read error,
  *     an `isUserActive` throw, a non-`AppAccessError` scope throw) does NOT.
  *   - The mutation frame carries the projected reconciler shape, `runId` ridden
  *     through, no server-only `ts` on the wire.
@@ -53,6 +53,7 @@
 
 import { type Kysely, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { testUuid } from "@/__tests__/helpers/uuid";
 import { createReconciler, type MutationFrame } from "@/lib/collab/reconciler";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
@@ -147,9 +148,9 @@ const h = setupAppStateTestDb("stream_relay_", {
 });
 let appDb: Kysely<AppDatabase>;
 
-/** A minimal session shape the route reads (`session.user.id`). */
+let sessionId: string;
 function sessionFor(userId: string) {
-	return { user: { id: userId } };
+	return { user: { id: userId }, session: { id: sessionId } };
 }
 
 /**
@@ -568,6 +569,7 @@ beforeEach(async () => {
 	__setListenerConfigForTests(h.uri());
 	await h.seedProjectMember(USER, PROJECT, "editor");
 	await h.seedProjectMember(USER, OTHER_PROJECT, "editor");
+	sessionId = (await deploymentSession(appDb, USER)).session.id;
 	requireSessionMock.mockReset();
 	readSessionMock.mockReset();
 	readSessionMock.mockResolvedValue(sessionFor(USER));
@@ -1985,12 +1987,35 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 		expect(frames.some((f) => f.event === "revoked")).toBe(true);
 	});
 
-	it.each([
-		"null session",
-		"session read",
-		"account read",
-		"scope read",
-	] as const)(
+	it.each(["refused", "deleted", "expired", "replaced"] as const)(
+		"revokes the app relay when the session is %s despite retained membership",
+		async (reason) => {
+			const appId = await seedApp(0);
+			const { frames } = await collectUntil(appId, {
+				since: 0,
+				predicate: () => false, // Read through server closure.
+				async onOpen() {
+					if (reason === "refused") readSessionMock.mockResolvedValue(null);
+					else if (reason === "replaced")
+						readSessionMock.mockResolvedValue(
+							await deploymentSession(appDb, USER),
+						);
+					else
+						await h
+							.pool()
+							.query(
+								reason === "deleted"
+									? "DELETE FROM auth_session WHERE id = $1"
+									: 'UPDATE auth_session SET "expiresAt" = now() WHERE id = $1',
+								[sessionId],
+							);
+				},
+			});
+			expect(frames.at(-1)?.event).toBe("revoked");
+		},
+	);
+
+	it.each(["session read", "account read", "scope read"] as const)(
 		"keeps an authorized stream through transient %s failure and delivers the next real commit",
 		async (boundary) => {
 			const appId = await seedApp(0);
@@ -1998,11 +2023,6 @@ describe("/stream relay (Postgres LISTEN/NOTIFY)", () => {
 			let attempts = 0;
 			const realAccount = apiKeys.isUserActive;
 			const realScope = appAccess.reauthorizeStreamScope;
-			if (boundary === "null session")
-				readSessionMock.mockImplementation(async () => {
-					attempts++;
-					return null;
-				});
 			if (boundary === "session read")
 				readSessionMock.mockImplementation(async () => {
 					if (++attempts <= 2) throw new Error("Connection terminated");

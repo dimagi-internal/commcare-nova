@@ -36,6 +36,7 @@
 import type { UIMessageStreamWriter } from "ai";
 import type { Kysely } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deploymentSession } from "@/__tests__/helpers/deploymentSession";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import * as targetScope from "@/lib/db/generationTargetScope";
 import type { AppDatabase } from "@/lib/db/pg";
@@ -97,8 +98,13 @@ async function holderNonceFor(appId: string): Promise<string> {
 	return row.run_holder_nonce;
 }
 
+let sessionId: string;
+let actingAdmin: string | null;
 function sessionFor(userId: string) {
-	return { user: { id: userId } };
+	return {
+		user: { id: userId },
+		session: { id: sessionId, impersonatedBy: actingAdmin },
+	};
 }
 
 /** Seed one chunk-log row directly (bypassing the writer, no poke). */
@@ -165,8 +171,10 @@ async function collectUntil(
 	const req = new Request(url, { signal: controller.signal });
 
 	const userId = opts.userId ?? USER;
-	requireSessionMock.mockResolvedValue(sessionFor(userId));
-	readSessionMock.mockResolvedValue(sessionFor(userId));
+	const session =
+		userId === USER ? sessionFor(USER) : await deploymentSession(appDb, userId);
+	requireSessionMock.mockResolvedValue(session);
+	readSessionMock.mockResolvedValue(session);
 
 	const response = await GET(req, {
 		params: Promise.resolve({ streamId }),
@@ -242,6 +250,8 @@ beforeEach(async () => {
 		project_id: PROJECT,
 		status: "complete",
 	});
+	actingAdmin = null;
+	sessionId = (await deploymentSession(appDb, USER)).session.id;
 	requireSessionMock.mockReset();
 	readSessionMock.mockReset();
 	readSessionMock.mockResolvedValue(sessionFor(USER));
@@ -627,19 +637,55 @@ describe("auth posture", () => {
 		expect(frames).toEqual([delta(0)]);
 		expect(cadenceCalls).toBe(3);
 	});
-	it.each(["ban", "identity change"] as const)(
+	it.each([
+		"ban",
+		"identity change",
+		"session refusal",
+		"session deletion",
+		"session expiry",
+		"actor change",
+		"acting admin ban",
+	] as const)(
 		"closes an active tail on confirmed %s without claiming completion",
 		async (reason) => {
 			await seedRow("revoked", 0, [delta(0)]);
+			if (reason === "acting admin ban") {
+				actingAdmin = PEER;
+				await h
+					.pool()
+					.query(
+						'UPDATE auth_session SET "impersonatedBy" = $1 WHERE id = $2',
+						[PEER, sessionId],
+					);
+			}
 			const { frames, ended } = await collectUntil("revoked", {
 				onOpen: async () => {
-					if (reason === "ban")
+					if (reason === "ban" || reason === "acting admin ban")
 						await h
 							.pool()
 							.query("UPDATE auth_user SET banned = true WHERE id = $1", [
-								USER,
+								actingAdmin ?? USER,
 							]);
-					else readSessionMock.mockResolvedValue(sessionFor(PEER));
+					else if (reason === "session refusal")
+						readSessionMock.mockResolvedValue(null);
+					else if (reason === "identity change")
+						readSessionMock.mockResolvedValue(sessionFor(PEER));
+					else if (reason === "actor change")
+						await h
+							.pool()
+							.query(
+								'UPDATE auth_session SET "impersonatedBy" = $1 WHERE id = $2',
+								[PEER, sessionId],
+							);
+					else
+						await h
+							.pool()
+							.query(
+								reason === "session deletion"
+									? "DELETE FROM auth_session WHERE id = $1"
+									: 'UPDATE auth_session SET "expiresAt" = now() WHERE id = $1',
+								[sessionId],
+							);
 				},
 			});
 			expect(ended).toBe(true);
