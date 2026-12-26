@@ -7,9 +7,19 @@ const recordings: string[] = [];
 const initial = document.createElement("section");
 initial.className = "initial-view";
 initial.dataset.detailCaseId = "private-initial";
+initial.setAttribute("aria-labelledby", "private-case-type");
 const link = document.createElement("a");
 link.href = "/preview?case=private-destination";
-initial.append(link);
+const label = document.createElement("label");
+label.htmlFor = "private-choice";
+const choice = document.createElement("input");
+choice.type = "checkbox";
+choice.id = label.htmlFor;
+choice.setAttribute("aria-describedby", "private-description");
+label.append(choice);
+const select = document.createElement("select");
+select.append(new Option("private-caption", "private-option"));
+initial.append(link, label, select);
 document.body.append(initial);
 const replay = Sentry.replayIntegration({
 	...browserReplayPrivacy,

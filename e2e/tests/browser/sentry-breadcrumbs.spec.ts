@@ -64,7 +64,7 @@ test("Sentry keeps the clicked and edited element kinds without their private at
 	}
 });
 
-test("Replay keeps the page layout without case identifiers, reference text or rich editor content", async ({
+test("Replay keeps the page layout without DOM case identifiers, reference text or rich editor content", async ({
 	page,
 }) => {
 	const peer = await componentPeer(
@@ -112,7 +112,21 @@ test("Replay keeps the page layout without case identifiers, reference text or r
 			const link = document.querySelector<HTMLAnchorElement>(".initial-view a");
 			if (!link) throw new Error("Missing initial link");
 			link.href = "tel:private-replacement-phone";
+			const label = document.querySelector<HTMLLabelElement>(
+				".initial-view label",
+			);
+			const choice = label?.querySelector("input");
+			const option = document.querySelector<HTMLOptionElement>(
+				".initial-view option",
+			);
+			if (!label || !choice || !option)
+				throw new Error("Missing initial choices");
+			label.htmlFor = "private-new-choice";
+			choice.id = label.htmlFor;
+			choice.setAttribute("aria-describedby", "private-new-description");
+			option.value = "private-new-option";
 		});
+		await page.getByRole("checkbox").check();
 		await page.locator("code").click();
 		const recording = await page.evaluate(() => window.sentryReplay.read());
 		expect(recording).toContain("initial-view");
