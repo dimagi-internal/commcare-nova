@@ -1543,7 +1543,9 @@ export function ChatContainer({
 				const current = sessionStoreRef.current?.getState();
 				return (
 					!controller.signal.aborted &&
-					activeChatRef.current === chat &&
+					// An automatic refresh may replace this Chat without changing
+					// the conversation the user is navigating away from.
+					activeChatRef.current?.id === chat.id &&
 					selection === threadSelectionRef.current &&
 					currentRead() &&
 					current?.accessPhase === "authorized" &&
