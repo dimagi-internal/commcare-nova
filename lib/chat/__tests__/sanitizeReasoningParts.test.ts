@@ -310,6 +310,46 @@ it.each([
 	},
 );
 
+it.each([OLD_MODEL, undefined])(
+	"turns the answer into dialogue after the only reasoning drops on a %s model crossing",
+	async (model) => {
+		const messages = [
+			assistant(
+				"a1",
+				[
+					{ type: "step-start" },
+					reasoning("failed"),
+					{
+						type: "tool-toolSearch",
+						state: "output-error",
+						toolCallId: "search",
+						providerExecuted: true,
+						input: undefined,
+						errorText: "Interrupted",
+					},
+					{ type: "step-start" },
+					askQuestions(true),
+				],
+				{ model },
+			),
+		];
+		const tools = { askQuestions: askQuestionsTool };
+		const converted = await sanitizeHistoricalToolParts(messages, tools);
+		const repaired = sanitizeHistoricalReasoningParts(converted, MODEL);
+		expect(await convertToModelMessages(repaired, { tools })).toMatchObject([
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "text",
+						text: expect.stringContaining("Track referrals?\n→ Yes"),
+					},
+				],
+			},
+		]);
+	},
+);
+
 describe("reasoning repair after native retired-tool conversion", () => {
 	it.each([MODEL, OLD_MODEL])(
 		"keeps wire pairs only for compatible %s history",

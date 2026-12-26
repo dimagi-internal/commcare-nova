@@ -76,6 +76,13 @@ function isToolPart(part: Part): boolean {
 	return part.type.startsWith("tool-") || part.type === "dynamic-tool";
 }
 
+function isQuestion(part: Part): boolean {
+	return (
+		part.type === "tool-askQuestions" ||
+		(part.type === "dynamic-tool" && part.toolName === "askQuestions")
+	);
+}
+
 /** Render an answered `askQuestions` part as plain dialogue text — the same
  * projection the threads migration applies to pre-thread question rounds, so
  * the SA reads a consistent shape for any round that can't replay as wire
@@ -113,12 +120,18 @@ export function sanitizeHistoricalReasoningParts<M extends UIMessage>(
 
 	for (let i = 0; i < messages.length; i++) {
 		const m = messages[i];
-		if (m.role !== "assistant" || !m.parts.some(isReasoningPart)) {
+		const isContinuationTail = i === lastIndex;
+		// A preceding repair may have removed the only reasoning item.
+		// A question round still needs the model compatibility check.
+		if (
+			m.role !== "assistant" ||
+			(!m.parts.some(isReasoningPart) &&
+				!(isContinuationTail && m.parts.some(isQuestion)))
+		) {
 			out.push(m);
 			continue;
 		}
 
-		const isContinuationTail = i === lastIndex;
 		if (isContinuationTail && m.parts.some(isToolPart)) {
 			const producedBy = (m.metadata as { model?: unknown } | undefined)?.model;
 			if (producedBy === turnModel) {
@@ -132,10 +145,7 @@ export function sanitizeHistoricalReasoningParts<M extends UIMessage>(
 			const parts: Part[] = [];
 			for (const p of m.parts) {
 				if (isReasoningPart(p)) continue;
-				if (
-					p.type === "tool-askQuestions" ||
-					(p.type === "dynamic-tool" && p.toolName === "askQuestions")
-				) {
+				if (isQuestion(p)) {
 					const text = askQuestionsPartToText(p);
 					if (text.length > 0)
 						parts.push({ type: "text", text } as unknown as Part);
