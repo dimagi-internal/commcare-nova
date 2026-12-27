@@ -12,9 +12,11 @@ import { modelFailureDiagnostics } from "../modelStepError";
 import { streamObjectWith } from "../subGeneration";
 import { shouldRetryTurn } from "../turnRetry";
 import {
+	endFailedResponse,
 	respondWithObject,
 	withAcceptedStreamFailure,
 	withResponsesPeer,
+	writePartial,
 } from "./responsesPeer";
 
 // The SDK and provider run unchanged. Socket ownership, final results and
@@ -352,19 +354,6 @@ it("serializes images and native PDF input through the real adapter", async () =
 	}
 });
 
-function writePartial(response: ServerResponse) {
-	response.writeHead(200, { "content-type": "text/event-stream" });
-	response.write(
-		'data: {"type":"response.created","response":{"id":"resp_partial","created_at":1,"model":"gpt-5"}}\n\n',
-	);
-	response.write(
-		'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_partial"}}\n\n',
-	);
-	response.write(
-		'data: {"type":"response.output_text.delta","item_id":"msg_partial","delta":"{\\"ans"}\n\n',
-	);
-}
-
 it("finishes an enabled local diagnostic write before returning malformed output", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "nova-structured-diagnostic-"));
 	const previous = process.env.NOVA_DEBUG_STRUCTURED_OUTPUT_DIR;
@@ -446,6 +435,81 @@ it("meters a replaced stream, an opening failure and the completed extraction on
 		result.usage,
 	]);
 });
+
+it.each([
+	["opening", { input_tokens: 10, output_tokens: -3 }],
+	["accepted", { input_tokens: 0, output_tokens: 0, total_tokens: 1000 }],
+	[
+		"accepted",
+		{
+			input_tokens: 10,
+			output_tokens: 2,
+			input_tokens_details: { cached_tokens: 11 },
+		},
+	],
+	[
+		"partial",
+		{
+			input_tokens: 10,
+			output_tokens: 2,
+			output_tokens_details: { reasoning_tokens: 3 },
+		},
+	],
+	["accepted", null],
+] as const)(
+	"distinguishes missing and invalid usage on a failed %s request (%o)",
+	async (phase, usage) => {
+		const record = vi.fn();
+		const retry = vi.fn((response: ServerResponse) => {
+			respondWithObject(response, '{"answer":"yes","note":null}');
+		});
+		const fail = (response: ServerResponse) =>
+			endFailedResponse(response, "server_error", usage);
+		let opened = false;
+		const result =
+			phase === "accepted"
+				? withAcceptedStreamFailure(
+						MODEL,
+						retry,
+						(model) => runStructuredWith(model, args, record),
+						fail,
+					)
+				: withResponsesPeer(
+						(request, response) => {
+							request.resume();
+							if (opened) return retry(response);
+							opened = true;
+							if (phase === "partial") writePartial(response);
+							else
+								response.writeHead(200, {
+									"content-type": "text/event-stream",
+									"retry-after-ms": "0",
+								});
+							fail(response);
+						},
+						(provider) => runStructuredWith(provider(MODEL), args, record),
+					);
+		if (usage === null) {
+			const completed = await result;
+			expect(retry).toHaveBeenCalledTimes(1);
+			expect(completed.object).toEqual({ answer: "yes" });
+			expect(record).toHaveBeenCalledExactlyOnceWith(completed.usage);
+			return;
+		}
+		const failure = await result.then(
+			() => {
+				throw new Error("Invalid usage allowed a successful result");
+			},
+			(error: unknown) => error,
+		);
+		expect(failure).toMatchObject({
+			message: expect.stringContaining("couldn't verify"),
+		});
+		expect(shouldRetryTurn(classifyError(failure), 0)).toBe(false);
+		expect(retry).not.toHaveBeenCalled();
+		expect(record).not.toHaveBeenCalled();
+	},
+);
 
 it("joins the interrupted receipt write on abort before another request can start", async () => {
 	const controller = new AbortController();

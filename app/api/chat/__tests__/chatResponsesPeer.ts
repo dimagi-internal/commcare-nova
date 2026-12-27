@@ -239,7 +239,11 @@ export class ModelResponse {
 		this.socket?.end();
 	}
 
-	finish(options?: { omitUsage?: boolean; outputTokens?: number }): void {
+	finish(options?: {
+		omitUsage?: boolean;
+		outputTokens?: number;
+		totalTokens?: number;
+	}): void {
 		if (this.ended) return;
 		this.endText();
 		this.event({
@@ -250,6 +254,7 @@ export class ModelResponse {
 					: {
 							...usage,
 							output_tokens: options?.outputTokens ?? usage.output_tokens,
+							total_tokens: options?.totalTokens,
 						},
 				incomplete_details: null,
 			},
@@ -258,14 +263,18 @@ export class ModelResponse {
 		this.socket?.end();
 	}
 
-	fail(message: string, code = "invalid_request_error"): void {
+	fail(
+		message: string,
+		code = "invalid_request_error",
+		outputTokens = usage.output_tokens,
+	): void {
 		if (this.ended) return;
 		this.endText();
 		this.event({
 			type: "response.failed",
 			sequence_number: 1,
 			response: {
-				usage,
+				usage: { ...usage, output_tokens: outputTokens },
 				error: { code, message },
 			},
 		});

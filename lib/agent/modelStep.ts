@@ -12,8 +12,8 @@ import {
 } from "ai";
 import { projectModelHistoryFromNewestCompaction } from "@/lib/chat/compaction";
 import { type ReasoningEffort, reasoningProviderOptions } from "@/lib/models";
-import { modelAttemptUsage } from "./modelAttemptUsage";
-import { AgentModelStepError } from "./modelStepError";
+import { InvalidModelUsageError, modelAttemptUsage } from "./modelAttemptUsage";
+import { AgentModelStepError, modelFailureCause } from "./modelStepError";
 
 export interface AgentModelStep {
 	readonly toolCalls: readonly {
@@ -101,6 +101,10 @@ export function productionModelStep(
 		const settled = Promise.allSettled(pending);
 		async function failure(cause: unknown) {
 			const values = await settled;
+			// The peer can recover an unavailable closing summary with another
+			// request. A failed accounting check must stop that fallback.
+			const reason = modelFailureCause(cause);
+			if (reason instanceof InvalidModelUsageError) return reason;
 			return new AgentModelStepError(
 				cause,
 				attempts.takeFailure() ??

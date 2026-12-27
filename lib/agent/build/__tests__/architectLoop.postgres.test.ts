@@ -5,7 +5,11 @@ import {
 	type ProviderRequest,
 	respondWithParts,
 } from "@/lib/agent/__tests__/responsesParts";
-import { withResponsesPeer } from "@/lib/agent/__tests__/responsesPeer";
+import {
+	endFailedResponse,
+	withResponsesPeer,
+	writePartial,
+} from "@/lib/agent/__tests__/responsesPeer";
 import { productionModelStep } from "@/lib/agent/modelStep";
 import { readAppPlan, writeAppPlan } from "@/lib/agent/planning/store";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
@@ -710,7 +714,7 @@ it.each(["unchanged", "model", "prompt", "tools"] as const)(
 	},
 );
 
-it.each(["summary", "ignored-tools", "provider-error"])(
+it.each(["summary", "ignored-tools", "provider-error", "invalid-usage"])(
 	"closes a bounded peer as unfinished through the real provider adapter (%s)",
 	async (closing) => {
 		const ignoreClosing = closing !== "summary";
@@ -732,6 +736,15 @@ it.each(["summary", "ignored-tools", "provider-error"])(
 						requests.push(input);
 						if (requests.length > 10)
 							throw new Error("The durable review allowance was exceeded");
+						if (input.tool_choice === "none" && closing === "invalid-usage") {
+							writePartial(response);
+							endFailedResponse(response, "server_error", {
+								input_tokens: 10,
+								output_tokens: 2,
+								output_tokens_details: { reasoning_tokens: 3 },
+							});
+							return;
+						}
 						if (input.tool_choice === "none" && closing === "provider-error") {
 							response
 								.writeHead(503, { "content-type": "application/json" })
@@ -803,6 +816,12 @@ it.each(["summary", "ignored-tools", "provider-error"])(
 						return { kind: "complete" };
 					},
 				};
+				if (closing === "invalid-usage") {
+					await expect(runArchitectLoop(args)).rejects.toThrow(
+						"couldn't verify",
+					);
+					return;
+				}
 				const result = await runArchitectLoop(args);
 				expect(result).toMatchObject({
 					kind: "unfinished",
@@ -825,9 +844,13 @@ it.each(["summary", "ignored-tools", "provider-error"])(
 		expect(failures).toEqual([]);
 		expect(finished).toBe(0);
 		expect(dispatched).toHaveLength(8);
-		expect(requests).toHaveLength(ignoreClosing ? 10 : 9);
+		expect(requests).toHaveLength(
+			ignoreClosing && closing !== "invalid-usage" ? 10 : 9,
+		);
 		expect(accounted.size).toBe(
-			closing === "provider-error" ? 8 : requests.length,
+			closing === "provider-error" || closing === "invalid-usage"
+				? 8
+				: requests.length,
 		);
 		for (const request of requests) {
 			expect(request.store).toBe(false);

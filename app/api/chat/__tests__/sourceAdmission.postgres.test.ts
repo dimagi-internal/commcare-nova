@@ -819,6 +819,7 @@ it.each([
 	{ outputTokens: -3 },
 	{ outputTokens: 0.5 },
 	{ outputTokens: 0 },
+	{ totalTokens: 40 },
 ])(
 	"keeps an extract unpublished without a valid receipt (%o)",
 	async (receipt) => {

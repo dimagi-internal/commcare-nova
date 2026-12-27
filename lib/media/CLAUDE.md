@@ -196,7 +196,8 @@ when unshared.
 
 Document preview and status reads require Project view. Extraction requires
 Project edit. The standalone route accrues reported usage against the requesting
-editor's admission month before publishing the result. Embedded preparation
+editor's admission month before publishing the result. A malformed usage
+report on a failed attempt blocks a retry and publication. Embedded preparation
 uses its chat run's meter.
 
 The locked row's `(version, model, extractedAt)` identifies an extraction.

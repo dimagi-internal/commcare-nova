@@ -422,7 +422,7 @@ function waitingEditRequest(): Request {
 
 /** Emit a schema-valid client-side tool through the real provider parser. */
 function configurePausedAgent(
-	ending: "complete" | "failed" = "complete",
+	ending: "complete" | "failed" | "invalid-usage" = "complete",
 ): void {
 	const response = peer.response();
 	response.tool(
@@ -441,8 +441,12 @@ function configurePausedAgent(
 		},
 		{ callId: "pause-question" },
 	);
-	if (ending === "failed")
-		response.fail("The server had an error.", "server_error");
+	if (ending !== "complete")
+		response.fail(
+			"The server had an error.",
+			"server_error",
+			ending === "invalid-usage" ? -1 : undefined,
+		);
 	else response.finish();
 }
 
@@ -2142,6 +2146,18 @@ describe("barrier persistence", () => {
 		]);
 	});
 
+	it("does not start another model step when tool validation finishes before invalid usage", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.tool("askQuestions", {}, { callId: "invalid-question" });
+		first.fail("The server had an error.", "server_error", -1);
+		// Reject any unexpected follow-up immediately instead of waiting for a script.
+		peer.close();
+		const response = await post(editTurnRequest());
+		await expectNoResumablePause(response, "internal");
+		expect(peer.requests).toHaveLength(1);
+	});
+
 	it("reports a terminal interruption without promising a retry or leaving a tool pending", async () => {
 		await seedFeedEditApp();
 		const first = peer.response();
@@ -2179,35 +2195,40 @@ describe("barrier persistence", () => {
 		]);
 	});
 
-	it("retires a complete question when its provider step fails before it can pause", async () => {
-		await seedFeedEditApp();
-		configurePausedAgent("failed");
-		const response = await post(editTurnRequest());
-		const streamId = response.headers.get("x-workflow-run-id");
-		if (!streamId) throw new Error("no stream id");
-		await expectNoResumablePause(response, "api_server");
-		const chunks = (await chunkRows(streamId)).flatMap(
-			(row) => row.chunks as UIMessageChunk[],
-		);
-		expect(
-			chunks.filter(
-				(chunk) =>
-					chunk.type === "tool-output-error" || chunk.type === "finish-step",
-			),
-		).toMatchObject([
-			{ type: "tool-output-error", toolCallId: "pause-question" },
-			{ type: "finish-step" },
-		]);
-		const row = await threadRow(THREAD);
-		expect(row.messages.at(-1)?.parts).toMatchObject([
-			{ type: "step-start" },
-			{
-				type: "tool-askQuestions",
-				toolCallId: "pause-question",
-				state: "output-error",
-			},
-		]);
-	});
+	for (const [ending, failure] of [
+		["failed", "api_server"],
+		["invalid-usage", "internal"],
+	] as const) {
+		it(`retires a complete question when its provider step fails before it can pause (${ending})`, async () => {
+			await seedFeedEditApp();
+			configurePausedAgent(ending);
+			const response = await post(editTurnRequest());
+			const streamId = response.headers.get("x-workflow-run-id");
+			if (!streamId) throw new Error("no stream id");
+			await expectNoResumablePause(response, failure);
+			const chunks = (await chunkRows(streamId)).flatMap(
+				(row) => row.chunks as UIMessageChunk[],
+			);
+			expect(
+				chunks.filter(
+					(chunk) =>
+						chunk.type === "tool-output-error" || chunk.type === "finish-step",
+				),
+			).toMatchObject([
+				{ type: "tool-output-error", toolCallId: "pause-question" },
+				{ type: "finish-step" },
+			]);
+			const row = await threadRow(THREAD);
+			expect(row.messages.at(-1)?.parts).toMatchObject([
+				{ type: "step-start" },
+				{
+					type: "tool-askQuestions",
+					toolCallId: "pause-question",
+					state: "output-error",
+				},
+			]);
+		});
+	}
 
 	it("claws a failed turn back keeping its partial for display, with the marker cleared and the id tombstoned", async () => {
 		await seedFeedEditApp();

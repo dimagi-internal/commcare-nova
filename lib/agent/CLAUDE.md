@@ -285,6 +285,9 @@ classification and diagnostics. Keep provider payloads out of conversation
 events and inspect request IDs only on HTTP errors. `modelAttemptUsage` observes
 decoded OpenAI failure events and keeps only numerical usage. A superseded
 attempt contributes its reported cost without advancing the step counter.
+An absent failure receipt allows a retry. Invalid counts or contradictory
+totals on a terminal receipt stop the attempt before another request can start, including
+a peer's closing fallback. A live chat still closes the interrupted parts.
 The last attempt owns the result and its usage, including on a durable step.
 
 Stable instructions and definitions precede changing app state. Ordinary edit

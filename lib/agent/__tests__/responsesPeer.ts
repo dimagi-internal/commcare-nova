@@ -144,22 +144,36 @@ export function beginAcceptedResponse(response: ServerResponse): void {
 	);
 }
 
+export function writePartial(response: ServerResponse) {
+	response.writeHead(200, { "content-type": "text/event-stream" });
+	response.write(
+		'data: {"type":"response.created","response":{"id":"resp_partial","created_at":1,"model":"gpt-5"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_partial"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.output_text.delta","item_id":"msg_partial","delta":"{\\"ans"}\n\n',
+	);
+}
+
 export function endFailedResponse(
 	response: ServerResponse,
 	code = "server_is_overloaded",
+	usage: object | null = {
+		input_tokens: 8,
+		output_tokens: 2,
+		input_tokens_details: { cached_tokens: 3, cache_write_tokens: 1 },
+		output_tokens_details: { reasoning_tokens: 1 },
+		unrecognized: "private-provider-data",
+	},
 ): void {
 	const event = {
 		type: "response.failed",
 		sequence_number: 2,
 		response: {
 			error: { code, message: "Please try again." },
-			usage: {
-				input_tokens: 8,
-				output_tokens: 2,
-				input_tokens_details: { cached_tokens: 3, cache_write_tokens: 1 },
-				output_tokens_details: { reasoning_tokens: 1 },
-				unrecognized: "private-provider-data",
-			},
+			usage,
 		},
 	};
 	response.end(`data: ${JSON.stringify(event)}\n\n`);
@@ -172,6 +186,7 @@ export function withAcceptedStreamFailure<T>(
 	modelId: string,
 	onRetry: (response: ServerResponse) => void,
 	run: (model: LanguageModel) => Promise<T>,
+	failFirst: (response: ServerResponse) => void = endFailedResponse,
 ): Promise<T> {
 	let first: ServerResponse | undefined;
 	return withResponsesPeer(
@@ -189,7 +204,7 @@ export function withAcceptedStreamFailure<T>(
 						specificationVersion: "v4",
 						async wrapStream({ doStream }) {
 							const result = await doStream();
-							if (first && !first.writableEnded) endFailedResponse(first);
+							if (first && !first.writableEnded) failFirst(first);
 							return result;
 						},
 					},
