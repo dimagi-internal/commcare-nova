@@ -205,7 +205,9 @@ New chat keeps its draft until History lists it or an assistant replies.
 Staged files keep a single
 extraction observer across drafts. Removing a chip affects that draft.
 All Library pickers in the builder report file preparation and confirmed deletions
-to the current Project's composer. Before the first prompt the site's account
+to the current Project's composer. A file picked while the Library result
+arrives takes the updated draft status even before the next render.
+Before the first prompt the site's account
 menu reaches only the new builder for that shell's active Project.
 An answer already naming a file holds it until the round is sent or the
 conversation is left. Opening History or temporarily covering the card

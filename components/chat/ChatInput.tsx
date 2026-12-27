@@ -332,10 +332,21 @@ function ChatInputComposer({
 	// Library and deduplicated uploads can both observe another tab's
 	// successful retry or its in-progress read. Never restart our own retry.
 	const observedRows = useRef(new WeakSet<MediaAssetView>());
+	// The Library can publish a row and the user can choose it before
+	// React commits the next render. Inactive drafts have already taken
+	// the new result, but the map rendered by the chips still has the old one.
+	const currentFile = (id: string) => {
+		if (previousScopeEpochRef.current !== scopeEpoch) return;
+		const visible = visiblePicked.find((file) => file.id === id);
+		if (visible) return visible;
+		for (const draft of drafts.current.values()) {
+			const saved = draft.picked.find((file) => file.id === id);
+			if (saved) return saved;
+		}
+		return pendingFiles.current.find((file) => file.id === id);
+	};
 	const observeFile = (asset: MediaAssetView) => {
-		const previous =
-			staged.get(asset.id) ??
-			pendingFiles.current.find((item) => item.id === asset.id);
+		const previous = currentFile(asset.id);
 		if (!previous || !asset.extract || asset.extract.localFailure)
 			return previous ?? asset;
 		// A selection or another page can report the same cached row after

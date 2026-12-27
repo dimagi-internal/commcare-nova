@@ -135,9 +135,11 @@ async function offerFollowUpNotes(
 	page: Page,
 	status: "ready" | "failed" | "extracting" = "ready",
 	version = EXTRACTOR_VERSION,
+	release?: Promise<void>,
 ) {
-	await page.route("**/api/media/library?**", async (route) =>
-		route.fulfill({
+	await page.route("**/api/media/library?**", async (route) => {
+		if (release !== undefined) await release;
+		await route.fulfill({
 			json: {
 				assets: [
 					{
@@ -162,8 +164,8 @@ async function offerFollowUpNotes(
 				],
 				nextCursor: null,
 			},
-		}),
-	);
+		});
+	});
 }
 async function chooseFollowUpNotes(page: Page) {
 	await page.getByRole("button", { name: "Attach a file" }).click();
@@ -174,6 +176,47 @@ async function chooseFollowUpNotes(page: Page) {
 			exact: true,
 		})
 		.click();
+}
+
+/** Select the row on the first turn it exists. Waiting for the next paint
+ * would let a queued composer update hide a stale selection. */
+async function chooseArrivingNotes(
+	page: Page,
+	status: "ready" | "failed" | "extracting",
+	version = EXTRACTOR_VERSION,
+) {
+	const gate = Promise.withResolvers<void>();
+	await offerFollowUpNotes(page, status, version, gate.promise);
+	const dialog = page.getByRole("dialog", { name: "Attach media" });
+	try {
+		await page.getByRole("button", { name: "Attach a file" }).click();
+		await dialog.getByRole("tab", { name: "Library", exact: true }).click();
+		const name = "Choose Follow-up notes, file Follow-up notes.txt";
+		await expect(dialog.getByRole("button", { name, exact: true })).toHaveCount(
+			0,
+		);
+		const watcher = await dialog.evaluateHandle((root, label) => {
+			const observer = new MutationObserver(() => {
+				const row = root.querySelector<HTMLButtonElement>(
+					`button[aria-label="${label}"]`,
+				);
+				if (!row) return;
+				observer.disconnect();
+				row.click();
+			});
+			observer.observe(root, { childList: true, subtree: true });
+			return observer;
+		}, name);
+		try {
+			gate.resolve();
+			await expect(dialog).toBeHidden();
+		} finally {
+			await watcher.evaluate((observer) => observer.disconnect());
+			await watcher.dispose();
+		}
+	} finally {
+		gate.resolve();
+	}
 }
 
 async function deleteStagedNotes(
@@ -5962,9 +6005,8 @@ test.describe("authenticated builder", () => {
 			const send = page.getByRole("button", { name: "Send", exact: true });
 			await expect(send).toBeEnabled();
 			await page.getByRole("button", { name: "New chat", exact: true }).click();
-			await offerFollowUpNotes(page, "failed", version);
 			await composer.fill("Check this document.");
-			await chooseFollowUpNotes(page);
+			await chooseArrivingNotes(page, "failed", version);
 			const retry = page.getByRole("button", {
 				name: "Nova couldn't read Follow-up notes.txt. Try again",
 				exact: true,
@@ -6181,8 +6223,7 @@ test.describe("authenticated builder", () => {
 					});
 				},
 			);
-			await offerFollowUpNotes(page, status);
-			await chooseFollowUpNotes(page);
+			await chooseArrivingNotes(page, status);
 			await composer.fill("Review the same file.");
 			const send = page.getByRole("button", { name: "Send", exact: true });
 			await expect(send).toBeEnabled({ timeout: 12_000 });
