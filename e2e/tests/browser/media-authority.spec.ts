@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Page, Request } from "@playwright/test";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
 import { componentPeer } from "../../lib/componentPeer";
 import { expect, test } from "../../lib/fixtures";
@@ -273,6 +273,121 @@ for (const startsLocked of [false, true]) {
 		}
 	});
 }
+
+/** Stretch the native exit so a second visit or a response can interrupt it.
+ * No wait for the transition: each test closes its own page. */
+async function closeDuringExit(page: Page) {
+	await page.addStyleTag({
+		content:
+			'[data-slot="dialog-content"][data-ending-style] { transition-duration: 60s !important; }',
+	});
+	await page
+		.getByRole("dialog", { name: "Attach media" })
+		.getByRole("button", { name: "Close", exact: true })
+		.click();
+	await expect(
+		page.locator('[data-slot="dialog-content"][data-ending-style]'),
+	).toHaveCount(1);
+}
+
+test("reopening during exit starts a fresh Library visit", async ({ page }) => {
+	const close = await mediaPeer(page);
+	const routes = removableRoutes(page);
+	const response = Promise.withResolvers<void>();
+	let loads = 0;
+	try {
+		await routes.route("**/api/media/library?*", async (route) => {
+			const first = ++loads === 1;
+			if (!first) await response.promise;
+			await route.fulfill({
+				json: {
+					assets: [
+						{ ...asset, originalFilename: first ? "first.png" : "latest.png" },
+					],
+					nextCursor: null,
+				},
+			});
+		});
+		const trigger = page.getByRole("button", {
+			name: "Attach a file",
+			exact: true,
+		});
+		const picker = page.getByRole("dialog", { name: "Attach media" });
+		const library = picker.getByRole("tab", { name: "Library", exact: true });
+		const first = picker.getByRole("button", { name: "Choose first.png" });
+		await trigger.click();
+		await library.click();
+		await expect(first).toBeVisible();
+		await closeDuringExit(page);
+		await trigger.press("Enter");
+		await expect(
+			picker.getByRole("tab", { name: "Upload", exact: true }),
+		).toHaveAttribute("aria-selected", "true");
+		await library.click();
+		await expect(picker.getByText("Loading files")).toBeVisible();
+		await expect(first).toHaveCount(0);
+		response.resolve();
+		await expect(
+			picker.getByRole("button", { name: "Choose latest.png" }),
+		).toBeVisible();
+		expect(loads).toBe(2);
+	} finally {
+		response.resolve();
+		await routes.removeAll();
+		await close();
+	}
+});
+
+test("closing the chat picker retires an inline upload before its response", async ({
+	page,
+}) => {
+	const close = await mediaPeer(page);
+	const routes = removableRoutes(page);
+	const response = Promise.withResolvers<void>();
+	let upload: Request | undefined;
+	let aborted = false;
+	const failed = (request: Request) => {
+		if (request === upload) aborted = true;
+	};
+	page.on("requestfailed", failed);
+	try {
+		await routes.route("**/api/media/upload", async (route) => {
+			upload = route.request();
+			await response.promise;
+			await route.fulfill({
+				json: { assetId: asset.id, deduplicated: true, asset },
+			});
+		});
+		await page
+			.getByRole("button", { name: "Attach a file", exact: true })
+			.click();
+		await page
+			.getByRole("dialog", { name: "Attach media" })
+			.locator('input[type="file"]')
+			.setInputFiles({
+				name: asset.originalFilename,
+				mimeType: asset.mimeType,
+				buffer: imageBytes,
+			});
+		await expect.poll(() => upload !== undefined).toBe(true);
+		await closeDuringExit(page);
+		await expect(
+			page.locator(
+				'[data-slot="dialog-content"][data-ending-style] input[type=file]',
+			),
+		).toBeDisabled();
+		response.resolve();
+		await expect.poll(() => aborted).toBe(true);
+		await expect(
+			page.getByRole("button", { name: "Remove workflow.png" }),
+		).toHaveCount(0);
+	} finally {
+		response.resolve();
+		page.off("requestfailed", failed);
+		await routes.removeAll();
+		await close();
+	}
+});
 
 test("Project access changes retire an upload and reject its late completion", async ({
 	page,

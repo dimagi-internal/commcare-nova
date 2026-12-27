@@ -1031,6 +1031,16 @@ returning a result. `useMedia` binds these state models to React and stops them
 synchronously on a Project reset. Tests drive the real client through fetch;
 Chromium checks native upload progress and cancellation against a local server.
 
+Base UI can keep the media picker mounted between visits if it reopens during
+exit. Closing retires the Library request and any inline upload immediately.
+Each visit opens with fresh controls and reads page one before offering files.
+An upload passed to an app slot belongs to the slot, which keeps its progress
+and cancel action after the picker closes.
+The picker shell owns a confirmed deletion, which can still remove a file
+from saved drafts if History closes the popup before the response. A new
+visit waits for that result before requesting the Library. Losing Project
+authority retires the request.
+
 `ProjectMediaResource` captures each mounted native element, retires it on a
 Project reset and on unmount, and renews that capture when its keyed source
 changes. A retained Activity can reveal the same element again. Restore its

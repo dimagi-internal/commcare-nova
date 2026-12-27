@@ -219,11 +219,7 @@ async function chooseArrivingNotes(
 	}
 }
 
-async function deleteStagedNotes(
-	page: Page,
-	account: boolean,
-	expected: "draft" | "answer" | "sent" = "draft",
-) {
+async function openNotesDeletion(page: Page, account: boolean) {
 	if (account) {
 		await page.getByRole("button", { name: "Account menu" }).click();
 		await page.getByRole("button", { name: "Files", exact: true }).click();
@@ -243,7 +239,15 @@ async function deleteStagedNotes(
 			exact: true,
 		})
 		.click();
-	const dialog = page.getByRole("alertdialog");
+	return page.getByRole("alertdialog");
+}
+
+async function deleteStagedNotes(
+	page: Page,
+	account: boolean,
+	expected: "draft" | "answer" | "sent" = "draft",
+) {
+	const dialog = await openNotesDeletion(page, account);
 	if (expected === "answer") {
 		await expect(
 			page.getByText("File attached to an answer", { exact: true }),
@@ -6336,6 +6340,70 @@ test.describe("authenticated builder", () => {
 			await start.click();
 			await expect(composer).toHaveValue("");
 		});
+
+	test("a confirmed deletion updates the saved draft after History closes the picker", {
+		tag: "@seed:threads",
+	}, async ({ scenario, page }) => {
+		const seed = seedFor(scenario, "threads");
+		await offerFollowUpNotes(page);
+		await openBuilder(page, `/build/${seed.threadsAppId}`);
+		await expect(page.getByText(seed.threadAssistantText)).toBeVisible();
+		const composer = page.getByPlaceholder("What would you like to change?");
+		const chip = page.getByRole("button", {
+			name: "Remove Follow-up notes.txt",
+			exact: true,
+		});
+		await composer.fill("Read the attached notes.");
+		await chooseFollowUpNotes(page);
+		await expect(chip).toBeVisible();
+		const routes = removableRoutes(page);
+		const history = Promise.withResolvers<void>();
+		const deletion = Promise.withResolvers<void>();
+		let switching = false;
+		let deleting = false;
+		try {
+			await routes.route(
+				`**/api/apps/${seed.threadsAppId}/threads/${seed.olderThreadId}`,
+				async (route) => {
+					switching = true;
+					await history.promise;
+					await route.continue();
+				},
+			);
+			await routes.route(`**/api/media/${followUpNotesId}`, async (route) => {
+				if (route.request().method() !== "DELETE") return route.fallback();
+				deleting = true;
+				await deletion.promise;
+				await route.fulfill({ status: 204 });
+			});
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.olderThreadUserText) })
+				.click();
+			await expect.poll(() => switching).toBe(true);
+			const dialog = await openNotesDeletion(page, false);
+			await expect(dialog.getByText(/attached to a draft/)).toBeVisible();
+			await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+			await expect.poll(() => deleting).toBe(true);
+			history.resolve();
+			await expect(page.getByText(seed.olderThreadAssistantText)).toBeVisible();
+			await expect(page.locator('[data-slot="dialog-content"]')).toHaveCount(0);
+			deletion.resolve();
+			await expect(
+				page.getByText("File deleted", { exact: true }),
+			).toBeVisible();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.threadUserText) })
+				.click();
+			await expect(composer).toHaveValue("Read the attached notes.");
+			await expect(chip).toHaveCount(0);
+		} finally {
+			history.resolve();
+			deletion.resolve();
+			await routes.removeAll();
+		}
+	});
 
 	test("a saved answer needs a deliberate send after the pause is reloaded", {
 		tag: "@seed:scroll",
