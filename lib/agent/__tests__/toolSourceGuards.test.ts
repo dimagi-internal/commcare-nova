@@ -27,7 +27,7 @@ import {
 	isStringLiteral,
 	type Node,
 	SyntaxKind,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 import { describe, expect, it } from "vitest";
 import {
 	readTypeScriptSources,

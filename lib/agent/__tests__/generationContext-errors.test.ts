@@ -1,6 +1,8 @@
+import { APICallError, RetryError } from "ai";
 import { describe, expect, it } from "vitest";
 import { log } from "@/lib/logger";
 import { classifyError } from "../errorClassifier";
+import { shouldRetryTurn } from "../turnRetry";
 import { makeTestContext } from "./fixtures";
 
 describe("generation error evidence", () => {
@@ -26,6 +28,43 @@ describe("generation error evidence", () => {
 			original.message,
 		);
 	});
+	it("keeps a quota refusal terminal and excludes provider payloads and malformed request IDs from diagnostics", () => {
+		const { ctx, writer } = makeTestContext();
+		const failure = new RetryError({
+			message: "Request failed after retry",
+			reason: "maxRetriesExceeded",
+			errors: [
+				new Error("Earlier attempt"),
+				new APICallError({
+					url: "https://api.openai.com/v1/responses",
+					message: "Request declined",
+					statusCode: 429,
+					requestBodyValues: { prompt: "private request" },
+					responseBody:
+						'{"error":{"code":"insufficient_quota","message":"private response"}}',
+					responseHeaders: { "x-request-id": "private value with spaces" },
+				}),
+			],
+		});
+		const classified = classifyError(failure);
+		expect(shouldRetryTurn(classified, 0)).toBe(false);
+		ctx.emitError(classified, "route:stream", { originalError: failure });
+		expect(log.warn).toHaveBeenCalledWith(
+			expect.stringContaining("api_rate_limit"),
+			{
+				appId: "test-app",
+				runId: "run-1",
+				raw: "Request declined",
+				providerStatus: 429,
+				context: "route:stream",
+				recoverable: false,
+			},
+		);
+		const wire = JSON.stringify(writer.write.mock.calls);
+		expect(wire).toContain("api_rate_limit");
+		expect(wire).not.toMatch(/private|Request declined|providerRetryable/);
+	});
+
 	it("retains a failed event writer's exception", () => {
 		const { ctx, writer } = makeTestContext();
 		const failure = new Error("writer failed");

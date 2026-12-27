@@ -138,10 +138,7 @@ import type { EditorSearchInputDecl } from "./searchInputPresentation";
  *     must not offer them.
  */
 export type CaseDataScope =
-	| "per-case"
-	| "selected-case"
-	| "global"
-	| "table-row";
+	"per-case" | "selected-case" | "global" | "table-row";
 
 /** One shared disabled-choice reason for every case-data-dependent
  *  pick in a global slot: sources, verbs, and calculated kinds all
@@ -229,9 +226,7 @@ export interface PredicateEditContext {
 /** The runtime a rule is evaluated by. See
  *  `PredicateEditContext.evaluationTarget`. */
 export type EvaluationTarget =
-	| "on-device"
-	| "case-search"
-	| "on-device-and-case-search";
+	"on-device" | "case-search" | "on-device-and-case-search";
 
 /** Whether case-property / relationship reads are meaningful in this
  *  editor scope. */

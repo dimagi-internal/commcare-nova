@@ -22,12 +22,7 @@ import type { CoreFunctionName } from "./names.generated";
 
 /** JavaRosa runtime types plus 'any' for polymorphic contexts. */
 export type XPathType =
-	| "string"
-	| "number"
-	| "boolean"
-	| "nodeset"
-	| "sequence"
-	| "any";
+	"string" | "number" | "boolean" | "nodeset" | "sequence" | "any";
 
 export interface FunctionSpec {
 	minArgs: number;
@@ -90,11 +85,7 @@ export interface FunctionSpec {
  *  clock, draw a fresh value, wait, or re-read what it depends on. Each
  *  non-pure effect is a `VolatileXPathFuncExpr` in Core. */
 export type FunctionEffect =
-	| "pure"
-	| "clock"
-	| "fresh"
-	| "delay"
-	| "dependency";
+	"pure" | "clock" | "fresh" | "delay" | "dependency";
 
 /** A group for the builder's cards and the docs' function reference. */
 export type FunctionFamily =

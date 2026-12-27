@@ -6,10 +6,7 @@
 // fixes with the browser's own accuracy, which the caller stops.
 
 export type GeolocationFailureReason =
-	| "permission-denied"
-	| "unavailable"
-	| "timeout"
-	| "unsupported";
+	"permission-denied" | "unavailable" | "timeout" | "unsupported";
 
 const TIMEOUT_MS = 10_000;
 

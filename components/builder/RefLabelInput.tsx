@@ -17,13 +17,13 @@
 "use client";
 import type { JSONContent } from "@tiptap/core";
 import { Extension } from "@tiptap/core";
-import Mention from "@tiptap/extension-mention";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
 	useCallback,
 	useEffect,
 	useId,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -48,7 +48,9 @@ import {
 } from "@/lib/references/ReferenceContext";
 import { CommcareRef } from "@/lib/tiptap/commcareRefNode";
 import {
+	captureProseComposition,
 	dismissProseSuggestion,
+	focusProseEditor,
 	proseEditorOwnsFocus,
 	prosePickerIsOpen,
 } from "@/lib/tiptap/proseReferenceEditing";
@@ -56,7 +58,7 @@ import {
 	proseTemplateToTiptapContent,
 	tiptapContentToProseTemplate,
 } from "@/lib/tiptap/proseTemplateCodec";
-import { createRefSuggestion } from "@/lib/tiptap/refSuggestion";
+import { referenceSuggestionExtensions } from "@/lib/tiptap/refSuggestion";
 
 interface RefLabelInputProps {
 	label: string;
@@ -69,7 +71,6 @@ interface RefLabelInputProps {
 	dataFieldId?: string;
 	multiline?: boolean;
 	autoFocus?: boolean;
-	selectAll?: boolean;
 	/** Content rendered right-aligned in the label row (e.g. a toggle). */
 	labelRight?: React.ReactNode;
 	/** The text's prose slot, where a calculated value is parsed, checked and
@@ -124,7 +125,6 @@ export function RefLabelInput({
 	dataFieldId,
 	multiline,
 	autoFocus,
-	selectAll,
 	labelRight,
 	proseSlot,
 	placeholder,
@@ -144,14 +144,12 @@ export function RefLabelInput({
 	onChangeRef.current = onChange;
 	const debounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 	const savedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-	const selectAllTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
 	/* Clean up pending timers on unmount to prevent stale state updates. */
 	useEffect(
 		() => () => {
 			clearTimeout(debounceRef.current);
 			clearTimeout(savedTimerRef.current);
-			clearTimeout(selectAllTimerRef.current);
 		},
 		[],
 	);
@@ -160,15 +158,8 @@ export function RefLabelInput({
 	const currentFormUuid = useCurrentFormUuid();
 	const getFormUuid = useLiveFormUuidGetter();
 
-	const suggestion = useMemo(() => {
-		if (!provider) return undefined;
-		return createRefSuggestion(provider, getFormUuid);
-	}, [provider, getFormUuid]);
-
 	/**
-	 * TipTap extension for commit/cancel keyboard shortcuts. Runs at ProseMirror
-	 * keymap priority, intercepting Enter/Escape before StarterKit's handlers
-	 * (which would otherwise insert a newline before our DOM listener could fire).
+	 * Intercept Enter before StarterKit can insert a newline.
 	 */
 	const keyboardExtension = useMemo(
 		() =>
@@ -210,17 +201,9 @@ export function RefLabelInput({
 			}),
 			CommcareRef,
 			keyboardExtension,
-			...(suggestion
-				? [
-						Mention.configure({
-							HTMLAttributes: { class: "commcare-ref-mention" },
-							suggestion,
-							renderLabel: () => "",
-						}),
-					]
-				: []),
+			...referenceSuggestionExtensions(provider, getFormUuid),
 		],
-		[suggestion, keyboardExtension],
+		[provider, getFormUuid, keyboardExtension],
 	);
 
 	const initialContent = useMemo(
@@ -260,19 +243,6 @@ export function RefLabelInput({
 			editor.commands.setContent(content);
 		}
 	}, [editor, value, focused, provider, currentFormUuid]);
-
-	/* Auto-focus and selectAll on mount. */
-	useEffect(() => {
-		if (!editor) return;
-		if (autoFocus) {
-			editor.commands.focus();
-			if (selectAll) {
-				editor.commands.selectAll();
-			} else {
-				editor.commands.focus("end");
-			}
-		}
-	}, [editor, autoFocus, selectAll]);
 
 	/**
 	 * Commit the current editor content as the new label value. Sets the
@@ -341,18 +311,11 @@ export function RefLabelInput({
 		}
 	}, [editor, provider, onEmpty, currentFormUuid]);
 
-	/* Stable refs so the event listener effect doesn't re-register on every
-     parent render (commit/cancel get new identities when onSave/onEmpty change). */
+	/* Keep the blur listener stable when the parent supplies a new onSave. */
 	const commitRef = useRef(commit);
 	commitRef.current = commit;
-	const cancelRef = useRef(cancel);
-	cancelRef.current = cancel;
 
-	/* Register focus/blur handlers on the editor. Escape is handled here as a
-     capture-phase DOM keydown listener (before StarterKit selects a parent) so we
-     can call stopPropagation: preventing the parent popover dismiss
-     handler from closing the field inspector during an edit cancel. */
-	useEffect(() => {
+	useLayoutEffect(() => {
 		if (!editor) return;
 
 		const handleFocus = () => {
@@ -361,13 +324,6 @@ export function RefLabelInput({
 			committedRef.current = false;
 			savedValueRef.current = valueRef.current;
 			setFocused(true);
-			if (selectAll) {
-				clearTimeout(selectAllTimerRef.current);
-				selectAllTimerRef.current = setTimeout(
-					() => editor.commands.selectAll(),
-					0,
-				);
-			}
 		};
 
 		const handleBlur = ({ event }: { event: FocusEvent }) => {
@@ -383,26 +339,18 @@ export function RefLabelInput({
 			commitRef.current();
 		};
 
-		const handleKeyDown = (e: KeyboardEvent) => {
-			if (e.key === "Escape" && !e.defaultPrevented) {
-				e.preventDefault();
-				e.stopPropagation();
-				if (!dismissProseSuggestion(editor)) cancelRef.current();
-			}
-		};
-
 		editor.on("focus", handleFocus);
 		editor.on("blur", handleBlur);
-
-		const dom = editor.view.dom;
-		dom.addEventListener("keydown", handleKeyDown, true);
 
 		return () => {
 			editor.off("focus", handleFocus);
 			editor.off("blur", handleBlur);
-			dom.removeEventListener("keydown", handleKeyDown, true);
 		};
-	}, [editor, selectAll]);
+	}, [editor]);
+
+	useLayoutEffect(() => {
+		if (editor && autoFocus) focusProseEditor(editor);
+	}, [editor, autoFocus]);
 
 	/* Derive styling classes matching EditableText. */
 	const baseCls =
@@ -458,7 +406,18 @@ export function RefLabelInput({
 							{placeholder}
 						</span>
 					)}
-					<EditorContent editor={editor} />
+					<EditorContent
+						editor={editor}
+						onKeyDownCapture={(event) => {
+							if (!editor || captureProseComposition(editor, event)) return;
+							// Consume Escape before StarterKit selects a parent or
+							// the inspector's popover dismisses the whole editor.
+							if (event.key !== "Escape" || event.defaultPrevented) return;
+							event.preventDefault();
+							event.stopPropagation();
+							if (!dismissProseSuggestion(editor)) cancel();
+						}}
+					/>
 				</div>
 			</ProseSlotScope>
 			{editor && (

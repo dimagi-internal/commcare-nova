@@ -9,11 +9,7 @@ import { type GenerationError, GenerationStage } from "@/lib/session/types";
 import { cn } from "@/lib/utils";
 
 export type ChatActivityState =
-	| "idle"
-	| "progress"
-	| "recovering"
-	| "error"
-	| "complete";
+	"idle" | "progress" | "recovering" | "error" | "complete";
 
 interface ChatActivityStatusProps {
 	state: ChatActivityState;

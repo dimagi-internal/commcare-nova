@@ -955,8 +955,7 @@ async function assertMoveCaptureClosureEmpty(
 }
 
 export type RepairLookupReferenceEdgesResult =
-	| { kind: "repaired" }
-	| { kind: "unchanged" };
+	{ kind: "repaired" } | { kind: "unchanged" };
 
 /**
  * Rederive one app's complete structural lookup target set from its committed

@@ -30,13 +30,14 @@
  *    any thread just continues it: the full history rides every POST.
  */
 "use client";
-import { Chat, useChat } from "@ai-sdk/react";
+import { type Chat, useChat } from "@ai-sdk/react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { v4 as uuidv4 } from "uuid";
 import { createStarterApp } from "@/app/(app)/build/actions";
 import { BringInFlow } from "@/components/bring-in/BringInFlow";
 import type { BringInSeed } from "@/components/bring-in/useBringIn";
+import { chatDraftFiles } from "@/components/builder/media/chatDraftFiles";
 import { triggerAssetExtraction } from "@/components/builder/media/mediaClient";
 import { ChatSidebar } from "@/components/chat/ChatSidebar";
 import {
@@ -60,12 +61,14 @@ import {
 	type InputRoundActivation,
 	type InputRoundContinuation,
 } from "@/lib/chat/inputRoundContinuation";
+import { NovaChat } from "@/lib/chat/novaChat";
 import {
 	InputRoundReconciliationError,
 	NovaChatTransport,
+	ReplayStreamChangedError,
 } from "@/lib/chat/novaChatTransport";
 import {
-	removeRejectedSources,
+	retrySourceMessages,
 	SourceAdmissionRejectionError,
 } from "@/lib/chat/sourceAdmission";
 import type { ReconcilerContextValue } from "@/lib/collab/context";
@@ -160,6 +163,7 @@ import { PendingChatWork } from "./PendingChatWork";
 interface ActiveThreadInit {
 	threadId: string;
 	messages: NovaUIMessage[];
+	replayBarrier?: readonly NovaUIMessage[];
 }
 
 const chatOwnerEpochs = new WeakMap<Chat<NovaUIMessage>, number>();
@@ -167,7 +171,21 @@ const chatInputRounds = new WeakMap<
 	Chat<NovaUIMessage>,
 	InputRoundContinuation
 >();
-const chatsNeedingReconciliation = new WeakSet<Chat<NovaUIMessage>>();
+
+/** A stale GET can return after its conversation has moved on. Retire the
+ * body as well as the ownership check. A long transcript may still be
+ * streaming when we reject its headers without reading the JSON. */
+function startThreadRead(reads: Set<AbortController>) {
+	const controller = new AbortController();
+	reads.add(controller);
+	return {
+		controller,
+		finishRead() {
+			controller.abort();
+			reads.delete(controller);
+		},
+	};
+}
 
 /** Digest-verify an admitted receipt in the background: SHA-256 over the
  * shared canonical JSON text, compared to the server's `snapshotDigest`. The
@@ -258,12 +276,12 @@ function installCreatedApp(
 	markAppListStale();
 }
 
-/** Create a Chat instance with transport, data handling, and auto-resend config.
+/** Create a Chat instance with transport, data handling and continuation state.
  *  Closures capture refs (not direct values) so they always read the latest
  *  store references: safe across re-renders within the same app session. */
 function createChatInstance(
 	init: ActiveThreadInit,
-	activation: InputRoundActivation,
+	activation: InputRoundActivation & { activeStreamId?: string },
 	activeChatRef: { current: Chat<NovaUIMessage> | null },
 	ownerMountedRef: { current: boolean },
 	docStoreRef: { current: BlueprintDocStore | null },
@@ -322,10 +340,11 @@ function createChatInstance(
 	 * (a heal can re-activate with fresher hydration than `init.messages`),
 	 * but the transport is constructed before the Chat exists, so it reads
 	 * through this box, re-pointed at the instance below. */
-	let hydratedMessages: () => readonly unknown[] = () => init.messages;
+	let hydratedMessages: () => readonly NovaUIMessage[] = () => init.messages;
 	const transport = new NovaChatTransport<NovaUIMessage>(
 		{
 			api: "/api/chat",
+			hydratedStreamId: activation.activeStreamId,
 			maxConsecutiveErrors: 5,
 			/* Unlike DefaultChatTransport there is no `body` option: the
 			 * request is assembled here. The returned body REPLACES the default
@@ -365,9 +384,10 @@ function createChatInstance(
 			},
 		},
 		() => hydratedMessages(),
+		init.replayBarrier,
 	);
 
-	const instance = new Chat<NovaUIMessage>({
+	const instance = new NovaChat<NovaUIMessage>({
 		/* The thread id IS the chat id: the transport's cold reconnect
 		 * (`resumeStream` → `reconnectToStream({chatId})`) hits
 		 * `/api/chat/{chatId}/stream`, and the endpoint resolves a thread id
@@ -405,6 +425,12 @@ function createChatInstance(
 		 * broken-POST recovery is deliberately untouched: that client built
 		 * its message from the wire and needs exact-index replay. */
 		transport,
+		onError(error) {
+			// Close the send gate before the SDK leaves streaming. The effect
+			// below then reads the authoritative thread in the current scope.
+			if (error instanceof ReplayStreamChangedError)
+				continuation.reconcileOnClose(error.reason);
+		},
 		onFinish: ({ isAbort, isError, finishReason }) => {
 			if (
 				isAbort ||
@@ -413,23 +439,6 @@ function createChatInstance(
 				finishReason === "error"
 			)
 				continuation.cancelResumeHeal();
-		},
-		sendAutomaticallyWhen: (args) => {
-			if (!ownerMountedRef.current || activeChatRef.current !== instance)
-				return false;
-			/* Files staged with answers own the resume: `handleToolOutput`
-			 * flushes them as the attachment-bearing user message the model
-			 * needs, so the bare auto-resend must stand down or the turn would
-			 * run without the files the answers reference. */
-			if (pendingAnswerAttachmentsRef.current.length > 0) return false;
-			const owner = sessionStoreRef.current?.getState();
-			return (
-				chatGenerationCanWrite(
-					owner,
-					ownerScopeEpoch,
-					threadHydrationStateRef.current,
-				) && continuation.claimAutomatic(args.messages)
-			);
 		},
 		onData: (part) => {
 			if (!ownerMountedRef.current || activeChatRef.current !== instance)
@@ -461,8 +470,7 @@ function createChatInstance(
 			if (type === "data-input-round-reconciliation") {
 				const parsed = inputRoundReconciliationSchema.safeParse(data);
 				if (parsed.success && parsed.data.threadId === init.threadId) {
-					continuation.suspend();
-					chatsNeedingReconciliation.add(instance);
+					continuation.reconcileOnClose("rejected");
 					onInputRoundChange();
 				}
 				return;
@@ -797,6 +805,11 @@ export function ChatContainer({
 		[],
 	);
 	const activeChatRef = useRef<Chat<NovaUIMessage> | null>(null);
+	const submittedDraft = useRef<{
+		chat: Chat<NovaUIMessage>;
+		id: string;
+		restore: (attachments: readonly AttachmentRef[]) => void;
+	} | null>(null);
 	/** The active thread's design lineage: seeded from the loaded thread row,
 	 *  re-stamped on every thread activation, and updated by the stream's
 	 *  `data-design-session` frame. Undefined for app-born edit threads and
@@ -925,6 +938,7 @@ export function ChatContainer({
 		(
 			init: ActiveThreadInit,
 			opts?: InputRoundActivation & {
+				activeStreamId?: string;
 				resume?: boolean;
 				buildResume?: boolean;
 				buildUnfinished?: boolean;
@@ -932,6 +946,7 @@ export function ChatContainer({
 				designSessionId?: string | null;
 			},
 		): Chat<NovaUIMessage> => {
+			submittedDraft.current = null;
 			designSessionIdRef.current = opts?.designSessionId ?? undefined;
 			pendingResumeRef.current = opts?.resume ? init.threadId : null;
 			pendingRedriveRef.current = opts?.redrive ? init.threadId : null;
@@ -1061,7 +1076,6 @@ export function ChatContainer({
 	const {
 		messages,
 		sendMessage,
-		addToolOutput,
 		setMessages,
 		status,
 		error: chatError,
@@ -1150,6 +1164,7 @@ export function ChatContainer({
 	useEffect(() => {
 		if (!reconcilerCtx) return;
 		return reconcilerCtx.subscribeProjectScopeReset((nextEpoch) => {
+			submittedDraft.current = null;
 			sourceRetryRef.current?.abort();
 			sourceRetryRef.current = null;
 			for (const controller of activeThreadReadsRef.current) controller.abort();
@@ -1226,8 +1241,9 @@ export function ChatContainer({
 				messages: pending.retainedMessages,
 			}),
 		);
-		const controller = new AbortController();
-		activeThreadReadsRef.current.add(controller);
+		const { controller, finishRead } = startThreadRead(
+			activeThreadReadsRef.current,
+		);
 		const ownsRead = () => {
 			const current = sessionStoreRef.current?.getState();
 			return (
@@ -1309,11 +1325,8 @@ export function ChatContainer({
 					},
 				);
 			})
-			.finally(() => activeThreadReadsRef.current.delete(controller));
-		return () => {
-			controller.abort();
-			activeThreadReadsRef.current.delete(controller);
-		};
+			.finally(finishRead);
+		return finishRead;
 	}, [
 		accessPhase,
 		scopeEpoch,
@@ -1327,8 +1340,8 @@ export function ChatContainer({
 	 * asks the transport to `reconnectToStream({chatId})`: the thread id:
 	 * and the endpoint replays the live stream from its first chunk, then
 	 * tails it. From the user's side a refresh mid-run changes nothing: the
-	 * response keeps streaming. A thread whose run finished between the page
-	 * load and this effect answers a bare `finish` (a clean no-op). */
+	 * response keeps streaming. A thread that moved on or went idle since
+	 * hydration needs its current transcript before the next send. */
 	useEffect(() => {
 		if (pendingResumeRef.current !== chat.id) return;
 		pendingResumeRef.current = null;
@@ -1377,7 +1390,6 @@ export function ChatContainer({
 			const roundState = chatInputRounds.get(chat);
 			if (!roundState) return;
 			const currentRead = roundState.guardTranscriptRead();
-			const selection = threadSelectionRef.current;
 			const start = sessionStoreRef.current?.getState();
 			if (start?.accessPhase !== "authorized") return;
 			const target = threadResumeHealTarget(
@@ -1386,15 +1398,15 @@ export function ChatContainer({
 			);
 			if (target === null) return;
 			const readEpoch = start.scopeEpoch;
-			const controller = new AbortController();
-			activeThreadReadsRef.current.add(controller);
+			const { controller, finishRead } = startThreadRead(
+				activeThreadReadsRef.current,
+			);
 			const ownsRead = () => {
 				const current = sessionStoreRef.current?.getState();
 				return (
 					!controller.signal.aborted &&
 					mountedRef.current &&
 					activeChatRef.current === chat &&
-					selection === threadSelectionRef.current &&
 					currentRead() &&
 					chat.status !== "submitted" &&
 					chat.status !== "streaming" &&
@@ -1450,6 +1462,22 @@ export function ChatContainer({
 				 * write), and the winner's stream replays its own turn, never the
 				 * older one's missing tail. */
 				if (authoritativeOnly) {
+					const draft = submittedDraft.current;
+					const outgoing = chat.messages.at(-1);
+					if (
+						draft?.chat === chat &&
+						outgoing?.id === draft.id &&
+						thread.thread_id === chat.id &&
+						chatGenerationCanWrite(
+							sessionStoreRef.current?.getState(),
+							readEpoch,
+							threadHydrationStateRef.current,
+						) &&
+						!(thread.messages as NovaUIMessage[]).some(
+							(message) => message.id === draft.id,
+						)
+					)
+						draft.restore(outgoing.metadata?.attachments ?? []);
 					setChat(
 						activateThread(
 							{
@@ -1470,6 +1498,7 @@ export function ChatContainer({
 						activateThread(
 							{
 								threadId: thread.thread_id,
+								replayBarrier: thread.messages as NovaUIMessage[],
 								messages: adoptTranscriptKeepingRicherLocal(
 									thread.messages as NovaUIMessage[],
 									messagesRef.current,
@@ -1520,7 +1549,7 @@ export function ChatContainer({
 						{
 							threadId: thread.thread_id,
 							messages:
-								thread.messages.length > 0
+								thread.messages.length > 0 || roundState.requiresReconciliation
 									? adoptTranscriptKeepingRicherLocal(
 											thread.messages as NovaUIMessage[],
 											messagesRef.current,
@@ -1540,7 +1569,7 @@ export function ChatContainer({
 				/* Best-effort: the conversation still works; the response shows on
 				 * the next open. */
 			} finally {
-				activeThreadReadsRef.current.delete(controller);
+				finishRead();
 			}
 		},
 		[chat, activateThread, liveBuildUnfinished],
@@ -1555,13 +1584,19 @@ export function ChatContainer({
 			if (!source) return false;
 			if (threadId === chat.id && !source.observingPause) return true;
 			const selection = ++threadSelectionRef.current;
-			const currentRead = source.guardTranscriptRead();
+			// Switching away can fail. Keep the active conversation's recovery
+			// alive until a switch commits. Reselecting that same conversation
+			// is an explicit refresh and takes priority over an older GET.
+			const currentRead = source.guardTranscriptRead({
+				refresh: threadId === chat.id,
+			});
 			const start = sessionStoreRef.current?.getState();
 			if (!start?.appId || start.accessPhase !== "authorized") return false;
 			const appId = start.appId;
 			const readEpoch = start.scopeEpoch;
-			const controller = new AbortController();
-			activeThreadReadsRef.current.add(controller);
+			const { controller, finishRead } = startThreadRead(
+				activeThreadReadsRef.current,
+			);
 			const ownsRead = () => {
 				const current = sessionStoreRef.current?.getState();
 				return (
@@ -1597,7 +1632,7 @@ export function ChatContainer({
 				);
 				return false;
 			} finally {
-				activeThreadReadsRef.current.delete(controller);
+				finishRead();
 			}
 			/* Abort the current thread's client-side stream read (the run, if
 			 * any: continues server-side and stays resumable from its row). */
@@ -1696,8 +1731,11 @@ export function ChatContainer({
 
 	useEffect(() => {
 		if (status === "streaming" || status === "submitted") return;
-		if (!chatsNeedingReconciliation.delete(chat)) return;
-		void healAfterResume(true);
+		const reason = chatInputRounds.get(chat)?.takeReconciliation();
+		if (!reason) return;
+		// Suspension disables partial-answer restoration. Only a rejected
+		// invitation forbids retaining compatible earlier replies or restarting.
+		void healAfterResume(reason === "rejected");
 	}, [chat, status, healAfterResume]);
 
 	/* Surface stream-level failures (network drops, spend cap, auth,
@@ -1710,6 +1748,7 @@ export function ChatContainer({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: scopeEpoch intentionally re-runs the owner gate at the synchronous Project boundary
 	useEffect(() => {
 		if (!chatError || !sessionApi || activeChatRef.current !== chat) return;
+		if (chatError instanceof ReplayStreamChangedError) return;
 		if (
 			chatError instanceof InputRoundReconciliationError &&
 			chatError.reconciliation.threadId === chat.id
@@ -1804,8 +1843,9 @@ export function ChatContainer({
 		const start = sessionStoreRef.current?.getState();
 		if (start?.accessPhase !== "authorized") return;
 		const readEpoch = start.scopeEpoch;
-		const controller = new AbortController();
-		activeThreadReadsRef.current.add(controller);
+		const { controller, finishRead } = startThreadRead(
+			activeThreadReadsRef.current,
+		);
 		const ownsRead = () => {
 			const current = sessionStoreRef.current?.getState();
 			return (
@@ -1827,11 +1867,8 @@ export function ChatContainer({
 				if (ownsRead()) setThreadMetas(fresh);
 			})
 			.catch(() => {})
-			.finally(() => activeThreadReadsRef.current.delete(controller));
-		return () => {
-			controller.abort();
-			activeThreadReadsRef.current.delete(controller);
-		};
+			.finally(finishRead);
+		return finishRead;
 	}, [status]);
 
 	const handleAnswerAttachments = useCallback(
@@ -1851,13 +1888,16 @@ export function ChatContainer({
 	);
 
 	const handleSend = useCallback(
-		({
-			text,
-			attachments,
-		}: {
-			text: string;
-			attachments?: AttachmentRef[];
-		}) => {
+		(
+			{
+				text,
+				attachments,
+			}: {
+				text: string;
+				attachments?: AttachmentRef[];
+			},
+			restoreDraft?: (attachments: readonly AttachmentRef[]) => void,
+		) => {
 			if (
 				activeChatRef.current !== chat ||
 				chatInputRounds.get(chat)?.observingPause ||
@@ -1888,8 +1928,14 @@ export function ChatContainer({
 			// The route's resolveAttachments expands each ref into the stored extract
 			// (documents) or image bytes (vision) before the SA. A turn with no
 			// attachments sends plain text, with no metadata, exactly as before.
-			sendMessage({
-				text,
+			const id = uuidv4();
+			submittedDraft.current = restoreDraft
+				? { chat, id, restore: restoreDraft }
+				: null;
+			void sendMessage({
+				id,
+				role: "user",
+				parts: [{ type: "text", text }],
 				metadata: attachments?.length ? { attachments } : undefined,
 			});
 		},
@@ -1912,6 +1958,10 @@ export function ChatContainer({
 			const controller = new AbortController();
 			sourceRetryRef.current = controller;
 			try {
+				const prepared = new Map<
+					string,
+					Pick<AttachmentRef, "title" | "summary">
+				>();
 				if (!withoutFiles) {
 					setPreparingRejectedSources(true);
 					const documents = new Set(
@@ -1936,10 +1986,66 @@ export function ChatContainer({
 						const extract = await triggerAssetExtraction(assetId, {
 							signal: controller.signal,
 						});
-						if (extract.status !== "ready") break;
+						if (controller.signal.aborted || !ownsSubmission()) return;
+						// The read can repair a missing object at the same version.
+						// Keep that result if another editor wins before the resend.
+						const current = chatDraftFiles(
+							sessionStoreRef.current,
+							scopeEpoch,
+							null,
+						)?.repaired(assetId, extract);
+						if (extract.status !== "ready" || current === false) {
+							projectToast(
+								"warning",
+								extract.status === "extracting"
+									? "Still reading a file"
+									: "Couldn't read a file",
+								"Your message is still here. You can try again or send without files.",
+							);
+							return;
+						}
+						prepared.set(assetId, {
+							title: extract.title,
+							summary: extract.summary,
+						});
 					}
 				}
 				if (controller.signal.aborted || !ownsSubmission()) return;
+				const draft = submittedDraft.current;
+				const outgoing = chat.messages.at(-1);
+				if (
+					!withoutFiles &&
+					draft?.chat === chat &&
+					draft.id === outgoing?.id
+				) {
+					// While one file was being read the person could have deleted
+					// another, or the Library could have observed a newer failure.
+					const files = chatDraftFiles(
+						sessionStoreRef.current,
+						scopeEpoch,
+						null,
+					);
+					for (const ref of outgoing.metadata?.attachments ?? []) {
+						const pending = files?.pending(ref.assetId);
+						const latest = pending?.extract;
+						if (
+							!pending ||
+							(isDocumentKind(ref.kind) && latest?.status !== "ready")
+						) {
+							projectToast(
+								"warning",
+								"File unavailable",
+								"Your message is still here. You can try again or send without files.",
+							);
+							return;
+						}
+						if (latest && prepared.has(ref.assetId))
+							prepared.set(ref.assetId, {
+								title: latest.title,
+								summary: latest.summary,
+							});
+					}
+				}
 				if (
 					!claimDesignAgentPath({
 						blankAppCreationInProgress: creatingStarterAppRef.current,
@@ -1948,10 +2054,13 @@ export function ChatContainer({
 					})
 				)
 					return;
-				if (withoutFiles)
-					setMessages(
-						removeRejectedSources(chat.messages, sourceRejection.rejection),
-					);
+				setMessages(
+					retrySourceMessages(
+						chat.messages,
+						sourceRejection.rejection,
+						withoutFiles ? "remove" : prepared,
+					),
+				);
 				clearError();
 				await sendMessage();
 			} finally {
@@ -1961,25 +2070,35 @@ export function ChatContainer({
 				}
 			}
 		},
-		[chat, clearError, scopeEpoch, sendMessage, setMessages, sourceRejection],
+		[
+			chat,
+			clearError,
+			projectToast,
+			scopeEpoch,
+			sendMessage,
+			setMessages,
+			sourceRejection,
+		],
 	);
 
 	const retryInputContinuation = useCallback(() => {
 		const session = sessionStoreRef.current?.getState();
+		const current = chatInputRounds.get(chat);
 		if (
-			status !== "error" ||
 			activeChatRef.current !== chat ||
-			chatInputRounds.get(chat)?.observingPause ||
-			chatInputRounds.get(chat)?.requiresReconciliation === true ||
+			current?.observingPause ||
+			current?.requiresReconciliation === true ||
 			!(
-				trailingTypedDesignWaitContinuation(
-					messagesRef.current,
-					chatInputRounds.get(chat)?.actionableRound,
-				) ||
-				answeredInputRound(
-					messagesRef.current,
-					chatInputRounds.get(chat)?.actionableRound ?? null,
-				)
+				(chat.status === "ready" && current?.hasSavedAnswers(chat.messages)) ||
+				(chat.status === "error" &&
+					(trailingTypedDesignWaitContinuation(
+						chat.messages,
+						current?.actionableRound,
+					) ||
+						answeredInputRound(
+							chat.messages,
+							current?.actionableRound ?? null,
+						)))
 			) ||
 			!chatGenerationCanWrite(
 				session,
@@ -2007,7 +2126,7 @@ export function ChatContainer({
 		/* Resubmit the exact retained reply, whether its answers live in a tool
 		 * part or an optimistic user message. The pending round remains attached. */
 		void sendMessage(undefined);
-	}, [chat, clearError, projectToast, scopeEpoch, sendMessage, status]);
+	}, [chat, clearError, projectToast, scopeEpoch, sendMessage]);
 
 	const buildAction = buildContinuationAction(
 		designProgressStore.getState(),
@@ -2048,7 +2167,15 @@ export function ChatContainer({
 
 	const handleToolOutput = useCallback(
 		async (params: { tool: string; toolCallId: string; output: unknown }) => {
-			if (activeChatRef.current !== chat) return;
+			if (
+				!mountedRef.current ||
+				activeChatRef.current !== chat ||
+				chatOwnerEpochs.get(chat) !== scopeEpoch ||
+				chat.status === "submitted" ||
+				chat.status === "streaming" ||
+				params.tool !== "askQuestions"
+			)
+				return;
 			const session = sessionStoreRef.current?.getState();
 			if (
 				!chatGenerationCanWrite(
@@ -2059,44 +2186,30 @@ export function ChatContainer({
 			)
 				return;
 			const continuation = chatInputRounds.get(chat);
-			if (
-				params.tool === "askQuestions" &&
-				!continuation?.acceptsAnswer(params.toolCallId)
-			)
-				return;
-			continuation?.retryAnswer(params.toolCallId);
-			await addToolOutput(params);
-			if (
-				activeChatRef.current !== chat ||
-				!chatGenerationCanWrite(
-					sessionStoreRef.current?.getState(),
-					scopeEpoch,
-					threadHydrationStateRef.current,
-				)
-			)
-				return;
-			/* The round's last answer just landed. If files were staged with the
-			 * answers, resume the turn OURSELVES with the attachment-bearing
-			 * user message (the auto-resend stands down while the buffer is
-			 * non-empty): the server resolves the refs into stored extracts —
-			 * waiting on any still-running extraction — and a design session
-			 * extends its source package from the same message. The text is the
-			 * plain manifest of what the user did, nothing invented. */
+			if (!continuation) return;
+			const answered = continuation.answerQuestion(
+				chat.messages,
+				params.toolCallId,
+				params.output,
+			);
+			if (!answered) return;
+			// Publish to the same Chat before sending. A passive replay or a
+			// refresh that restores an answered card never initiates a POST.
+			chat.messages = answered;
+			if (!continuation.claimAutomatic(answered)) return;
 			const buffered = pendingAnswerAttachmentsRef.current;
-			if (
-				params.tool === "askQuestions" &&
-				buffered.length > 0 &&
-				answeredInputRound(chat.messages, continuation?.actionableRound ?? null)
-			) {
-				pendingAnswerAttachmentsRef.current = [];
-				const names = buffered.map((ref) => ref.filename).join(", ");
-				sendMessage({
-					text: `Attached: ${names}`,
-					metadata: { attachments: buffered },
-				});
+			if (buffered.length === 0) {
+				await sendMessage();
+				return;
 			}
+			pendingAnswerAttachmentsRef.current = [];
+			const names = buffered.map((ref) => ref.filename).join(", ");
+			await sendMessage({
+				text: `Attached: ${names}`,
+				metadata: { attachments: buffered },
+			});
 		},
-		[addToolOutput, chat, scopeEpoch, sendMessage],
+		[chat, scopeEpoch, sendMessage],
 	);
 
 	/**
@@ -2359,34 +2472,48 @@ export function ChatContainer({
 									},
 								}
 							: !readOnly &&
-									status === "error" &&
-									(trailingTypedDesignWaitContinuation(messages, inputRound) ||
-										answeredInputRound(messages, inputRound))
+									status === "ready" &&
+									continuation?.hasSavedAnswers(messages)
 								? {
-										title: "Reply not sent",
-										message: "Your reply is still here. Try sending it again.",
-										actionLabel: "Try again",
+										title: "Answers saved",
+										message:
+											"Your answers are here. You can send them to continue.",
+										actionLabel: "Send answers",
 										onAction: retryInputContinuation,
 									}
-								: !readOnly && buildAction?.kind === "review"
+								: !readOnly &&
+										status === "error" &&
+										(trailingTypedDesignWaitContinuation(
+											messages,
+											inputRound,
+										) ||
+											answeredInputRound(messages, inputRound))
 									? {
-											title: "Review paused",
+											title: "Reply not sent",
 											message:
-												"Your app and the review so far are saved. There is more to check before the app is ready.",
-											actionLabel: "Continue",
-											onAction: resumeBuild,
+												"Your reply is still here. Try sending it again.",
+											actionLabel: "Try again",
+											onAction: retryInputContinuation,
 										}
-									: !readOnly && buildAction
+									: !readOnly && buildAction?.kind === "review"
 										? {
-												title: "Build paused",
+												title: "Review paused",
 												message:
-													buildAction.kind === "questions"
-														? "Resume to answer the question in this conversation."
-														: "Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
-												actionLabel: "Resume build",
+													"Your app and the review so far are saved. There is more to check before the app is ready.",
+												actionLabel: "Continue",
 												onAction: resumeBuild,
 											}
-										: undefined
+										: !readOnly && buildAction
+											? {
+													title: "Build paused",
+													message:
+														buildAction.kind === "questions"
+															? "Resume to answer the question in this conversation."
+															: "Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
+													actionLabel: "Resume build",
+													onAction: resumeBuild,
+												}
+											: undefined
 			}
 			pendingWorkRecovery={
 				appId &&
@@ -2410,12 +2537,17 @@ export function ChatContainer({
 			status={status}
 			onSend={handleSend}
 			onAnswerAttachments={handleAnswerAttachments}
+			answerHasFile={(id) =>
+				activeChatRef.current === chat &&
+				chatOwnerEpochs.get(chat) === scopeEpoch &&
+				pendingAnswerAttachmentsRef.current.some((ref) => ref.assetId === id)
+			}
 			addToolOutput={handleToolOutput}
 			questionActivationId={continuation?.activationId}
-			pendingQuestionToolCallIds={
+			pendingQuestions={
 				inputRound?.state === "pending" && inputRound.kind === "questions"
-					? inputRound.toolCallIds
-					: []
+					? inputRound
+					: undefined
 			}
 			readOnly={readOnly}
 			readOnlyNotice={

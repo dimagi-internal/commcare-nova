@@ -181,9 +181,7 @@ function summarize(messages: UIMessage[]): string {
 	return "New conversation";
 }
 
-/** The minimal message shape the merge reasons over — id identity plus a
- *  parts count for the richer-version tiebreak; `role` feeds only the
- *  re-drive claim's dead-partial removal. */
+/** The merge needs id, role, part count, and any already answered questions. */
 type StoredMessage = { id?: string; role?: string; parts?: unknown[] };
 
 /** Bound on the per-thread claw-back tombstone list. A thread accumulates one
@@ -524,6 +522,93 @@ function appScopeThreadFilter(appId: string) {
 		]);
 }
 
+/** Answers are keyed by one assistant and one call. Never let validation
+ * select one occurrence and the SDK or history merge select a different one. */
+function messageCalls(message: StoredMessage) {
+	type Call = Extract<UIMessage["parts"][number], { toolCallId: string }>;
+	const calls = new Map<string, Call | null>();
+	if (message.role !== "assistant" || !Array.isArray(message.parts))
+		return calls;
+	for (const part of message.parts as UIMessage["parts"]) {
+		if (!part || typeof part !== "object" || !("toolCallId" in part)) continue;
+		calls.set(part.toolCallId, calls.has(part.toolCallId) ? null : part);
+	}
+	return calls;
+}
+
+/** Only the current invitation can still be answered. A bail merge can
+ * have saved an optimistic answer without consuming that invitation. */
+function keepsPriorAnswers(
+	stored: StoredMessage,
+	incoming: StoredMessage | undefined,
+	round?: InputRound | null,
+) {
+	if (stored.role !== "assistant" || !stored.parts) return true;
+	let calls: ReturnType<typeof messageCalls> | undefined;
+	for (const part of stored.parts as UIMessage["parts"]) {
+		if (part?.type !== "tool-askQuestions" || part.state !== "output-available")
+			continue;
+		if (!incoming) return false;
+		calls ??= messageCalls(incoming);
+		const answer = calls.get(part.toolCallId);
+		// A historical message can itself contain a repeated call. It
+		// cannot be edited by call id, but a verbatim copy is safe.
+		if (answer === null) return isDeepStrictEqual(stored.parts, incoming.parts);
+		if (
+			answer?.type !== "tool-askQuestions" ||
+			answer.state !== "output-available" ||
+			!isDeepStrictEqual(answer.input, part.input)
+		)
+			return false;
+		const pending =
+			round?.state === "pending" &&
+			round.assistantMessageId === stored.id &&
+			round.toolCallIds.includes(part.toolCallId);
+		if (!pending && !isDeepStrictEqual(answer.output, part.output))
+			return false;
+	}
+	return true;
+}
+
+/** A missing answered card can prompt the architect to issue the same
+ * outstanding call a second time. A stale tab may omit ordinary turns. */
+function assertPriorAnswers(
+	threadId: string,
+	row: {
+		messages: unknown[];
+		input_round: InputRound | null;
+		active_stream_id: string | null;
+	},
+	incoming: readonly UIMessage[],
+) {
+	const updates = Map.groupBy(incoming, (message) => message.id);
+	for (const [id, stored] of Map.groupBy(
+		row.messages as StoredMessage[],
+		(message) => message.id,
+	)) {
+		if (!id) continue;
+		const copies = updates.get(id) ?? [];
+		// Historical ids can repeat. Preserve those occurrences in order
+		// instead of silently selecting the last copy of an answer.
+		if (
+			stored.every((message, index) =>
+				keepsPriorAnswers(
+					message,
+					copies.length === stored.length ? copies[index] : undefined,
+					row.input_round,
+				),
+			)
+		)
+			continue;
+		throw new InputRoundRejectedError({
+			code: "input_round_stale",
+			threadId,
+			inputRound: row.input_round,
+			activeStreamId: row.active_stream_id,
+		});
+	}
+}
+
 /**
  * Merge an incoming transcript into the stored one — the write rule that
  * keeps a stale client from durably ERASING turns other sessions added.
@@ -542,21 +627,22 @@ function appScopeThreadFilter(appId: string) {
 export function mergeTranscript(
 	stored: StoredMessage[],
 	incoming: StoredMessage[],
+	round?: InputRound | null,
 ): StoredMessage[] {
-	const incomingById = new Map<string, StoredMessage>();
-	for (const msg of incoming) {
-		if (msg.id) incomingById.set(msg.id, msg);
-	}
+	const incomingById = Map.groupBy(incoming, (message) => message.id);
+	const storedById = Map.groupBy(stored, (message) => message.id);
 	const merged: StoredMessage[] = stored.map((msg) => {
-		const update = msg.id ? incomingById.get(msg.id) : undefined;
-		if (!update) return msg;
+		if (!msg.id || storedById.get(msg.id)?.length !== 1) return msg;
+		const updates = incomingById.get(msg.id);
+		if (updates?.length !== 1 || !keepsPriorAnswers(msg, updates[0], round))
+			return msg;
+		const update = updates[0];
 		const candidate =
 			(update.parts?.length ?? 0) >= (msg.parts?.length ?? 0) ? update : msg;
 		return preserveStoredThreadAttachments(msg, candidate) as StoredMessage;
 	});
-	const storedIds = new Set(stored.map((m) => m.id).filter(Boolean));
 	for (const msg of incoming) {
-		if (!msg.id || !storedIds.has(msg.id)) merged.push(msg);
+		if (!msg.id || !storedById.has(msg.id)) merged.push(msg);
 	}
 	return merged;
 }
@@ -649,6 +735,7 @@ export async function upsertThreadTurn(
 				threadMessagesSql().as("messages"),
 				"selected_sources",
 				"active_stream_id",
+				"input_round",
 				"clawed_back_ids",
 			])
 			.where("thread_id", "=", args.threadId)
@@ -730,6 +817,9 @@ export async function upsertThreadTurn(
 			});
 			return true;
 		}
+		// The initial authorization may predate a serialized wait. Check
+		// again before a new instruction can supersede a saved answer.
+		assertPriorAnswers(args.threadId, existing, args.messages);
 		let stored = (existing.messages ?? []) as StoredMessage[];
 		let clawedBackIds = existing.clawed_back_ids ?? [];
 		/* The re-drive trim requires the row to STILL carry a marker: an
@@ -759,6 +849,7 @@ export async function upsertThreadTurn(
 		const merged = mergeTranscript(
 			stored,
 			admissibleHistory(stored, args.messages, clawedBackIds, { ...logCtx }),
+			existing.input_round,
 		);
 		await threadTargetUpdate(tx, args.target, args.threadId)
 			.set({
@@ -1662,6 +1753,7 @@ export async function authorizeChatTurn(args: {
 			if (collision) throw new AppAccessError("not_found");
 		}
 		const previous = (row?.messages ?? []) as NovaUIMessage[];
+		if (row) assertPriorAnswers(args.threadId, row, args.messages);
 		const existingThread =
 			row && target
 				? {
@@ -1747,7 +1839,10 @@ export type ThreadContinuation = {
  * reconciliation data, so a replaced or mismatched row must read as absent. */
 async function lockContinuation(
 	tx: Transaction<AppDatabase>,
-	args: Pick<ThreadContinuation, "actorUserId" | "target" | "threadId">,
+	args: Pick<
+		ThreadContinuation,
+		"actorUserId" | "target" | "threadId" | "messages"
+	>,
 ) {
 	const authority = await lockGenerationTargetAuthority(tx, args.target);
 	if (!authority)
@@ -1770,7 +1865,20 @@ async function lockContinuation(
 		? query.where("app_id", "=", args.target.appId)
 		: query.where("design_session_id", "=", args.target.designSessionId)
 	).executeTakeFirst();
+	if (row) assertPriorAnswers(args.threadId, row, args.messages);
 	return { authority, row };
+}
+
+/** A fresh instruction can have queued behind another tab's answer.
+ * Reject it within the winning claim, without mutating the conversation. */
+export async function checkThreadAnswersInTransaction(
+	tx: Transaction<AppDatabase>,
+	args: Pick<
+		ThreadContinuation,
+		"actorUserId" | "target" | "threadId" | "messages"
+	>,
+): Promise<void> {
+	await lockContinuation(tx, args);
 }
 
 /** An explicit recovery is a new paid build turn, only for the checkpoint
@@ -1882,26 +1990,40 @@ export async function checkInputRoundInTransaction(
 	)
 		return reject();
 	if (round.kind === "questions") {
-		const assistant = args.messages.find(
+		const assistants = args.messages.filter(
 			(message) => message.id === round.assistantMessageId,
 		);
-		const stored = (row.messages as UIMessage[]).find(
+		const saved = (row.messages as UIMessage[]).filter(
 			(message) => message.id === round.assistantMessageId,
 		);
-		for (const toolCallId of round.toolCallIds) {
-			const answer = assistant?.parts.find(
-				(part) => "toolCallId" in part && part.toolCallId === toolCallId,
-			);
-			const question = stored?.parts.find(
-				(part) => "toolCallId" in part && part.toolCallId === toolCallId,
-			);
+		if (assistants.length !== 1 || saved.length !== 1) return reject();
+		const stored = saved[0];
+		// The architect resolves a pending call across the full history. Do
+		// not validate one answer here and dispatch another from a different
+		// message, even if it has the same input and call id. An earlier
+		// failed attempt can legitimately leave a card without an answer.
+		const pending = new Set(round.toolCallIds);
+		for (const message of args.messages) {
+			if (message === assistants[0] || !Array.isArray(message.parts)) continue;
 			if (
-				!answer ||
-				!("state" in answer) ||
+				message.parts.some(
+					(part) =>
+						part?.type === "tool-askQuestions" &&
+						part.state === "output-available" &&
+						pending.has(part.toolCallId),
+				)
+			)
+				return reject();
+		}
+		const answersById = messageCalls(assistants[0]);
+		const questionsById = messageCalls(stored);
+		for (const toolCallId of round.toolCallIds) {
+			const answer = answersById.get(toolCallId);
+			const question = questionsById.get(toolCallId);
+			if (
+				answer?.type !== "tool-askQuestions" ||
 				answer.state !== "output-available" ||
-				!("input" in answer) ||
-				!question ||
-				!("input" in question) ||
+				question?.type !== "tool-askQuestions" ||
 				!isDeepStrictEqual(answer.input, question.input)
 			)
 				return reject();

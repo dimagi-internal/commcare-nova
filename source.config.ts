@@ -1,18 +1,46 @@
+import type { HighlightsOptions } from "fumadocs-core/highlight/highlights";
 import { defineConfig } from "fumadocs-mdx/config";
-import {
-	NOVA_CODE_THEME_DARK,
-	NOVA_CODE_THEME_LIGHT,
-} from "./lib/docs/shikiTheme";
+
+/* Highlights turns each color name into a reference to a Nova syntax token.
+ * Unmapped scopes fall back to the code foreground. The surrounding figure
+ * supplies the surface, and both Fumadocs color slots share the dark palette. */
+const codeTheme = {
+	name: "Nova",
+	appearance: "dark",
+	cssVariables: {
+		prefix: "--nova-code-",
+		defaults: { foreground: "var(--nova-code-fg)", background: "transparent" },
+	},
+	style: {
+		foreground: "fg",
+		syntax: {
+			comment: { color: "sep", font_style: "italic" },
+			string: "string",
+			number: "number",
+			boolean: "number",
+			constant: "ref",
+			"constant.builtin": "number",
+			keyword: "keyword",
+			"keyword.operator": "op",
+			operator: "op",
+			function: "fn",
+			tag: "fn",
+			variable: "var",
+			attribute: "name",
+			property: "name",
+			type: "name",
+			punctuation: "paren",
+			"punctuation.bracket": "bracket",
+			"punctuation.delimiter": "op",
+		},
+	},
+} satisfies NonNullable<HighlightsOptions["theme"]>;
 
 export default defineConfig({
 	mdxOptions: {
 		providerImportSource: "@/mdx-components",
-		/* fumadocs defaults to GitHub Light/Dark, which puts blues on JSON
-		 * keys and a salmon on shell keywords. Nova publishes its own code
-		 * palette and no borrowed blues, so both slots take it; the app is
-		 * dark-only, so there is no light mode to serve. */
 		rehypeCodeOptions: {
-			themes: { light: NOVA_CODE_THEME_LIGHT, dark: NOVA_CODE_THEME_DARK },
+			themes: { light: codeTheme, dark: codeTheme },
 		},
 	},
 });

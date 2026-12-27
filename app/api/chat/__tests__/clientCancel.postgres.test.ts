@@ -421,7 +421,9 @@ function waitingEditRequest(): Request {
 }
 
 /** Emit a schema-valid client-side tool through the real provider parser. */
-function configurePausedAgent(): void {
+function configurePausedAgent(
+	ending: "complete" | "failed" | "invalid-usage" = "complete",
+): void {
 	const response = peer.response();
 	response.tool(
 		"askQuestions",
@@ -439,7 +441,13 @@ function configurePausedAgent(): void {
 		},
 		{ callId: "pause-question" },
 	);
-	response.finish();
+	if (ending !== "complete")
+		response.fail(
+			"The server had an error.",
+			"server_error",
+			ending === "invalid-usage" ? -1 : undefined,
+		);
+	else response.finish();
 }
 
 async function expectNoResumablePause(response: Response, errorType: string) {
@@ -974,6 +982,92 @@ describe("serialize-with-wait authorized snapshot admission", () => {
 			);
 		}
 	});
+
+	for (const when of ["before", "after"] as const) {
+		it(`reconciles an answer saved just ${when} a queued claim wins`, async () => {
+			await h.seedCreditMonth(USER, getCurrentPeriod(), {
+				allowance: 100,
+				consumed: 3,
+				bonus: 0,
+			});
+			await seedSerializeWaitEdit();
+			await seedWaitingThread();
+			const apps =
+				await vi.importActual<typeof import("@/lib/db/apps")>("@/lib/db/apps");
+			const { mergeThreadTurnMessages } = await import("@/lib/db/threads");
+			let saved: Awaited<ReturnType<typeof waitingThread>> | undefined;
+			// The fixture releases the first holder after the initial conflict.
+			// Save the answer on either side of the winning transaction. Only
+			// the later case has a committed hold that needs refunding.
+			claimAndReserveRunMock.mockImplementationOnce(
+				async (...args: Parameters<typeof apps.claimAndReserveRun>) => {
+					const claimed =
+						when === "after"
+							? await apps.claimAndReserveRun(...args)
+							: undefined;
+					await mergeThreadTurnMessages({
+						target: { kind: "app", appId: WAIT_APP },
+						expectedProjectId: PROJECT,
+						threadId: WAIT_THREAD,
+						actorUserId: MEMBER,
+						messages: [
+							{
+								role: "assistant",
+								id: "other-tab",
+								parts: [
+									{
+										type: "tool-askQuestions",
+										toolCallId: "question",
+										state: "output-available",
+										input: {
+											header: "Location",
+											questions: [{ question: "Where?", options: [] }],
+										},
+										output: { "0": "District clinics" },
+									},
+								],
+							},
+						],
+					});
+					saved = await waitingThread();
+					return claimed ?? apps.claimAndReserveRun(...args);
+				},
+			);
+			const response = await post(waitingEditRequest());
+			expect(response.status).toBe(200);
+			const wire = await responseText(response);
+			expect(wire).toContain('"type":"data-input-round-reconciliation"');
+			expect(wire).toContain('"code":"input_round_stale"');
+			expect(wire.includes('"type":"data-credit-refund"')).toBe(
+				when === "after",
+			);
+			expect(wire).not.toContain('"type":"internal"');
+			expect(settleAndReleaseMock).toHaveBeenCalledTimes(
+				when === "after" ? 1 : 0,
+			);
+			expect(claimAndReserveRunMock).toHaveBeenCalledTimes(2);
+			expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+			expect(saved?.messages).toMatchObject([
+				{ id: "m-owner" },
+				{ id: "other-tab" },
+			]);
+			expect(await waitingThread()).toEqual(saved);
+			expect(
+				await appDb
+					.selectFrom("apps")
+					.select("lock_run_id")
+					.where("id", "=", WAIT_APP)
+					.executeTakeFirstOrThrow(),
+			).toEqual({ lock_run_id: null });
+			expect(
+				await appDb
+					.selectFrom("credit_months")
+					.select("consumed")
+					.where("user_id", "=", USER)
+					.executeTakeFirstOrThrow(),
+			).toEqual({ consumed: 3 });
+		}, 30_000);
+	}
 
 	for (const loss of ["removed", "viewer"] as const) {
 		it(`refunds and preserves the owning run's entire thread when the editor is ${loss} after the claim`, async () => {
@@ -2085,6 +2179,143 @@ describe("barrier persistence", () => {
 		await wirePromise;
 	}, 30_000);
 
+	it("closes partial tool input before the saved step boundary when a provider retry follows", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.beginTool("getLanguages", "partial");
+		first.fail("The server had an error.", "server_error");
+		const retry = peer.response();
+		const response = await post(editTurnRequest());
+		const streamId = response.headers.get("x-workflow-run-id");
+		if (!streamId) throw new Error("no stream id");
+		const body = responseText(response);
+		await pollFor(async () => (peer.requests.length === 2 ? true : undefined));
+		const saved = await pollFor(async () => {
+			const row = await threadRowMaybe(THREAD);
+			return row?.messages.find((m) => m.role === "assistant");
+		});
+		const chunks = (await chunkRows(streamId)).flatMap(
+			(row) => row.chunks as UIMessageChunk[],
+		);
+		expect(
+			chunks
+				.map((chunk) => chunk.type)
+				.filter(
+					(type) =>
+						type === "start-step" ||
+						type === "finish-step" ||
+						type.startsWith("tool-"),
+				),
+		).toEqual([
+			"start-step",
+			"tool-input-start",
+			"tool-output-error",
+			"finish-step",
+		]);
+		expect(saved.parts).toMatchObject([
+			{ type: "step-start" },
+			{
+				type: "tool-getLanguages",
+				toolCallId: "partial",
+				state: "output-error",
+			},
+		]);
+		retry.text("Recovered");
+		retry.finish();
+		await body;
+		const row = await threadRow(THREAD);
+		expect(row.active_stream_id).toBeNull();
+		expect(row.messages.at(-1)?.parts).toMatchObject([
+			...saved.parts,
+			{ type: "step-start" },
+			{ type: "text", text: "Recovered", state: "done" },
+		]);
+	});
+
+	it("does not start another model step when tool validation finishes before invalid usage", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.tool("askQuestions", {}, { callId: "invalid-question" });
+		first.fail("The server had an error.", "server_error", -1);
+		// Reject any unexpected follow-up immediately instead of waiting for a script.
+		peer.close();
+		const response = await post(editTurnRequest());
+		await expectNoResumablePause(response, "internal");
+		expect(peer.requests).toHaveLength(1);
+	});
+
+	it("reports a terminal interruption without promising a retry or leaving a tool pending", async () => {
+		await seedFeedEditApp();
+		const first = peer.response();
+		first.beginTool("getLanguages", "unfinished");
+		first.fail("Invalid request.");
+		const response = await post(editTurnRequest());
+		const streamId = response.headers.get("x-workflow-run-id");
+		if (!streamId) throw new Error("no stream id");
+		await responseText(response);
+		const chunks = (await chunkRows(streamId)).flatMap(
+			(row) => row.chunks as UIMessageChunk[],
+		);
+		expect(
+			chunks.filter(
+				(chunk) =>
+					chunk.type === "finish-step" || chunk.type === "tool-output-error",
+			),
+		).toMatchObject([
+			{
+				type: "tool-output-error",
+				toolCallId: "unfinished",
+				errorText: expect.not.stringMatching(/retr/i),
+			},
+			{ type: "finish-step" },
+		]);
+		const row = await threadRow(THREAD);
+		expect(row.active_stream_id).toBeNull();
+		expect(row.messages.at(-1)?.parts).toMatchObject([
+			{ type: "step-start" },
+			{
+				type: "tool-getLanguages",
+				toolCallId: "unfinished",
+				state: "output-error",
+			},
+		]);
+	});
+
+	for (const [ending, failure] of [
+		["failed", "api_server"],
+		["invalid-usage", "internal"],
+	] as const) {
+		it(`retires a complete question when its provider step fails before it can pause (${ending})`, async () => {
+			await seedFeedEditApp();
+			configurePausedAgent(ending);
+			const response = await post(editTurnRequest());
+			const streamId = response.headers.get("x-workflow-run-id");
+			if (!streamId) throw new Error("no stream id");
+			await expectNoResumablePause(response, failure);
+			const chunks = (await chunkRows(streamId)).flatMap(
+				(row) => row.chunks as UIMessageChunk[],
+			);
+			expect(
+				chunks.filter(
+					(chunk) =>
+						chunk.type === "tool-output-error" || chunk.type === "finish-step",
+				),
+			).toMatchObject([
+				{ type: "tool-output-error", toolCallId: "pause-question" },
+				{ type: "finish-step" },
+			]);
+			const row = await threadRow(THREAD);
+			expect(row.messages.at(-1)?.parts).toMatchObject([
+				{ type: "step-start" },
+				{
+					type: "tool-askQuestions",
+					toolCallId: "pause-question",
+					state: "output-error",
+				},
+			]);
+		});
+	}
+
 	it("claws a failed turn back keeping its partial for display, with the marker cleared and the id tombstoned", async () => {
 		await seedFeedEditApp();
 		const model = peer.response();
@@ -2446,6 +2677,68 @@ describe("barrier persistence", () => {
 			}),
 		).toMatchObject({ pendingChanges: 1 });
 	}, 30_000);
+
+	for (const through of ["start", "input", "output"] as const) {
+		it(`sends another turn after hosted discovery reached ${through}, carrying only a complete search pair`, async () => {
+			await seedFeedEditApp();
+			const first = peer.response();
+			first.hostedSearch(through);
+			if (through === "output") {
+				first.text("Available actions checked.");
+				first.finish();
+			} else {
+				first.fail("Invalid request.");
+			}
+			await responseText(await post(editTurnRequest()));
+			const { messages } = await threadRow(THREAD);
+			expect(messages.at(-1)?.parts).toContainEqual(
+				expect.objectContaining({
+					type: "tool-toolSearch",
+					state: through === "output" ? "output-available" : "output-error",
+				}),
+			);
+
+			const next = peer.response();
+			next.text("Ready to continue.");
+			next.finish();
+			const response = await post(
+				new Request("http://localhost/api/chat", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						appId: FEED_APP,
+						appReady: true,
+						threadId: THREAD,
+						messages: [
+							...messages,
+							{
+								id: "followup",
+								role: "user",
+								parts: [{ type: "text", text: "Continue." }],
+							},
+						],
+					}),
+				}),
+			);
+			expect(await responseText(response)).toContain("Ready to continue.");
+			const input = peer.requests[1].input;
+			if (!Array.isArray(input)) throw new Error("Missing follow-up input");
+			expect(
+				input
+					.filter(
+						(item) =>
+							item.type === "tool_search_call" ||
+							item.type === "tool_search_output",
+					)
+					.map((item) => item.type),
+			).toEqual(
+				through === "output" ? ["tool_search_call", "tool_search_output"] : [],
+			);
+			expect(
+				(await threadRow(THREAD)).messages.slice(0, messages.length),
+			).toEqual(messages);
+		});
+	}
 
 	it("does not call a final answer unfinished when hosted discovery occurs on the last allowed step", async () => {
 		await seedFeedEditApp();

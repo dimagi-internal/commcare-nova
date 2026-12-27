@@ -317,8 +317,7 @@ type RegistrationSource =
 	| { kind: "child"; index: number }
 	| { kind: "advanced"; tag: string };
 type ListTargetSource =
-	| RegistrationSource
-	| { kind: "parent"; moduleUuid: Uuid };
+	RegistrationSource | { kind: "parent"; moduleUuid: Uuid };
 
 /** The registration actions HQ considers, including a stored basic subcase
  * outside a repeat whose condition no longer runs. Its presence still affects

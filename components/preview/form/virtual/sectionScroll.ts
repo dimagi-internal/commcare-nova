@@ -63,7 +63,7 @@ export function sectionHeaderIndex(
  *  offset past the measured extent resolves to the last measured row;
  *  no measurements at all resolves to row 0. */
 export function firstRowIndexAtOffset(
-	measurements: readonly VirtualItem[],
+	measurements: readonly VirtualItem<string>[],
 	offset: number,
 ): number {
 	let last = 0;
@@ -79,7 +79,7 @@ export function firstRowIndexAtOffset(
  *  estimated otherwise. */
 export function offsetOfRowIndex(
 	index: number,
-	measurements: readonly VirtualItem[],
+	measurements: readonly VirtualItem<string>[],
 	estimateSize: (index: number) => number,
 ): number {
 	const measured = new Map<number, number>();
@@ -101,7 +101,7 @@ export function offsetOfRowIndex(
 export function initialEditOffset(args: {
 	readonly rows: readonly FormRow[];
 	readonly saved:
-		| { readonly offset: number; readonly measurements: VirtualItem[] }
+		| { readonly offset: number; readonly measurements: VirtualItem<string>[] }
 		| undefined;
 	/** The session slot holds the uuid as a plain string. */
 	readonly activeSection: string | undefined;

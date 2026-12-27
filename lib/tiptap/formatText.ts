@@ -15,7 +15,6 @@
  */
 
 import { Editor, type Extensions, type JSONContent } from "@tiptap/core";
-import Mention from "@tiptap/extension-mention";
 import StarterKit from "@tiptap/starter-kit";
 import { canonicalProseTemplate, type ProseTemplate } from "@/lib/domain";
 import type { ReferenceProvider } from "@/lib/references/provider";
@@ -28,7 +27,7 @@ import {
 	proseTemplateToTiptapContent,
 	tiptapContentToProseTemplate,
 } from "./proseTemplateCodec";
-import { createRefSuggestion } from "./refSuggestion";
+import { referenceSuggestionExtensions } from "./refSuggestion";
 
 /** The nodes a text with no formatting is made of: lines, characters,
  *  reference chips, and the line break Markdown reads a single newline as. */
@@ -109,9 +108,6 @@ export function createPlainLabelEditorExtensions(
 	provider: ReferenceProvider | null,
 	getFormUuid: () => string | undefined,
 ): Extensions {
-	const suggestion = provider
-		? createRefSuggestion(provider, getFormUuid)
-		: undefined;
 	return [
 		StarterKit.configure({
 			blockquote: false,
@@ -131,15 +127,7 @@ export function createPlainLabelEditorExtensions(
 			underline: false,
 		}),
 		CommcareRef,
-		...(suggestion
-			? [
-					Mention.configure({
-						HTMLAttributes: { class: "commcare-ref-mention" },
-						suggestion,
-						renderLabel: () => "",
-					}),
-				]
-			: []),
+		...referenceSuggestionExtensions(provider, getFormUuid),
 	];
 }
 

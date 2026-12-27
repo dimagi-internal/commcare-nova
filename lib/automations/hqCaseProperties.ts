@@ -33,9 +33,7 @@ import {
  */
 
 export type AutomationHqPropertySlot =
-	| "read"
-	| "update-target"
-	| "dynamic-only";
+	"read" | "update-target" | "dynamic-only";
 
 const STANDARD_HQ_READ_NAMES = {
 	case_id: "case_id",

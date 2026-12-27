@@ -21,8 +21,7 @@ import { MAX_CHAT_ATTACHMENTS, MAX_CHAT_MESSAGES } from "./limits";
 /** The outcome of validating a request's `messages`: either the typed array
  *  (cast once, after the metadata checks pass) or a human-readable rejection. */
 export type ChatMessagesValidation =
-	| { ok: true; messages: NovaUIMessage[] }
-	| { ok: false; error: string };
+	{ ok: true; messages: NovaUIMessage[] } | { ok: false; error: string };
 
 /**
  * Validate the raw `messages` payload from the chat request body. Returns the

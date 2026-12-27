@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { mediaAssetIdSchema } from "@/lib/domain/multimedia";
-import type { AttachmentRef, NovaUIMessage } from "./attachmentRefs";
+import {
+	type AttachmentRef,
+	attachmentHeader,
+	type NovaUIMessage,
+} from "./attachmentRefs";
 
 export interface IncomingSourceReference {
 	readonly messageId: string;
@@ -51,21 +55,29 @@ export class SourceAdmissionRejectionError extends Error {
 	}
 }
 
-/** Called only by the explicit "Send without files" action. Keep every word,
- * answer and admitted historical reference; remove exactly the rejected refs. */
-export function removeRejectedSources(
+/** A retry edits only rejected references. Preserve the original history,
+ * even if an earlier turn attached the same file. */
+export function retrySourceMessages(
 	messages: readonly NovaUIMessage[],
 	rejection: z.infer<typeof sourceAdmissionRejectionSchema>,
+	action:
+		| "remove"
+		| ReadonlyMap<string, Pick<AttachmentRef, "title" | "summary">>,
 ): NovaUIMessage[] {
 	return messages.map((message) => {
 		if (!message.metadata?.attachments) return message;
-		const attachments = message.metadata.attachments.filter(
-			(ref) =>
+		const attachments = message.metadata.attachments.flatMap((ref) => {
+			if (
 				!rejection.references.some(
 					(item) =>
 						item.messageId === message.id && item.assetId === ref.assetId,
-				),
-		);
+				)
+			)
+				return [ref];
+			if (action === "remove") return [];
+			const header = action.get(ref.assetId);
+			return header ? [{ ...ref, ...attachmentHeader(header) }] : [ref];
+		});
 		return { ...message, metadata: { ...message.metadata, attachments } };
 	});
 }

@@ -46,8 +46,7 @@ export interface UpdateCaseOperationSuccess extends MutationSuccess {
 }
 
 export type UpdateCaseOperationResult =
-	| UpdateCaseOperationSuccess
-	| { readonly error: string };
+	UpdateCaseOperationSuccess | { readonly error: string };
 
 export const updateCaseOperationTool = {
 	description:

@@ -106,8 +106,7 @@ export type AvailableCasesOptionsSource = z.infer<
 	typeof availableCasesOptionsSourceSchema
 >;
 export type DeviceCaseOptionsSource =
-	| CaseOptionsSource
-	| AvailableCasesOptionsSource;
+	CaseOptionsSource | AvailableCasesOptionsSource;
 
 /** A worker's choice rows and the expressions read in each candidate row.
  * The source query carries the instance and its project identities. */

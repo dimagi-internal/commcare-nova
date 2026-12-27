@@ -38,10 +38,7 @@ import type { RunSummaryDoc, UsageDoc } from "./types";
  * reviewer, or answer directly how drafting, review, and implementation split
  * the run's time and money. */
 export type DesignBuildCostPhase =
-	| "design-author"
-	| "design-review"
-	| "build-executor"
-	| "translation";
+	"design-author" | "design-review" | "build-executor" | "translation";
 
 interface PhaseUsageBreakdown {
 	calls: number;

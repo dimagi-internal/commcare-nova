@@ -3,6 +3,7 @@ import {
 	type IncomingMessage,
 	type ServerResponse,
 } from "node:http";
+import { type LanguageModel, wrapLanguageModel } from "ai";
 import { createModelCallTransport, createNovaOpenAI } from "../openaiProvider";
 
 /** The real provider and SDK speak Responses to a loopback HTTP server. Only
@@ -128,4 +129,86 @@ export function respondWithObject(
 		},
 	});
 	response.end();
+}
+
+export function beginAcceptedResponse(response: ServerResponse): void {
+	response.writeHead(200, {
+		"content-type": "text/event-stream",
+		"retry-after-ms": "0",
+	});
+	response.write(
+		'data: {"type":"response.created","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.in_progress","response":{"id":"resp_1","created_at":1,"model":"local-model"}}\n\n',
+	);
+}
+
+export function writePartial(response: ServerResponse) {
+	response.writeHead(200, { "content-type": "text/event-stream" });
+	response.write(
+		'data: {"type":"response.created","response":{"id":"resp_partial","created_at":1,"model":"gpt-5"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_partial"}}\n\n',
+	);
+	response.write(
+		'data: {"type":"response.output_text.delta","item_id":"msg_partial","delta":"{\\"ans"}\n\n',
+	);
+}
+
+export function endFailedResponse(
+	response: ServerResponse,
+	code = "server_is_overloaded",
+	usage: object | null = {
+		input_tokens: 8,
+		output_tokens: 2,
+		input_tokens_details: { cached_tokens: 3, cache_write_tokens: 1 },
+		output_tokens_details: { reasoning_tokens: 1 },
+		unrecognized: "private-provider-data",
+	},
+): void {
+	const event = {
+		type: "response.failed",
+		sequence_number: 2,
+		response: {
+			error: { code, message: "Please try again." },
+			usage,
+		},
+	};
+	response.end(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+/** An immediate error can be thrown while OpenAI is still opening the
+ * request. Wait for the real provider to hand off the accepted stream so
+ * the error reaches the SDK before the first output, without a timer. */
+export function withAcceptedStreamFailure<T>(
+	modelId: string,
+	onRetry: (response: ServerResponse) => void,
+	run: (model: LanguageModel) => Promise<T>,
+	failFirst: (response: ServerResponse) => void = endFailedResponse,
+): Promise<T> {
+	let first: ServerResponse | undefined;
+	return withResponsesPeer(
+		(request, response) => {
+			request.resume();
+			if (first) return onRetry(response);
+			first = response;
+			beginAcceptedResponse(response);
+		},
+		(provider) =>
+			run(
+				wrapLanguageModel({
+					model: provider(modelId),
+					middleware: {
+						specificationVersion: "v4",
+						async wrapStream({ doStream }) {
+							const result = await doStream();
+							if (first && !first.writableEnded) failFirst(first);
+							return result;
+						},
+					},
+				}),
+			),
+	);
 }

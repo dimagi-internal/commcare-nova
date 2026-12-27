@@ -54,6 +54,7 @@ import {
 } from "../../xpath/workerClient";
 import { evaluateXPathWorkerRequest } from "../../xpath/workerRuntime";
 import { validateCaptureSubmissionProjection } from "../captureSubmissionValidation";
+import { viewerTimeZone } from "../caseDataBindingClient";
 import { buildCaseOperationProgramWithRuntime } from "../caseDataBindingHelpers";
 import type { SubmissionMutation } from "../caseDataBindingTypes";
 import { EngineController } from "../engineController";
@@ -2889,6 +2890,9 @@ it.each(["write", "comparison", "copy"] as const)(
 		);
 		expect(runValidation(visit, LOOKUP_CONTEXT_UNAVAILABLE)).toEqual([]);
 		const device = webAppsDevice();
+		// The copy passes through a hidden datetime in the browser's zone.
+		// Replay both submissions with the same zone FormScreen sends.
+		const zone = viewerTimeZone();
 		const mutation = await recordEntry(device, async () => {}, visit);
 		const answers = mutation.operationAnswers;
 		if (!answers) throw new Error("Expected the visit's submitted answers.");
@@ -2897,7 +2901,7 @@ it.each(["write", "comparison", "copy"] as const)(
 		).toEqual([
 			{ fieldUuid: visited, value: "21-06-15", calculatedClass: "date" },
 		]);
-		const { program } = await submitted(device, mutation, visit);
+		const { program } = await submitted(device, mutation, visit, zone);
 		const row = program?.scopes[0]?.iterations[0];
 		expect(row?.formFields.get(visited)).toBe("21-06-15");
 		expect(row?.calculatedClasses?.get(visited)).toBe("date");
@@ -2915,7 +2919,9 @@ it.each(["write", "comparison", "copy"] as const)(
 				),
 			},
 		};
-		await expect(submitted(device, changed, visit)).rejects.toThrow(CALCULATED);
+		await expect(submitted(device, changed, visit, zone)).rejects.toThrow(
+			CALCULATED,
+		);
 	},
 );
 

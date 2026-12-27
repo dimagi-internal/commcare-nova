@@ -27,6 +27,7 @@ import {
 	consumeInputRoundInTransaction,
 	InputRoundRejectedError,
 	loadThread,
+	mergeThreadTurnMessages,
 	upsertThreadTurn,
 } from "../threads";
 import { setupAppStateTestDb } from "./appStateTestDb";
@@ -1011,20 +1012,186 @@ for (const kind of ["app", "design-session"] as const)
 			},
 		);
 
-		it("refuses incomplete answers and mismatched question identity before touching the holder", async () => {
-			const { target, round } = await seed(kind);
+		it("admits an unchanged repeated historical id without letting either occurrence overwrite the other", async () => {
+			const { target, round } = await seed(kind, "message");
+			const first = { ...answered, id: "retained" };
+			const second: UIMessage = {
+				id: first.id,
+				role: "assistant",
+				parts: [{ type: "text", text: "Another historical reply." }],
+			};
+			const merge = (messages: UIMessage[]) =>
+				mergeThreadTurnMessages({
+					target,
+					threadId: THREAD,
+					actorUserId: ACTOR,
+					expectedProjectId: PROJECT,
+					messages,
+				});
+			await merge([first, second]);
+			const history = (await snapshot(target)).thread.messages as UIMessage[];
+			expect(history.slice(-2)).toEqual([first, second]);
+			const reply = { ...user, id: "reply" };
+			const check = (messages: UIMessage[]) =>
+				h
+					.db()
+					.transaction()
+					.execute((tx) =>
+						checkThreadClaimContinuationInTransaction(tx, {
+							target,
+							threadId: THREAD,
+							inputRoundId: round.id,
+							holderNonce: NONCE,
+							actorUserId: ACTOR,
+							runId: RUN,
+							messages: [...messages, reply],
+						}),
+					);
+			await expect(check(history)).resolves.toBe(true);
+			await expect(
+				check([...history.slice(0, -2), second, first]),
+			).rejects.toBeInstanceOf(InputRoundRejectedError);
+			await merge([...history, reply]);
+			expect((await snapshot(target)).thread.messages).toEqual([
+				...history,
+				reply,
+			]);
+		});
+
+		it("protects previous answers on a later typed reply and a late history merge", async () => {
+			const { target, round } = await seed(kind, "message");
 			const before = await snapshot(target);
-			for (const message of [
+			const stale = {
+				...question,
+				parts: [
+					...question.parts,
+					{ type: "text" as const, text: "Send your next instruction." },
+				],
+			};
+			const reply = { ...user, id: "reply" };
+			// An otherwise authorized writer can have waited behind the
+			// answer that completed the previous turn.
+			await expect(
+				upsertThreadTurn({
+					actorUserId: ACTOR,
+					target,
+					threadId: THREAD,
+					runId: RUN,
+					streamId: "stale-stream",
+					holderNonce: NONCE,
+					threadType: "build",
+					messages: [user, reply],
+					clearInputRound: true,
+					expectedProjectId: PROJECT,
+				}),
+			).rejects.toBeInstanceOf(InputRoundRejectedError);
+			for (const previous of [
+				stale,
 				{
-					...answered,
-					parts: answered.parts.map((part) =>
+					...stale,
+					parts: stale.parts.filter(
+						(part) => part.type !== "tool-askQuestions",
+					),
+				},
+				{
+					...stale,
+					parts: stale.parts.map((part) =>
 						part.type === "tool-askQuestions" &&
-						part.state === "output-available"
-							? { ...part, output: {} }
+						part.state === "input-available"
+							? {
+									...part,
+									state: "output-available" as const,
+									output: { "0": "Adults" },
+								}
 							: part,
 					),
 				},
-				{ ...answered, id: "unrelated-assistant" },
+			]) {
+				await expect(
+					h
+						.db()
+						.transaction()
+						.execute((tx) =>
+							checkThreadClaimContinuationInTransaction(tx, {
+								target,
+								threadId: THREAD,
+								holderNonce: NONCE,
+								actorUserId: ACTOR,
+								runId: RUN,
+								inputRoundId: round.id,
+								messages: [user, previous, reply],
+							}),
+						),
+				).rejects.toBeInstanceOf(InputRoundRejectedError);
+			}
+			expect(await snapshot(target)).toEqual(before);
+			await mergeThreadTurnMessages({
+				target,
+				actorUserId: ACTOR,
+				threadId: THREAD,
+				expectedProjectId: PROJECT,
+				messages: [
+					user,
+					{
+						...stale,
+						parts: [
+							...stale.parts,
+							{ type: "text", text: "Extra part from the other tab" },
+						],
+					},
+					reply,
+				],
+			});
+			expect((await snapshot(target)).thread.messages).toEqual([
+				...before.thread.messages,
+				reply,
+			]);
+		});
+
+		it("refuses incomplete answers and mismatched question identity before touching the holder", async () => {
+			const { target, round } = await seed(kind);
+			const before = await snapshot(target);
+			for (const replies of [
+				[
+					{
+						...answered,
+						parts: answered.parts.map((part) =>
+							part.type === "tool-askQuestions" &&
+							part.state === "output-available"
+								? { ...part, output: {} }
+								: part,
+						),
+					},
+				],
+				[{ ...answered, id: "unrelated-assistant" }],
+				[answered, question],
+				// The architect searches every message for the first matching
+				// answer. A second copy elsewhere must not shadow the invitation.
+				[
+					{
+						...answered,
+						id: "earlier-copy",
+						parts: answered.parts.map((part) =>
+							part.type === "tool-askQuestions" &&
+							part.state === "output-available"
+								? { ...part, output: { "0": "Adults" } }
+								: part,
+						),
+					},
+					answered,
+				],
+				[{ ...answered, role: "user" as const, id: "user-copy" }, answered],
+				[{ ...answered, parts: [...answered.parts, ...question.parts] }],
+				[
+					{
+						...answered,
+						parts: answered.parts.map((part) =>
+							part.type === "tool-askQuestions"
+								? { ...part, type: "tool-other" as const }
+								: part,
+						),
+					},
+				],
 			]) {
 				const check = async (tx: Transaction<AppDatabase>) =>
 					checkInputRoundInTransaction(tx, {
@@ -1034,7 +1201,7 @@ for (const kind of ["app", "design-session"] as const)
 						holderNonce: NONCE,
 						actorUserId: ACTOR,
 						runId: RUN,
-						messages: [user, message],
+						messages: [user, ...replies],
 					});
 				await expect(
 					target.kind === "app"

@@ -2731,9 +2731,7 @@ export type AdvancedSearchInputDef =
 	| AdvancedSelectSearchInputDef;
 /** Every arm a worker can see and answer. */
 export type VisibleSearchInputDef =
-	| ProjectParameterSearchInput
-	| SimpleSearchInputDef
-	| AdvancedSearchInputDef;
+	ProjectParameterSearchInput | SimpleSearchInputDef | AdvancedSearchInputDef;
 /** Every arm that has dynamic choices. */
 export type SelectSearchInputDef =
 	| z.infer<typeof projectChoiceSearchInput>

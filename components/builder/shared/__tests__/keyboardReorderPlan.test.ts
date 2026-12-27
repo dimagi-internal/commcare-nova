@@ -12,8 +12,7 @@ import {
 } from "../keyboardReorderPlan";
 
 type Verdict =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly why: string };
+	{ readonly ok: true } | { readonly ok: false; readonly why: string };
 
 const refusalOf = (verdict: Verdict) => (verdict.ok ? undefined : verdict.why);
 

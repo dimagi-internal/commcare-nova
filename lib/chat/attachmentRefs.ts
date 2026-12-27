@@ -39,6 +39,20 @@ const attachmentRefFields = {
 	summary: z.string().max(2_000).optional(),
 };
 
+/** Extraction headers are display hints. A long generated field must not
+ * prevent sending a document or omit its other usable hint. */
+export function attachmentHeader(header?: {
+	title?: string;
+	summary?: string;
+}) {
+	const title = attachmentRefFields.title.safeParse(header?.title);
+	const summary = attachmentRefFields.summary.safeParse(header?.summary);
+	return {
+		title: title.success && title.data?.trim() ? title.data : undefined,
+		summary: summary.success && summary.data?.trim() ? summary.data : undefined,
+	};
+}
+
 /**
  * A reference to one attached asset. `assetId` is the durable pointer (the
  * bytes live at `/api/media/{assetId}`, the extract at

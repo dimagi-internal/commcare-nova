@@ -82,8 +82,7 @@ interface PreparedCarrier {
 }
 
 export type FrozenJsonMaterialization<T> =
-	| { readonly kind: "sql-null" }
-	| { readonly kind: "json"; readonly value: T };
+	{ readonly kind: "sql-null" } | { readonly kind: "json"; readonly value: T };
 
 function digestSource(sourceText: string | null): string {
 	return createHash("sha256")

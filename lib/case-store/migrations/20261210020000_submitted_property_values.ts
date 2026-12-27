@@ -172,11 +172,7 @@ async function declaredClocks<DB>(
 }
 
 type SnapshotClocks =
-	| "tag"
-	| "untag"
-	| "count-untagged"
-	| "count-tagged"
-	| "count-new";
+	"tag" | "untag" | "count-untagged" | "count-tagged" | "count-new";
 
 interface ReceiptRow {
 	readonly app_id: string;

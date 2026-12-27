@@ -242,11 +242,7 @@ export type CaseTypeFlow = ReadonlySet<string> | null;
 // A link writer tracks its own record only after the connection is
 // written. The ID alone also covers paths that never wrote that link.
 type FlowKey =
-	| Uuid
-	| "session"
-	| "waiting"
-	| `selection:${Uuid}`
-	| CaseOperation;
+	Uuid | "session" | "waiting" | `selection:${Uuid}` | CaseOperation;
 export type DirectCaseTypes = Map<FlowKey, CaseTypeFlow>;
 
 export function joinCaseTypes(

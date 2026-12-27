@@ -287,9 +287,7 @@ export function isCollaborationFrameKind(
  * member reviewed. The last two are server-written and reload every tab.
  */
 export type BlueprintMutationAppChangeKind =
-	| CollaborationFrameKind
-	| "blueprint-migration"
-	| "hq-changes";
+	CollaborationFrameKind | "blueprint-migration" | "hq-changes";
 
 interface AppChangeDocBase {
 	seq: number;

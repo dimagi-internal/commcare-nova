@@ -949,8 +949,7 @@ function wrapInExists(via: RelationPath, inner: Expression): Expression {
  * `multiple-property-scopes` finding; this throw protects compiler bypasses.
  */
 type PropertyOperandBarrier =
-	| "multiple-property-scopes"
-	| "case-property-on-value-side";
+	"multiple-property-scopes" | "case-property-on-value-side";
 
 function propertyOperandBarrier(
 	operands: ReadonlyArray<Expression>,

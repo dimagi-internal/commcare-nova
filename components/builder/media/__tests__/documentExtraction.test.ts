@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
 import { createDocumentExtraction } from "../documentExtraction";
+import type { ExtractMeta } from "../mediaClient";
 
 const ready = {
 	status: "ready",
@@ -9,12 +10,17 @@ const ready = {
 	charCount: 12,
 	title: "Protocol",
 } as const;
-const extracting = { ...ready, status: "extracting" } as const;
-const failed = { ...ready, status: "failed" } as const;
-function response(
-	extract: typeof ready | typeof extracting | typeof failed,
-	progress = false,
-) {
+const extracting = {
+	status: "extracting",
+	version: EXTRACTOR_VERSION,
+	truncated: false,
+	charCount: 0,
+} as const;
+const failed = { ...extracting, status: "failed" } as const;
+function requestDetails([url, init]: Parameters<typeof fetch>) {
+	return [init?.method ?? "GET", url];
+}
+function response(extract: ExtractMeta, progress = false) {
 	return new Response(
 		(progress ? `${JSON.stringify({ type: "progress", chars: 12 })}\n` : "") +
 			`${JSON.stringify({ type: "done", extract })}\n`,
@@ -88,6 +94,10 @@ test.each(["ready", "failed"] as const)(
 		expect(fetch).not.toHaveBeenCalled();
 		await state.retry();
 		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledWith(
+			"/api/media/a/extract",
+			expect.objectContaining({ method: "POST" }),
+		);
 		expect(state.getSnapshot()).toBe("ready");
 	},
 );
@@ -140,6 +150,10 @@ test("a ready extract from an older version is prepared again before it becomes 
 	expect(state.getSnapshot()).toBeNull();
 	await state.start();
 	expect(fetch).toHaveBeenCalledTimes(1);
+	expect(fetch).toHaveBeenCalledWith(
+		"/api/media/old-extract/extract",
+		expect.objectContaining({ method: "POST" }),
+	);
 	expect(state.getSnapshot()).toBe("ready");
 });
 
@@ -177,8 +191,9 @@ test("lost Project authority refuses retry and disowns a build-owned read before
 test("an existing job polls after four seconds and stops at its terminal result", async () => {
 	const fetch = vi
 		.spyOn(globalThis, "fetch")
-		.mockImplementationOnce(async () => response(extracting))
-		.mockImplementationOnce(async () => response(ready));
+		.mockRejectedValue(Error("unexpected request"))
+		.mockResolvedValueOnce(Response.json(extracting))
+		.mockResolvedValueOnce(Response.json(ready));
 	const extracted = vi.fn();
 	const state = model({
 		asset: { id: "a", kind: "pdf", extract: { status: "extracting" } },
@@ -189,16 +204,128 @@ test("an existing job polls after four seconds and stops at its terminal result"
 	expect(fetch).not.toHaveBeenCalled();
 	await vi.advanceTimersByTimeAsync(1);
 	expect(fetch).toHaveBeenCalledTimes(1);
+	expect(state.getSnapshot()).toBe("extracting");
 	expect(extracted).not.toHaveBeenCalled();
 	await vi.advanceTimersByTimeAsync(4000);
+	expect(fetch.mock.calls.map(requestDetails)).toEqual([
+		["GET", "/api/media/a/extract?meta=1"],
+		["GET", "/api/media/a/extract?meta=1"],
+	]);
+	expect(state.getSnapshot()).toBe("ready");
 	expect(extracted.mock.calls).toEqual([[ready]]);
 	expect(vi.getTimerCount()).toBe(0);
 });
 
+test("a concurrent job that fails after preparation starts waits for an explicit retry", async () => {
+	const fetch = vi
+		.spyOn(globalThis, "fetch")
+		.mockRejectedValue(Error("unexpected request"))
+		.mockResolvedValueOnce(response(extracting))
+		.mockResolvedValueOnce(Response.json(failed))
+		.mockResolvedValueOnce(response(ready));
+	const extracted = vi.fn();
+	const state = model({
+		asset: { id: "a", kind: "pdf" },
+		onExtracted: extracted,
+	});
+	await state.start();
+	expect(state.getSnapshot()).toBe("extracting");
+	await vi.advanceTimersByTimeAsync(4000);
+	expect(state.getSnapshot()).toBe("failed");
+	expect(extracted.mock.calls).toEqual([[failed]]);
+	expect(vi.getTimerCount()).toBe(0);
+	state.stop();
+	await state.start();
+	await vi.advanceTimersByTimeAsync(8000);
+	expect(fetch.mock.calls.map(requestDetails)).toEqual([
+		["POST", "/api/media/a/extract"],
+		["GET", "/api/media/a/extract?meta=1"],
+	]);
+	await state.retry();
+	expect(fetch).toHaveBeenCalledTimes(3);
+	expect(fetch).toHaveBeenLastCalledWith(
+		"/api/media/a/extract",
+		expect.objectContaining({ method: "POST" }),
+	);
+	expect(state.getSnapshot()).toBe("ready");
+	expect(extracted.mock.calls).toEqual([[failed], [ready]]);
+});
+
+test.each(["Library", "poll"] as const)(
+	"neither a poll nor a retry can replace a newer version seen in the %s",
+	async (source) => {
+		const version = EXTRACTOR_VERSION + 1;
+		const current = { ...ready, version };
+		const stale = { ...failed, version, localFailure: true };
+		const fetcher = vi
+			.spyOn(globalThis, "fetch")
+			.mockRejectedValue(Error("unexpected request"));
+		if (source === "poll")
+			fetcher.mockResolvedValueOnce(Response.json({ ...extracting, version }));
+		fetcher
+			.mockResolvedValueOnce(Response.json(ready))
+			.mockResolvedValueOnce(response(ready))
+			.mockResolvedValueOnce(response(current));
+		const extracted = vi.fn();
+		const state = model({
+			asset: {
+				id: "a",
+				kind: "pdf",
+				extract: source === "Library" ? { ...extracting, version } : extracting,
+			},
+			onExtracted: extracted,
+		});
+		await state.start();
+		await vi.advanceTimersByTimeAsync(source === "poll" ? 8000 : 4000);
+		expect(state.getSnapshot()).toBe("failed");
+		const observed = source === "poll" ? [[{ ...extracting, version }]] : [];
+		expect(extracted.mock.calls).toEqual([...observed, [stale]]);
+		expect(vi.getTimerCount()).toBe(0);
+		await state.retry();
+		expect(state.getSnapshot()).toBe("failed");
+		expect(extracted.mock.calls).toEqual([...observed, [stale], [stale]]);
+		await state.retry();
+		expect(state.getSnapshot()).toBe("ready");
+		expect(extracted.mock.calls).toEqual([
+			...observed,
+			[stale],
+			[stale],
+			[current],
+		]);
+	},
+);
+
+test.each([EXTRACTOR_VERSION, EXTRACTOR_VERSION + 1])(
+	"retrying on an older server observes the version %i job by GET",
+	async (version) => {
+		const fetcher = vi
+			.spyOn(globalThis, "fetch")
+			.mockResolvedValueOnce(response({ ...extracting, version: version - 1 }))
+			.mockResolvedValueOnce(Response.json({ ...ready, version }));
+		const result = vi.fn();
+		const observer = model({
+			asset: { id: "a", kind: "pdf", extract: { ...failed, version } },
+			onExtracted: result,
+		});
+		await observer.start();
+		await observer.retry();
+		expect(observer.getSnapshot()).toBe("extracting");
+		await vi.advanceTimersByTimeAsync(4_000);
+		expect(
+			fetcher.mock.calls.map(([url, init]) => [url, init?.method ?? "GET"]),
+		).toEqual([
+			["/api/media/a/extract", "POST"],
+			["/api/media/a/extract?meta=1", "GET"],
+		]);
+		expect(result.mock.calls).toEqual([[{ ...ready, version }]]);
+	},
+);
+
 test("the poll budget ends in a retryable failure and explicit retry resets it", async () => {
 	const fetch = vi
 		.spyOn(globalThis, "fetch")
-		.mockImplementation(async () => response(extracting));
+		.mockResolvedValueOnce(response(extracting))
+		.mockImplementation(async () => Response.json(extracting));
 	const extracted = vi.fn();
 	const state = model({
 		asset: { id: "a", kind: "pdf" },
@@ -207,14 +334,44 @@ test("the poll budget ends in a retryable failure and explicit retry resets it",
 	await state.start();
 	await vi.advanceTimersByTimeAsync(75 * 4000);
 	expect(fetch).toHaveBeenCalledTimes(76);
+	expect(
+		fetch.mock.calls.filter(([, init]) => init?.method === "POST"),
+	).toHaveLength(1);
 	expect(state.getSnapshot()).toBe("failed");
 	expect(extracted).toHaveBeenCalledWith(
 		expect.objectContaining({ status: "failed" }),
 	);
 	expect(vi.getTimerCount()).toBe(0);
-	fetch.mockImplementation(async () => response(ready));
+	fetch
+		.mockResolvedValueOnce(response(extracting))
+		.mockResolvedValueOnce(Response.json(ready));
 	await state.retry();
+	expect(state.getSnapshot()).toBe("extracting");
+	await vi.advanceTimersByTimeAsync(4000);
 	expect(state.getSnapshot()).toBe("ready");
+});
+
+test("stopping a poll aborts its GET and disowns any late metadata", async () => {
+	const pendingResponse = delivery();
+	const fetch = vi
+		.spyOn(globalThis, "fetch")
+		.mockReturnValue(pendingResponse.promise);
+	const extracted = vi.fn();
+	const state = model({
+		asset: { id: "a", kind: "pdf", extract: extracting },
+		onExtracted: extracted,
+	});
+	await state.start();
+	await vi.advanceTimersByTimeAsync(4000);
+	const pending = state.start();
+	const signal = fetch.mock.calls[0][1]?.signal;
+	expect(signal?.aborted).toBe(false);
+	state.stop();
+	expect(signal?.aborted).toBe(true);
+	pendingResponse.resolve(Response.json(ready));
+	await pending;
+	expect(extracted).not.toHaveBeenCalled();
+	expect(vi.getTimerCount()).toBe(0);
 });
 
 test("a retired asset's late response cannot update its replacement", async () => {
@@ -244,14 +401,14 @@ test("a retired asset's late response cannot update its replacement", async () =
 		"/api/media/b/extract",
 	]);
 	expect(second.getSnapshot()).toBe("failed");
-	expect(extracted.mock.calls).toEqual([[failed]]);
+	expect(extracted.mock.calls).toEqual([[{ ...failed, localFailure: true }]]);
 });
 
 test("a restarted local observer ignores its cancelled predecessor", async () => {
 	const pendingResponse = delivery();
 	vi.spyOn(globalThis, "fetch")
 		.mockReturnValueOnce(pendingResponse.promise)
-		.mockImplementationOnce(async () => response(failed));
+		.mockResolvedValueOnce(Response.json(failed));
 	const extracted = vi.fn();
 	const state = model({
 		asset: { id: "a", kind: "pdf" },

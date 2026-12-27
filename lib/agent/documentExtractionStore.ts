@@ -43,6 +43,7 @@ import {
 	type MediaExtractStatus,
 } from "@/lib/domain/multimedia";
 import { log } from "@/lib/logger";
+import { EXTRACTING_STALE_MS } from "@/lib/media/extractMetadata";
 import { MODEL_ROLES } from "@/lib/models";
 import {
 	deleteAsset as deleteGcsObject,
@@ -56,16 +57,6 @@ import {
 	EXTRACT_MAX_BYTES,
 	extractDocument,
 } from "./documentExtraction";
-
-/**
- * An `extracting` record older than this is presumed dead — a job whose process
- * was reclaimed past its deadline before it could record `ready`/`failed`. Past
- * this age the record stops being treated as a live job: a fresh trigger
- * re-claims it, and a waiter stops waiting and takes over rather than blocking
- * forever behind a tombstone. Matches the extract route's `maxDuration` (300s):
- * a job that legitimately ran would have completed or timed out by then.
- */
-export const EXTRACTING_STALE_MS = 300_000;
 
 /** How often the chat send-path re-checks an extraction another request owns
  *  while waiting for it (see `onInflight: "wait"`). */

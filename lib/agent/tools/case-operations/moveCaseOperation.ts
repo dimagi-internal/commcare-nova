@@ -44,8 +44,7 @@ export interface MoveCaseOperationSuccess extends MutationSuccess {
 }
 
 export type MoveCaseOperationResult =
-	| MoveCaseOperationSuccess
-	| { readonly error: string };
+	MoveCaseOperationSuccess | { readonly error: string };
 
 /**
  * Why the destination was refused, in words that fit the constraint that

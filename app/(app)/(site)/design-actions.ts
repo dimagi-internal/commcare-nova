@@ -28,8 +28,7 @@ import { designSessionIdSchema } from "@/lib/db/generationTargets";
 import { log } from "@/lib/logger";
 
 export type DiscardDesignResult =
-	| { success: true }
-	| { success: false; error: string };
+	{ success: true } | { success: false; error: string };
 
 const NOT_FOUND = "This design is no longer here.";
 

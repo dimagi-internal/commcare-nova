@@ -99,8 +99,7 @@ export class Admitted<T> {
 
 /** A node of the source: an element or attribute of a form, or a key of a JSON object. */
 export type ClaimSite =
-	| XmlNode
-	| { readonly json: JsonCursor; readonly key: string };
+	XmlNode | { readonly json: JsonCursor; readonly key: string };
 
 type JsonClassSite = { readonly json: JsonCursor; readonly class: true };
 

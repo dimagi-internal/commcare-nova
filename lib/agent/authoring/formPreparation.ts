@@ -81,9 +81,7 @@ type SearchChoiceSlot = Extract<
 	readonly slot: (typeof SEARCH_CHOICE_EXPRESSION_SLOTS)[keyof typeof SEARCH_CHOICE_EXPRESSION_SLOTS];
 };
 type FormSlot =
-	| FieldExpressionSlotRef
-	| FormExpressionSlotRef
-	| SearchChoiceSlot;
+	FieldExpressionSlotRef | FormExpressionSlotRef | SearchChoiceSlot;
 const object = z.record(z.string(), z.unknown());
 const objects = z.array(object);
 const pathKey = (path: AuthoringPath) => JSON.stringify(path);

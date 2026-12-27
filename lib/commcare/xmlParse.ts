@@ -21,10 +21,7 @@ import {
  *  version other than 1.0, markup that is not well-formed XML, or a document
  *  past one of the limits on what a parse builds (`XmlLimits`). */
 export type XmlParseFailureKind =
-	| "doctype"
-	| "xml-version"
-	| "malformed"
-	| "over-limit";
+	"doctype" | "xml-version" | "malformed" | "over-limit";
 
 /** A parse failure, with its kind set where the parser met it. */
 export class XmlParseError extends Error {

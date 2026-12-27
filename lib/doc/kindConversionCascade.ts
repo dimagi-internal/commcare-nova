@@ -140,8 +140,7 @@ export interface KindConversionBlocked {
 }
 
 export type KindConversionPlanResult =
-	| KindConversionPlan
-	| KindConversionBlocked;
+	KindConversionPlan | KindConversionBlocked;
 
 /**
  * Build the conversion batch for `field` → `toKind`.

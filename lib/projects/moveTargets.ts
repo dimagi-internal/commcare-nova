@@ -15,8 +15,7 @@ export const CROSS_PROJECT_MOVE_DISCLOSURE =
 	"The app's case data, media, and chat history, including files attached in chat, move with it. Everyone in the destination Project will be able to see them.";
 
 export type AppProjectMovePolicy =
-	| { kind: "same_project_recovery" }
-	| { kind: "cross_project_move" };
+	{ kind: "same_project_recovery" } | { kind: "cross_project_move" };
 
 /**
  * Whether a member holding `role` may manage app placement. Moving an app is a

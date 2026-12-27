@@ -59,8 +59,7 @@ export interface SetCaseListFilterSuccess {
 }
 
 export type SetCaseListFilterResult =
-	| SetCaseListFilterSuccess
-	| { error: string };
+	SetCaseListFilterSuccess | { error: string };
 
 export const setCaseListFilterTool = {
 	description:

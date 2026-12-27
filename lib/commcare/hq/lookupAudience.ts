@@ -49,9 +49,7 @@ function mobileRecord(raw: unknown): HqMobileLookupPrincipal | null {
 }
 
 type MobileDirectory =
-	| readonly HqMobileLookupPrincipal[]
-	| HqPastLimit
-	| CommCareApiError;
+	readonly HqMobileLookupPrincipal[] | HqPastLimit | CommCareApiError;
 
 async function readCouchUserDirectory(
 	creds: CommCareCredentials,

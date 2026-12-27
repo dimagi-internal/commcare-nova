@@ -48,6 +48,8 @@ export function shouldRetryTurn(
 ): boolean {
 	return (
 		TRANSIENT_TURN_ERRORS.has(classified.type) &&
+		(classified.providerRetryable !== false ||
+			classified.type === "prompt_flagged") &&
 		retriesSoFar < MAX_TURN_RETRIES
 	);
 }

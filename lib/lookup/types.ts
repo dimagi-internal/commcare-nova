@@ -297,8 +297,7 @@ export interface LookupAuthoringCellByColumnKey {
 }
 
 export type LookupAuthoringCell =
-	| LookupAuthoringCellByColumnId
-	| LookupAuthoringCellByColumnKey;
+	LookupAuthoringCellByColumnId | LookupAuthoringCellByColumnKey;
 
 export interface LookupAuthoringColumnDraft extends LookupColumnDraft {
 	key: LookupAuthoringKey;
@@ -567,8 +566,7 @@ export interface LookupCreatedRowReceipt extends LookupMutationReceipt {
 }
 
 export type LookupCreatedResourceReceipt =
-	| LookupCreatedColumnReceipt
-	| LookupCreatedRowReceipt;
+	LookupCreatedColumnReceipt | LookupCreatedRowReceipt;
 
 export type LookupActionErrorCode =
 	| "unauthenticated"
@@ -608,8 +606,7 @@ export interface LookupFailure<Code extends string = LookupActionErrorCode> {
 }
 
 export type LookupResult<Value, Code extends string = LookupActionErrorCode> =
-	| { success: true; value: Value }
-	| LookupFailure<Code>;
+	{ success: true; value: Value } | LookupFailure<Code>;
 
 /**
  * Why a schema-governance change was refused. Three codes beyond the ordinary

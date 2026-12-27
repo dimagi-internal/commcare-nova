@@ -79,8 +79,7 @@ export function detailTabSpans(
 }
 
 type DetailTabIssue =
-	| { kind: "partition" }
-	| { kind: "order-fields"; tab: DetailTab };
+	{ kind: "partition" } | { kind: "order-fields"; tab: DetailTab };
 
 /** The document schema and commit gate check the same layout. Every tab
  * owns a disjoint span. Scan that span in display order, including repeated

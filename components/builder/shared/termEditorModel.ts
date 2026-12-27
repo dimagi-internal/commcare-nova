@@ -777,13 +777,7 @@ export function caseRowTypeAdmission(
 }
 
 export type LiteralShape =
-	| "text"
-	| "number"
-	| "boolean"
-	| "null"
-	| "date"
-	| "datetime"
-	| "time";
+	"text" | "number" | "boolean" | "null" | "date" | "datetime" | "time";
 
 /** Classify a literal into the editor's shape enum. Reads
  *  `data_type` first (the explicit qualifier set by `dateLiteral`

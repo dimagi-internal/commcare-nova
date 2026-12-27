@@ -84,8 +84,7 @@ export interface AddFormLinksSuccess extends MutationSuccess {
 }
 
 export type AddFormLinksResult =
-	| AddFormLinksSuccess
-	| { readonly error: string };
+	AddFormLinksSuccess | { readonly error: string };
 
 const isOtherwiseDestination = (
 	destination: string,

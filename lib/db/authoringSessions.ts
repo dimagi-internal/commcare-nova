@@ -140,8 +140,7 @@ export async function assertAuthoringSessionAuthorityInTransaction(
 }
 
 export type AuthoringRequestOwner =
-	| { ordinarySessionId: string }
-	| { designSessionId: string };
+	{ ordinarySessionId: string } | { designSessionId: string };
 
 /** Caller holds and has freshly authorized the owner's authority row. These
  * functions deliberately do not infer permission from a stored receipt. */

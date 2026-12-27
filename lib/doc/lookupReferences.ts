@@ -108,10 +108,7 @@ export const LOOKUP_CONTEXT_UNAVAILABLE: LookupValidationContext =
 	});
 
 export type LookupReferenceValidationScope =
-	| "app"
-	| "module"
-	| "form"
-	| "field";
+	"app" | "module" | "form" | "field";
 
 /**
  * Validator provenance copied at extraction time. Names are display-only;

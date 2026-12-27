@@ -169,9 +169,7 @@ function useProjectActionAuthority(): {
  * flight, registration form with no caseId).
  */
 type LoadingState<T extends { kind: string }> =
-	| T
-	| { kind: "idle" }
-	| { kind: "loading" };
+	T | { kind: "idle" } | { kind: "loading" };
 
 /**
  * Subscribe to case-list rows for `(appId, caseType)`. `reload`

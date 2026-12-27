@@ -1948,9 +1948,7 @@ export type ModuleExpressionSlotRef =
 			readonly member: { readonly searchInputUuid: Uuid };
 	  };
 export type ExpressionSlotRef =
-	| FieldExpressionSlotRef
-	| FormExpressionSlotRef
-	| ModuleExpressionSlotRef;
+	FieldExpressionSlotRef | FormExpressionSlotRef | ModuleExpressionSlotRef;
 export type ProseSlotRef =
 	| {
 			readonly entity: "field";

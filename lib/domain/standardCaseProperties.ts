@@ -494,9 +494,7 @@ export function isReservedCaseOperationWrite(write: {
 }
 
 export type WritableStandardCaseProperty =
-	| "case_name"
-	| "external_id"
-	| "location_id";
+	"case_name" | "external_id" | "location_id";
 
 export function isWritableStandardCaseProperty(
 	property: string,

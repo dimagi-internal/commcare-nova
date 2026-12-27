@@ -16,11 +16,18 @@
 
 "use client";
 import dynamic from "next/dynamic";
-import { type ReactNode, useCallback, useRef, useState } from "react";
+import {
+	type ReactNode,
+	useCallback,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import { RejectionInline } from "@/components/builder/RejectionNotice";
 import type { CommitOutcome, ProseTemplate } from "@/lib/domain";
 import type { ProseSlotRef } from "@/lib/domain/expression/types";
 import { useCanEdit, usePreviewing } from "@/lib/session/hooks";
+import { onNewFocusIntent } from "@/lib/ui/hooks/useDeferredFocus";
 
 import type { FieldType } from "./fieldStyles";
 import type { FormatTextControl } from "./useLabelFormatText";
@@ -99,24 +106,40 @@ export function TextEditable({
 		setEditing(false);
 	}, []);
 
-	const handleClick = useCallback((e: React.MouseEvent) => {
-		e.stopPropagation();
-		clickPosRef.current = { x: e.clientX, y: e.clientY };
-		setRejection(undefined);
-		setEditing(true);
+	// Until the lazy editor mounts it cannot see a blur. Cancel a pending
+	// activation if the author has already moved to another control.
+	const pending = useRef<(() => void) | undefined>(undefined);
+	const stopWatching = useCallback(() => {
+		pending.current?.();
+		pending.current = undefined;
 	}, []);
+	useLayoutEffect(() => stopWatching, [stopWatching]);
+	const open = useCallback(
+		(point: { x: number; y: number } | null) => {
+			stopWatching();
+			pending.current = onNewFocusIntent(() => {
+				stopWatching();
+				handleCancel();
+			});
+			clickPosRef.current = point;
+			setRejection(undefined);
+			setEditing(true);
+		},
+		[stopWatching, handleCancel],
+	);
 
 	/** Keyboard activation: Enter or Space activates the inline editor
 	 *  without a click position (cursor lands at end of text). */
-	const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-		if (e.key === "Enter" || e.key === " ") {
-			e.preventDefault();
-			e.stopPropagation();
-			clickPosRef.current = null;
-			setRejection(undefined);
-			setEditing(true);
-		}
-	}, []);
+	const handleKeyDown = useCallback(
+		(e: React.KeyboardEvent) => {
+			if (e.key === "Enter" || e.key === " ") {
+				e.preventDefault();
+				e.stopPropagation();
+				open(null);
+			}
+		},
+		[open],
+	);
 
 	/* Previewing, no save handler, or a view-only Project member, render
 	 * children as-is (static, non-editable). Still wrap in a div with matching
@@ -139,6 +162,7 @@ export function TextEditable({
 					onCancel={handleCancel}
 					fieldType={fieldType}
 					autoFocus
+					onReady={stopWatching}
 					clickPosition={clickPosRef.current}
 					formatText={formatText}
 					proseSlot={proseSlot}
@@ -156,7 +180,10 @@ export function TextEditable({
 			data-text-editable
 			onPointerEnter={() => void loadInlineTextEditor()}
 			onFocus={() => void loadInlineTextEditor()}
-			onClick={handleClick}
+			onClick={(event) => {
+				event.stopPropagation();
+				open({ x: event.clientX, y: event.clientY });
+			}}
 			onKeyDown={handleKeyDown}
 			className="nova-focusable w-full text-left bg-transparent border-none p-0 font-[inherit] rounded-lg px-[5px] py-[5px] transition-colors hover:bg-nova-violet/[0.06] cursor-pointer"
 		>

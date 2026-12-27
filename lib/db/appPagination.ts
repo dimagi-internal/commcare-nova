@@ -1,10 +1,7 @@
 /** Sort orders supported by `listApps`. `searchApps` takes none — Fuse ranks
  *  by relevance, the only sensible ordering for a search. */
 export type AppsSortOrder =
-	| "updated_desc"
-	| "updated_asc"
-	| "name_asc"
-	| "name_desc";
+	"updated_desc" | "updated_asc" | "name_asc" | "name_desc";
 
 /**
  * Structured cursor used to resume enumeration in `listApps`. Discriminated

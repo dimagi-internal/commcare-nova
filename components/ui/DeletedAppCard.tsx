@@ -186,6 +186,4 @@ function formatCountdown(recoverableUntil: Date): string {
 }
 
 type RestoreState =
-	| { type: "idle" }
-	| { type: "restoring" }
-	| { type: "error"; message: string };
+	{ type: "idle" } | { type: "restoring" } | { type: "error"; message: string };

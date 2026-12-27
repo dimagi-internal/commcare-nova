@@ -39,7 +39,7 @@ import { settleAndRelease } from "@/lib/db/credits";
 import { persistResponseSnapshot, upsertThreadTurn } from "@/lib/db/threads";
 import { UsageAccumulator } from "@/lib/db/usage";
 import { LogWriter } from "@/lib/log/writer";
-import { MODEL_CONTEXT_VERSION, MODEL_ROLES } from "@/lib/models";
+import { MODEL_ROLES } from "@/lib/models";
 import { createProject } from "@/lib/projects/manage";
 import {
 	completedPilotCharge,
@@ -57,6 +57,7 @@ import {
 import { remainingTrialBudget } from "./lib/authoringTrialHistory";
 import {
 	answerTrialQuestion,
+	editorTrialMessageMetadata,
 	trialConversationWithResponse,
 } from "./lib/authoringTrialTranscript";
 
@@ -486,10 +487,7 @@ async function main() {
 					tools: agent.tools,
 					generateMessageId: randomUUID,
 					originalMessages: userMessages,
-					messageMetadata: ({ part }) =>
-						part.type === "start"
-							? { model: model.modelId, contextVersion: MODEL_CONTEXT_VERSION }
-							: undefined,
+					messageMetadata: editorTrialMessageMetadata(model.modelId),
 				}),
 				terminateOnError: true,
 			}))

@@ -1,10 +1,10 @@
 /**
  * The MP4 reader the upload gate holds a video to.
  *
- * music-metadata names an MP4 track by its sample entry alone (`<avc1>`,
- * `<hvc1>`, `<mp4v>`), and calls every `mp4a` track AAC whatever its stream
- * holds, while the platforms differ by profile: both play H.264 Baseline,
- * Main and High, and only Android plays HEVC Main and MPEG-4 Part 2 Simple
+ * music-metadata can distinguish MP3 from AAC in an `mp4a` track. The
+ * video check also needs the codec profile and the audio decoder's object
+ * type. Both platforms play H.264 Baseline, Main and High. Only Android
+ * plays HEVC Main and MPEG-4 Part 2 Simple
  * (`lib/domain/multimedia.ts::MEDIA_FORMATS`). So Nova walks the ISO boxes
  * itself: the first top-level `moov`, each `trak`'s handler (`mdia/hdlr`) and
  * its one sample description (`mdia/minf/stbl/stsd`), and in that the

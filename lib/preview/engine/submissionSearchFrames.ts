@@ -39,9 +39,7 @@ export const SEARCH_NOW_FINDS_CASES =
  * - `finds-cases`: the registration a menu offers after an empty Search,
  *   on a Search that found cases, so the worker chooses from its results. */
 export type SearchFrameUnavailableReason =
-	| "unavailable"
-	| "case-not-in-results"
-	| "finds-cases";
+	"unavailable" | "case-not-in-results" | "finds-cases";
 
 const REASON_MESSAGES: Record<SearchFrameUnavailableReason, string> = {
 	unavailable: SEARCH_FRAME_UNAVAILABLE,

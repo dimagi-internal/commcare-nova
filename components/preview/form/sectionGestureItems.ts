@@ -34,10 +34,7 @@ import { formIsSectioned, formOfField } from "@/lib/doc/formSectionVerdicts";
 import type { BlueprintDoc, Uuid } from "@/lib/domain";
 
 export type InsertionContext =
-	| "sectioned-root"
-	| "sectionless-root"
-	| "in-section"
-	| "nested";
+	"sectioned-root" | "sectionless-root" | "in-section" | "nested";
 
 export interface SectionGestureItem {
 	readonly key: "add-section" | "split-form" | "split-section";

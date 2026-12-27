@@ -25,7 +25,7 @@ import {
 	type Node,
 	type SourceFile,
 	SyntaxKind,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 import { describe, expect, it } from "vitest";
 import {
 	readTypeScriptSources,

@@ -206,8 +206,7 @@ import {
  * an unresolvable parent/target the dispatch couldn't act on).
  */
 export type AddCommitOutcome =
-	| { ok: true; uuid: Uuid }
-	| { ok: false; messages: string[] };
+	{ ok: true; uuid: Uuid } | { ok: false; messages: string[] };
 
 export interface StructuredCommitFinding {
 	readonly code: string;
@@ -330,8 +329,7 @@ export type AutomationCommitOutcome =
 	  };
 
 export type AddAutomationCommitOutcome =
-	| { ok: true; uuid: Uuid }
-	| Exclude<AutomationCommitOutcome, { ok: true }>;
+	{ ok: true; uuid: Uuid } | Exclude<AutomationCommitOutcome, { ok: true }>;
 
 /**
  * A patch over one user-collection entity: any subset of its mutable

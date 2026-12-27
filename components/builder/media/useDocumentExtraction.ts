@@ -40,13 +40,14 @@ export function useDocumentExtraction(
 	callbacks.current = { onExtracted, onProgress };
 	const { id, kind } = asset;
 	const storedStatus = initialExtractStatus(asset);
+	const version = asset.extract?.version;
 	const model = useMemo(
 		() =>
 			createDocumentExtraction({
 				asset: {
 					id,
 					kind,
-					extract: storedStatus ? { status: storedStatus } : undefined,
+					extract: storedStatus ? { status: storedStatus, version } : undefined,
 				},
 				enabled: enabled && canManageFiles,
 				mayExtract: mayManageFiles,
@@ -58,6 +59,7 @@ export function useDocumentExtraction(
 			id,
 			kind,
 			storedStatus,
+			version,
 			enabled,
 			canManageFiles,
 			mayManageFiles,
@@ -70,11 +72,20 @@ export function useDocumentExtraction(
 		model.getSnapshot,
 	);
 	useEffect(() => {
-		const unsubscribe = reconciler?.subscribeProjectScopeReset(model.stop);
-		void model.start();
+		// React can replay the effect before dispatch. A removed observer
+		// must never start (and abort) a preparation that nobody claimed.
+		let current = true;
+		const stop = () => {
+			current = false;
+			model.stop();
+		};
+		const unsubscribe = reconciler?.subscribeProjectScopeReset(stop);
+		queueMicrotask(() => {
+			if (current) void model.start();
+		});
 		return () => {
 			unsubscribe?.();
-			model.stop();
+			stop();
 		};
 	}, [model, reconciler]);
 	const retry = useCallback(() => {

@@ -246,7 +246,7 @@ export const VirtualFormList = memo(function VirtualFormList({
 		}),
 	);
 
-	const virtualizer = useVirtualizer({
+	const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement, string>({
 		count: rows.length,
 		getScrollElement: () => scrollerRef.current,
 		estimateSize,

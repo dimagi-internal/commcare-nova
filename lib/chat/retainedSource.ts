@@ -26,10 +26,7 @@ export const retainedSourceSchema = z.strictObject({
 });
 export type RetainedSource = z.infer<typeof retainedSourceSchema>;
 export type SourceProvenance =
-	| "admitted"
-	| "verified-legacy"
-	| "migration-baseline"
-	| "unavailable";
+	"admitted" | "verified-legacy" | "migration-baseline" | "unavailable";
 export interface RetainedSourceReference {
 	readonly messageId: string;
 	readonly assetId: string;

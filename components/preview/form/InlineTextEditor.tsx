@@ -45,6 +45,7 @@ import {
 	Fragment,
 	useCallback,
 	useEffect,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -104,7 +105,9 @@ import {
 	proseTemplateToMarkdown,
 } from "@/lib/tiptap/markdownExtensions";
 import {
+	captureProseComposition,
 	dismissProseSuggestion,
+	focusProseEditor,
 	proseEditorId,
 	prosePickerIsOpen,
 } from "@/lib/tiptap/proseReferenceEditing";
@@ -133,6 +136,8 @@ interface InlineTextEditorProps {
 	fieldType: FieldType;
 	/** Whether to auto-focus the editor on mount. */
 	autoFocus?: boolean;
+	/** The editable surface is mounted and can take over from the opener. */
+	onReady?: () => void;
 	/** Viewport coordinates of the click that activated this editor. When
 	 *  provided, the cursor is placed at the corresponding text position
 	 *  instead of jumping to the end of the field. */
@@ -419,6 +424,7 @@ export function InlineTextEditor({
 	onCancel,
 	fieldType,
 	autoFocus,
+	onReady,
 	clickPosition,
 	formatText,
 	proseSlot,
@@ -447,6 +453,7 @@ export function InlineTextEditor({
 			onCancel={onCancel}
 			fieldType={fieldType}
 			autoFocus={swapped || autoFocus}
+			onReady={onReady}
 			clickPosition={swapped ? null : clickPosition}
 			formatText={formatText}
 			proseSlot={proseSlot}
@@ -462,6 +469,7 @@ function InlineTextEditorSurface({
 	onCancel,
 	fieldType,
 	autoFocus,
+	onReady,
 	clickPosition,
 	formatText,
 	proseSlot,
@@ -653,29 +661,11 @@ function InlineTextEditorSurface({
 		},
 	});
 
-	/* One-shot cursor placement on mount. Pure selection mutation, does not
-	 * instantiate new React NodeViews, so it's safe to dispatch from a React
-	 * effect (unlike a content-replacing transaction, which creates NodeViews
-	 * whose `ReactRenderer` constructor calls `flushSync` and errors inside the
-	 * CommitContext that wraps passive-effect flushes in React 19).
-	 *
-	 * When a click position is provided, `posAtCoords` maps viewport coords to a
-	 * document position so the cursor lands where the user clicked rather than
-	 * jumping to the end of the field. */
-	useEffect(() => {
-		if (!editor || !autoFocus) return;
-		if (clickPosition) {
-			const pos = editor.view.posAtCoords({
-				left: clickPosition.x,
-				top: clickPosition.y,
-			});
-			if (pos) {
-				editor.commands.focus(pos.pos);
-				return;
-			}
-		}
-		editor.commands.focus("end");
-	}, [editor, autoFocus, clickPosition]);
+	useLayoutEffect(() => {
+		if (!editor) return;
+		onReady?.();
+		if (autoFocus) focusProseEditor(editor, clickPosition);
+	}, [editor, autoFocus, clickPosition, onReady]);
 
 	/** Write the label's Format text setting. A landed write changes the
 	 *  stored setting, and the parent swaps in the other editor. */
@@ -720,7 +710,7 @@ function InlineTextEditorSurface({
 	/** Keep formatting: close the question and hand the cursor back. */
 	const keepFormatting = useCallback(() => {
 		setConfirming(false);
-		editor?.commands.focus();
+		editor?.view.focus();
 	}, [editor]);
 
 	if (!editor) return null;
@@ -741,7 +731,11 @@ function InlineTextEditorSurface({
 					{/* Text styling + preview-markdown on a single wrapper: matches the
 					 * static LabelContent structure for flipbook parity. */}
 					<div className={`preview-markdown ${FIELD_STYLES[fieldType]}`}>
-						<Tiptap.Content />
+						<Tiptap.Content
+							onKeyDownCapture={(event) => {
+								captureProseComposition(editor, event);
+							}}
+						/>
 					</div>
 					{formatText && plain && (
 						<p

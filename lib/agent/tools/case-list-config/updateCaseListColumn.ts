@@ -71,8 +71,7 @@ export interface UpdateCaseListColumnSuccess {
 }
 
 export type UpdateCaseListColumnResult =
-	| UpdateCaseListColumnSuccess
-	| { error: string };
+	UpdateCaseListColumnSuccess | { error: string };
 
 export const updateCaseListColumnTool = {
 	description:

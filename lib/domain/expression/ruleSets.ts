@@ -478,8 +478,7 @@ export function positionedRestoredSearchProperty(expression: Expression) {
 }
 
 type RestoredCaseMatchValue =
-	| { kind: "text"; value: string }
-	| { kind: "property"; value: string };
+	{ kind: "text"; value: string } | { kind: "property"; value: string };
 
 function restoredCaseTextComparison(
 	expression: Expression,
@@ -946,10 +945,7 @@ export function valueExpressionKindResultClass(
 }
 
 export type RecordPosition =
-	| "condition"
-	| "value"
-	| "case-node-test"
-	| "column-output";
+	"condition" | "value" | "case-node-test" | "column-output";
 /**
  * Whether `expression` stands in a record `position`. A condition stands
  * where a condition belongs and a value where a value belongs; `if` and

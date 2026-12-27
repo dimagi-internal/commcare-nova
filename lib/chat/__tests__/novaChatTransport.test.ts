@@ -3,7 +3,7 @@ import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import { testMediaAssetId } from "@/__tests__/helpers/uuid";
 import { chatRequestIsRedrive } from "@/components/chat/chatLifecycle";
-import type { NovaUIMessage } from "../attachmentRefs";
+import { attachmentRefSchema, type NovaUIMessage } from "../attachmentRefs";
 import { type InputRound, inputRoundSchema } from "../inputRound";
 import { createInputRoundContinuation } from "../inputRoundContinuation";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../novaChatTransport";
 import {
 	incomingSourceReferences,
-	removeRejectedSources,
+	retrySourceMessages,
 	SourceAdmissionRejectionError,
 } from "../sourceAdmission";
 
@@ -92,8 +92,6 @@ describe("continuation through Nova's installed SDK transport", () => {
 			id: "thread",
 			messages,
 			transport,
-			sendAutomaticallyWhen: ({ messages }) =>
-				continuation.claimAutomatic(messages),
 		});
 		try {
 			// The card's synchronous claim precedes the SDK's asynchronous send.
@@ -164,8 +162,6 @@ describe("continuation through Nova's installed SDK transport", () => {
 						inputRoundSchema.parse((part.data as { round: unknown }).round),
 					);
 			},
-			sendAutomaticallyWhen: ({ messages }) =>
-				continuation.claimAutomatic(messages),
 		});
 		try {
 			await chat.sendMessage();
@@ -203,6 +199,52 @@ describe("continuation through Nova's installed SDK transport", () => {
 		},
 	);
 });
+
+it.each([
+	[201, 2_000],
+	[200, 2_001],
+])(
+	"refreshed file headers respect each request limit independently (%i and %i)",
+	(titleLength, summaryLength) => {
+		const assetId = testMediaAssetId("repaired-header");
+		const original = {
+			assetId,
+			kind: "text" as const,
+			filename: "clinic.txt",
+			mimeType: "text/plain",
+			title: "Previous title",
+			summary: "Earlier",
+		};
+		const message: NovaUIMessage = {
+			id: "first",
+			role: "user",
+			parts: [{ type: "text", text: "Review this document" }],
+			metadata: { attachments: [original] },
+		};
+		const header = {
+			title: "a".repeat(titleLength),
+			summary: "b".repeat(summaryLength),
+		};
+		const messages = retrySourceMessages(
+			[message, { ...message, id: "second" }],
+			{
+				code: "source_not_admitted",
+				error: "Unavailable",
+				references: [{ messageId: "second", assetId }],
+			},
+			new Map([[assetId, header]]),
+		);
+		expect(messages[0]).toEqual(message);
+		const repaired = attachmentRefSchema.parse(
+			messages[1].metadata?.attachments?.[0],
+		);
+		expect(repaired.assetId).toBe(assetId);
+		expect(repaired.title).toBe(titleLength === 200 ? header.title : undefined);
+		expect(repaired.summary).toBe(
+			summaryLength === 2_000 ? header.summary : undefined,
+		);
+	},
+);
 
 it.each(["http", "stream", "resume"])(
 	"retains %s rejected source refs until explicit removal and resends without altering historical files",
@@ -288,9 +330,10 @@ it.each(["http", "stream", "resume"])(
 			expect(requests).toHaveLength(1);
 			if (!(chat.error instanceof SourceAdmissionRejectionError))
 				throw new Error("Expected source refusal");
-			chat.messages = removeRejectedSources(
+			chat.messages = retrySourceMessages(
 				chat.messages,
 				chat.error.rejection,
+				"remove",
 			);
 			chat.clearError();
 			await chat.sendMessage();
@@ -387,18 +430,18 @@ it("restores a saved question and its earlier steps on the same Chat after a col
 		chat.messages = restored;
 		expect(chat.messages).toEqual(saved);
 		expect(continuation.activationId).toBe(activation);
-		await chat.addToolOutput({
-			tool: "askQuestions",
-			toolCallId: "ask",
-			output: { "0": "Nurses" },
+		const answered = continuation.answerQuestion(chat.messages, "ask", {
+			"0": "Nurses",
 		});
+		if (!answered) throw new Error("Missing restored card");
+		chat.messages = answered;
 		expect(continuation.claimAutomatic(chat.messages)).toBe(true);
 	} finally {
 		await chat.stop();
 	}
 });
 
-it("sends a last answer clicked before renewal finishes without reusing recovery flags", async () => {
+it("sends the last answer after renewal closes without reusing recovery flags", async () => {
 	const checkpoint = { kind: "questions" as const, id: "c".repeat(64) };
 	const continuation = createInputRoundContinuation({
 		expiredBuildPause: checkpoint,
@@ -488,34 +531,38 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 			if (type === "data-input-round")
 				continuation.adopt(inputRoundSchema.parse(value.round));
 		},
-		sendAutomaticallyWhen: ({ messages }) =>
-			continuation.claimAutomatic(messages),
 	});
 	const send = chat.sendMessage(undefined, { body: { redrive: true } });
-	let readHeldDuringAnswer: () => boolean;
 	try {
-		await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
-		readHeldDuringAnswer = continuation.guardTranscriptRead();
-		await chat.addToolOutput({
-			tool: "askQuestions",
-			toolCallId: "ask",
-			output: { "0": "Nurses" },
-		});
-		expect(requests).toHaveLength(1);
-		expect(readHeldDuringAnswer()).toBe(true);
-	} finally {
-		release.resolve();
 		try {
-			await send;
+			await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
+			expect(chat.status).not.toBe("ready");
+			expect(requests).toHaveLength(1);
 		} finally {
-			await chat.stop();
+			release.resolve();
+			await send;
 		}
+		expect(chat.status).toBe("ready");
+		expect(requests).toHaveLength(1);
+		const readBeforeAnswer = continuation.guardTranscriptRead();
+		expect(
+			chatRequestIsRedrive("submit-message", { redrive: true }, continuation),
+		).toBe(false);
+		const answered = continuation.answerQuestion(chat.messages, "ask", {
+			"0": "Nurses",
+		});
+		if (!answered) throw new Error("Missing renewed card");
+		chat.messages = answered;
+		expect(continuation.claimAutomatic(answered)).toBe(true);
+		await chat.sendMessage();
+		expect(readBeforeAnswer()).toBe(false);
+		expect(chat.error).toBeUndefined();
+	} finally {
+		await chat.stop();
 	}
-	expect(chat.error).toBeUndefined();
 	expect(heals).toEqual([false, false]);
-	expect(readHeldDuringAnswer()).toBe(false);
 	expect(requests).toHaveLength(2);
-	expect(receivedBodies[1]).toEqual({ redrive: true });
+	expect(receivedBodies[1]).toBeUndefined();
 	expect(requests[0]).toMatchObject({
 		expiredBuildPauseId: checkpoint.id,
 		redrive: true,

@@ -35,10 +35,7 @@ export type RunSummaryTarget = GenerationTarget;
  * - `"failed"` — the transaction threw; nothing was written.
  */
 export type RunSummaryWriteAction =
-	| "created"
-	| "incremented"
-	| "overwritten"
-	| "failed";
+	"created" | "incremented" | "overwritten" | "failed";
 
 interface DurableRunSummaryContributionMetrics {
 	readonly stepCount: number;

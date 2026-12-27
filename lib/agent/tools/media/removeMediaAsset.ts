@@ -51,8 +51,7 @@ export type RemoveMediaAssetInput = z.infer<typeof removeMediaAssetInputSchema>;
 
 /** A completed deletion or a refusal. */
 export type RemoveMediaAssetResult =
-	| { removed: true; assetId: string; filename: string }
-	| { error: string };
+	{ removed: true; assetId: string; filename: string } | { error: string };
 
 export const removeMediaAssetTool = {
 	description:

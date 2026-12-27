@@ -147,11 +147,7 @@ interface AttachmentControlProps
 }
 
 type AttachmentIntent =
-	| "idle"
-	| "queued-upload"
-	| "uploading"
-	| "queued-clear"
-	| "queued-retarget";
+	"idle" | "queued-upload" | "uploading" | "queued-clear" | "queued-retarget";
 
 function intentForDraft(
 	draft: AttachmentSlotDraft | undefined,

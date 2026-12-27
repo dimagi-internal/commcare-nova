@@ -1,5 +1,9 @@
 /**
- * Deploy-crossing history repair for the chat route.
+ * Model history repair for the chat route. The stored transcript is unchanged.
+ *
+ * A provider interruption can leave a hosted tool search with no input
+ * or no result. The UI accepts an error card for either. The Responses
+ * adapter requires a complete search call and output when replaying it.
  *
  * A thread's history can carry assistant tool parts the CURRENT tool
  * surface no longer accepts, two ways:
@@ -40,6 +44,13 @@
 
 import { safeValidateUIMessages, type ToolSet, type UIMessage } from "ai";
 
+/** Encrypted reasoning must keep its original following item. If we drop
+ * that tool, drop the immediately preceding reasoning too. Never cross
+ * another item or step into the reasoning a later question needs. */
+function dropPairedReasoning(parts: UIMessage["parts"]): void {
+	while (parts.at(-1)?.type === "reasoning") parts.pop();
+}
+
 export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 	messages: M[],
 	tools: ToolSet,
@@ -61,7 +72,18 @@ export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 			out.push(m);
 			continue;
 		}
-		let parts = [...m.parts];
+		let parts: MessagePart[] = [];
+		for (const part of m.parts) {
+			if (
+				(part.type === "tool-toolSearch" ||
+					(part.type === "dynamic-tool" && part.toolName === "toolSearch")) &&
+				(part.state !== "output-available" || part.preliminary)
+			) {
+				dropPairedReasoning(parts);
+				continue;
+			}
+			parts.push(part);
+		}
 		// Only a message carrying typed tool parts can fail the schema
 		// probe — everything else validates trivially.
 		if (parts.some((p) => p.type.startsWith("tool-"))) {
@@ -81,6 +103,8 @@ export async function sanitizeHistoricalToolParts<M extends UIMessage>(
 					const single = await probe({ ...m, parts: [p] });
 					if (single.success) {
 						kept.push(applyNativeConversion(p, single.data[0]?.parts[0]));
+					} else {
+						dropPairedReasoning(kept);
 					}
 				}
 				parts = kept;

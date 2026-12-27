@@ -1,9 +1,13 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { streamText, toUIMessageStream, type UIMessageChunk } from "ai";
+import {
+	streamText,
+	toUIMessageStream,
+	type UIMessage,
+	type UIMessageChunk,
+} from "ai";
 import { expect, it } from "vitest";
-import { z } from "zod";
 import { respondWithParts } from "@/lib/agent/__tests__/responsesParts";
 import {
 	respondWithObject,
@@ -12,6 +16,7 @@ import {
 import { projectArchitectHistory } from "@/lib/agent/architectHistory";
 import { productionModelStep } from "@/lib/agent/modelStep";
 import { createNovaOpenAI } from "@/lib/agent/openaiProvider";
+import { askQuestionsTool } from "@/lib/agent/tools/askQuestions";
 import { MODEL_ROLES, reasoningProviderOptions } from "@/lib/models";
 import { standardPilotTransport } from "../authoringPilotLedger";
 import {
@@ -23,6 +28,7 @@ import {
 } from "../authoringTrialConfig";
 import {
 	answerTrialQuestion,
+	editorTrialMessageMetadata,
 	foldTrialChunks,
 	trialConversationWithResponse,
 } from "../authoringTrialTranscript";
@@ -141,7 +147,64 @@ it("refuses changed roles, unbounded runtime, or changed resume provenance", asy
 	}
 });
 
+const question = {
+	header: "Records",
+	questions: [
+		{
+			question: "Keep prior records?",
+			options: [{ label: "Yes" }, { label: "No" }],
+		},
+	],
+};
+
+it("answers just the pending trial card when a call ID was reused", () => {
+	const call = {
+		type: "tool-askQuestions" as const,
+		toolCallId: "repeated",
+		input: question,
+	};
+	const prior: UIMessage = {
+		role: "assistant",
+		id: "old",
+		parts: [{ ...call, state: "output-available", output: { "0": "No" } }],
+	};
+	const pending: UIMessage = {
+		role: "assistant",
+		id: "new",
+		parts: [{ ...call, state: "input-available" }],
+	};
+	const answers = { "0": "Yes" };
+	const answered = answerTrialQuestion(
+		[prior, pending],
+		call.toolCallId,
+		answers,
+	);
+	expect(answered[0]).toStrictEqual(prior);
+	expect(answered[1].parts).toMatchObject([
+		{ state: "output-available", output: answers },
+	]);
+	expect(pending.parts[0]).toMatchObject({ state: "input-available" });
+	for (const messages of [
+		[prior],
+		[
+			pending,
+			{
+				role: "user" as const,
+				id: "newer",
+				parts: [{ type: "text" as const, text: "Other changes" }],
+			},
+		],
+		[{ ...pending, parts: [...pending.parts, ...pending.parts] }],
+	]) {
+		expect(() =>
+			answerTrialQuestion(messages, call.toolCallId, answers),
+		).toThrow(/no matching question/);
+	}
+});
+
 it("retains the SDK question identity when folding and answering a completed trial transcript", async () => {
+	const model = MODEL_ROLES.followUpEditor.modelId;
+	const tools = { askQuestions: askQuestionsTool };
 	const chunks: UIMessageChunk[] = [];
 	await withResponsesPeer(
 		(_request, response) => {
@@ -152,7 +215,7 @@ it("retains the SDK question identity when folding and answering a completed tri
 						type: "tool",
 						name: "askQuestions",
 						callId: "ordinary-question",
-						input: { question: "Keep prior records?" },
+						input: question,
 					},
 				],
 				1,
@@ -160,17 +223,17 @@ it("retains the SDK question identity when folding and answering a completed tri
 		},
 		async (provider) => {
 			const result = streamText({
-				model: provider(MODEL_ROLES.followUpEditor.modelId),
+				model: provider(model),
 				messages: [{ role: "user", content: "Help with the app." }],
-				tools: {
-					askQuestions: { inputSchema: z.object({ question: z.string() }) },
-				},
+				tools,
 				providerOptions: reasoningProviderOptions("xhigh"),
 				maxRetries: 0,
 			});
 			const reader = toUIMessageStream({
 				stream: result.stream,
 				generateMessageId: () => "server-response",
+				tools,
+				messageMetadata: editorTrialMessageMetadata(model),
 			}).getReader();
 			try {
 				for (;;) {
@@ -184,7 +247,10 @@ it("retains the SDK question identity when folding and answering a completed tri
 		},
 	);
 	const response = await foldTrialChunks(chunks);
-	expect(response?.id).toBe("server-response");
+	expect(response).toMatchObject({
+		id: "server-response",
+		metadata: { model },
+	});
 	if (!response) throw new Error("Missing SDK response.");
 	const answered = answerTrialQuestion([response], "ordinary-question", {
 		"0": "Keep them.",
@@ -196,7 +262,7 @@ it("retains the SDK question identity when folding and answering a completed tri
 				type: "tool-askQuestions",
 				toolCallId: "ordinary-question",
 				state: "output-available",
-				input: { question: "Keep prior records?" },
+				input: question,
 				output: { "0": "Keep them." },
 			}),
 		]),
@@ -206,10 +272,8 @@ it("retains the SDK question identity when folding and answering a completed tri
 	);
 	const history = await projectArchitectHistory({
 		messages: answered,
-		model: MODEL_ROLES.followUpEditor.modelId,
-		tools: {
-			askQuestions: { inputSchema: z.object({ question: z.string() }) },
-		},
+		model,
+		tools,
 	});
 	expect(history.modelMessages).toEqual(
 		expect.arrayContaining([
@@ -224,6 +288,24 @@ it("retains the SDK question identity when folding and answering a completed tri
 			}),
 		]),
 	);
+	// Older transcripts may lack a model stamp. Preserve the dialogue
+	// without sending a tool result that the current model cannot pair.
+	const legacy = await projectArchitectHistory({
+		messages: [{ ...answered[0], metadata: undefined }],
+		model,
+		tools,
+	});
+	expect(legacy.modelMessages).toMatchObject([
+		{
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					text: expect.stringContaining("Keep prior records?\n→ Keep them."),
+				},
+			],
+		},
+	]);
 	const continued = await foldTrialChunks(
 		[
 			{ type: "start", messageId: "server-response" },

@@ -92,12 +92,7 @@ import { isDeeplySettled } from "./settled";
 
 /** A key part held by value. */
 export type KeyPrimitive =
-	| string
-	| number
-	| boolean
-	| bigint
-	| null
-	| undefined;
+	string | number | boolean | bigint | null | undefined;
 
 /**
  * A key part held by identity: an object the caller vouches never changes

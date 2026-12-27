@@ -83,8 +83,7 @@ export interface PreviewMenuSource extends ModuleHierarchySource {
  *  document): the document itself, or a menu source carrying it. The
  *  session's order of choices reads it. */
 export type PreviewSessionSource =
-	| (PreviewMenuSource & { readonly doc: BlueprintDoc })
-	| BlueprintDoc;
+	(PreviewMenuSource & { readonly doc: BlueprintDoc }) | BlueprintDoc;
 
 function sessionDocument(source: PreviewSessionSource): BlueprintDoc {
 	return "doc" in source ? source.doc : source;

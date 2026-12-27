@@ -86,6 +86,7 @@ import {
 	createMarkdownEditorExtensions,
 	getMarkdownContent,
 } from "@/lib/tiptap/markdownExtensions";
+import { captureProseComposition } from "@/lib/tiptap/proseReferenceEditing";
 
 interface OptionalMarkdownRowProps {
 	readonly label: string;
@@ -249,7 +250,11 @@ export function OptionalMarkdownRow({
 					{/* preview-markdown typography so the WYSIWYG text renders
 					 *  exactly like the canvas's PreviewMarkdown output. */}
 					<div className="preview-markdown text-nova-text">
-						<Tiptap.Content />
+						<Tiptap.Content
+							onKeyDownCapture={(event) => {
+								captureProseComposition(editor, event);
+							}}
+						/>
 					</div>
 				</div>
 			</Tiptap>

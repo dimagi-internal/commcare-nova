@@ -456,17 +456,23 @@ test("replacing a custom Search match names both properties before it changes th
 	const original = await current();
 	await page.locator(`[data-case-search-field="${original.uuid}"]`).click();
 	const dialog = page.getByRole("alertdialog");
+	const match = page.getByRole("button", {
+		name: "Search field 1 match: Custom condition",
+	});
 	for (const action of ["Cancel", "Replace"]) {
-		await page
-			.getByRole("button", { name: "Search field 1 match: Custom condition" })
-			.click();
+		await match.click();
 		await page.getByRole("menuitemradio", { name: /Exact value/ }).click();
 		await expect(dialog).toContainText(
 			"This field will search “case_name” instead of “_number”.",
 		);
+		await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
 		await dialog.getByRole("button", { name: action, exact: true }).click();
 		await expect(dialog).toHaveCount(0);
-		if (action === "Cancel") expect(await current()).toEqual(original);
+		if (action === "Cancel") {
+			await expect(match).toBeFocused();
+			await expect(match).toHaveAttribute("aria-expanded", "false");
+			expect(await current()).toEqual(original);
+		}
 	}
 	await expect.poll(current).toMatchObject({
 		kind: "simple",
@@ -859,6 +865,7 @@ test("native Search date-range conversion keeps the saved default until confirma
 	expect(await savedModule(page)).toEqual(before);
 	await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
 	await expect(match).toBeFocused();
+	await expect(match).toHaveAttribute("aria-expanded", "false");
 	expect(await savedModule(page)).toEqual(before);
 	await match.click();
 	await page.getByRole("menuitemradio", { name: /Between dates/ }).click();
@@ -955,10 +962,32 @@ test("native compatible Search type edit preserves its saved match and starting 
 		.click();
 	await page.getByRole("menuitemradio", { name: /^Barcode/ }).click();
 	await expect(page.getByRole("alertdialog")).toHaveCount(0);
+	await expect(
+		page.getByRole("button", { name: /Search field 1 type: Barcode/ }),
+	).toHaveAttribute("aria-expanded", "false");
 	expect((await savedModule(page)).caseListConfig.searchInputs[0]).toEqual({
 		...before,
 		type: "barcode",
 	});
+});
+
+test("a Search requirement closes the menu and returns the keyboard to the changed control", async ({
+	page,
+}) => {
+	await page.goto(`${peer.origin}?scenario=search-text`);
+	await selectSearchInput(page);
+	const trigger = page.getByRole("button", {
+		name: /Search field 1 required:/,
+	});
+	await trigger.press("Enter");
+	await page
+		.getByRole("menuitemradio", { name: /^Always required/ })
+		.press("Enter");
+	await expect(trigger).toHaveAccessibleName(
+		"Search field 1 required: Always required",
+	);
+	await expect(trigger).toHaveAttribute("aria-expanded", "false");
+	await expect(trigger).toBeFocused();
 });
 
 test("native selection confirmation rechecks consequences after a peer edit", async ({
@@ -1125,9 +1154,105 @@ test("native Search explains an unmatched address topic and can replace it with 
 			parts: ["city"],
 		});
 	await expect(control("Find an address")).toBeVisible();
+	// Adding one fallback completes the choice. Each address part has its
+	// own menu, so the next edit can go straight to the new part.
+	const add = control("Add fallback");
+	await add.click();
+	await page
+		.getByRole("menuitemradio", { name: "region", exact: true })
+		.click();
+	await expect(add).toHaveAttribute("aria-expanded", "false");
+	await expect(add).toBeFocused();
+	// Move away while the first menu is closing. Its exit must not take
+	// focus back from another control.
+	const city = control("Address part · city");
+	await city.press("Enter");
+	const menu = page.locator('[role="menu"]');
+	await expect(menu).toBeVisible();
+	await page.keyboard.press("Escape");
+	await control("Find an address").focus();
+	await expect(menu).toHaveCount(0);
+	await expect(control("Find an address")).toBeFocused();
+	await control("If unavailable · region").press("Enter");
+	await page
+		.getByRole("menuitemradio", { name: "country", exact: true })
+		.press("Enter");
+	const fallback = control("If unavailable · country");
+	await expect(fallback).toHaveAttribute("aria-expanded", "false");
+	await expect(fallback).toBeFocused();
+	const parts = async () =>
+		(await savedModule(page)).caseListConfig.searchInputs[2].addressReceiver
+			.parts;
+	await expect.poll(parts).toEqual(["city", "country"]);
+	// The return target for a removed trigger can't depend on the previous menu.
+	await control("Find an address").click();
+	await page
+		.getByRole("menuitemradio", { name: "No address field", exact: true })
+		.press("Escape");
+	await expect(control("Find an address")).toBeFocused();
+	await fallback.press("Enter");
+	await page
+		.getByRole("menuitemradio", { name: "Remove fallback", exact: true })
+		.press("Enter");
+	await expect.poll(parts).toEqual(["city"]);
+	await expect(fallback).toHaveCount(0);
+	await expect(add).toBeFocused();
 	expect((await savedModule(page)).caseListConfig.searchInputs[3]).toEqual(
 		before[3],
 	);
+});
+
+test("native Search retires a fallback menu when a teammate removes its part", async ({
+	page,
+}) => {
+	await page.goto(`${peer.origin}?scenario=search-address-fallbacks`);
+	const field = (await savedModule(page)).caseListConfig.searchInputs[2];
+	await page.locator(`[data-case-search-field="${field.uuid}"]`).click();
+	const button = (name: string) =>
+		page.getByRole("button", { name, exact: true });
+	const add = button("Add fallback");
+	const remove = page.getByRole("menuitemradio", {
+		name: "Remove fallback",
+		exact: true,
+	});
+	// An imported address can repeat a part and include extra parts.
+	const region = button("If unavailable · region");
+	await expect(region).toHaveCount(2);
+	await region.first().press("Enter");
+	await page
+		.getByRole("menuitemradio", { name: "country", exact: true })
+		.press("Enter");
+	await expect(button("If unavailable · country")).toBeFocused();
+	await expect(region).toHaveCount(1);
+	expect(
+		(await savedModule(page)).caseListConfig.searchInputs[2].addressReceiver
+			.parts,
+	).toEqual(["city", "country", ...field.addressReceiver.parts.slice(2)]);
+	await button("If unavailable · legacy").press("Enter");
+	await remove.press("Enter");
+	await expect(add).toHaveCount(0);
+	await expect(button("If unavailable · country short")).toBeFocused();
+	await page.keyboard.press("Enter");
+	await remove.press("Enter");
+	await expect(add).toBeFocused();
+	await add.press("Enter");
+	await page
+		.getByRole("menuitemradio", { name: "country short", exact: true })
+		.press("Enter");
+	await expect(add).toHaveCount(0);
+	await expect(button("If unavailable · country short")).toBeFocused();
+	await region.press("Enter");
+	await expect(remove).toBeVisible();
+	await page.evaluate(() =>
+		window.dispatchEvent(new Event("native-peer-remove-region")),
+	);
+	await expect(region).toHaveCount(0);
+	await expect(remove).toHaveCount(0);
+	await expect(button("If unavailable · state long")).toHaveAttribute(
+		"aria-expanded",
+		"false",
+	);
+	await expect(add).toBeVisible();
 });
 
 test("native Search address removal reviews, retargets and clears links", async ({

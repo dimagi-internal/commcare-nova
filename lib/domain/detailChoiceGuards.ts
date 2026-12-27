@@ -16,11 +16,7 @@ import {
 import type { Uuid } from "./uuid";
 
 export type DetailChoiceGuard =
-	| "restorable"
-	| "choice"
-	| "saved"
-	| "former"
-	| "both";
+	"restorable" | "choice" | "saved" | "former" | "both";
 export type DetailChoiceGuards = ReadonlyMap<Uuid, DetailChoiceGuard>;
 
 // An ordinary translation follows the property everywhere. A Details

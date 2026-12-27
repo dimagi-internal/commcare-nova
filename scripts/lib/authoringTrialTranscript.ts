@@ -1,4 +1,15 @@
 import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import { withTrailingQuestionAnswer } from "@/lib/chat/inputRoundContinuation";
+import { MODEL_CONTEXT_VERSION } from "@/lib/models";
+
+/** Continuations can replay a question as a tool call only when the
+ * recorded editor model matches the model handling the answer. */
+export function editorTrialMessageMetadata(model: string) {
+	return ({ part }: { part: { type: string } }) =>
+		part.type === "start"
+			? { model, contextVersion: MODEL_CONTEXT_VERSION }
+			: undefined;
+}
 
 /** Fold the actual emitted SDK chunks. This makes the completed fixture
  * browsable; it does not exercise the HTTP stream/reconnect lifecycle. */
@@ -33,22 +44,13 @@ export function trialConversationWithResponse(
 }
 
 /** Apply an ordinary answer to the exact server-produced question message. */
-export function answerTrialQuestion<T extends UIMessage>(
-	messages: readonly T[],
+export function answerTrialQuestion<Metadata>(
+	messages: readonly UIMessage<Metadata>[],
 	toolCallId: string,
 	answers: Record<string, string>,
-): T[] {
-	let matched = false;
-	const result = messages.map((message) => ({
-		...message,
-		parts: message.parts.map((part) => {
-			if (part.type !== "tool-askQuestions" || part.toolCallId !== toolCallId)
-				return part;
-			matched = true;
-			return { ...part, state: "output-available" as const, output: answers };
-		}),
-	}));
-	if (!matched)
+): UIMessage<Metadata>[] {
+	const result = withTrailingQuestionAnswer(messages, toolCallId, answers);
+	if (!result)
 		throw new Error("The saved transcript has no matching question.");
-	return result as T[];
+	return result;
 }

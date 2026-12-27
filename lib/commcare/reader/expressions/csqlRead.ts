@@ -2912,8 +2912,7 @@ function representabilityClaim(
 }
 
 type BindingFailure =
-	| Refusal
-	| { readonly unrecognized: true; readonly reason: string };
+	Refusal | { readonly unrecognized: true; readonly reason: string };
 
 /** The checker's and representability's refusal of a bound row, as its claim. */
 function refusalOf(

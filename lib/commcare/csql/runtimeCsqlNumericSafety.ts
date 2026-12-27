@@ -16,8 +16,7 @@ import {
 import type { WireExpr } from "../xpath/wire/tree";
 
 export type RuntimeCsqlNumericConstraint =
-	| "whole-number"
-	| "nonnegative-whole-number";
+	"whole-number" | "nonnegative-whole-number";
 
 export type CsqlNumericValueClassification =
 	| { readonly kind: "static-valid"; readonly value: number }
@@ -31,8 +30,7 @@ export type CsqlNumericValueClassification =
 	| { readonly kind: "unsupported" };
 
 type CsqlCalendarQuantity =
-	| CsqlNumericValueClassification
-	| { readonly kind: "server-number" };
+	CsqlNumericValueClassification | { readonly kind: "server-number" };
 
 /** CCHQ calendar shifts accept integral quantities only. */
 export function classifyCalendarDateAddQuantity(

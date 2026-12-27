@@ -56,11 +56,7 @@ export interface XPathWorkerEvaluationTools {
 }
 
 export type AsyncXPathWorkerFunction =
-	| "decrypt-string"
-	| "encrypt-string"
-	| "regex"
-	| "replace"
-	| "sleep";
+	"decrypt-string" | "encrypt-string" | "regex" | "replace" | "sleep";
 
 /**
  * Parse-time routing signal for callers that must not enter the synchronous

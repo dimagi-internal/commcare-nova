@@ -11,7 +11,9 @@ import {
 	globalFilteringFeature,
 	rowSortingFeature,
 	type SortingState,
-	sortFns,
+	sortFn_alphanumeric,
+	sortFn_datetime,
+	sortFn_text,
 	tableFeatures,
 	useTable,
 } from "@tanstack/react-table";
@@ -26,16 +28,19 @@ import { formatCurrency } from "@/lib/utils/format";
 
 // ── Table Features ───────────────────────────────────────────────
 
-// The full built-in sortFns registry keeps `sortFn: "auto"` resolving per
-// column data type (text/alphanumeric/datetime), matching v8's behavior;
-// without a registry every auto column would fall back to basic sorting.
+// Auto sorting looks up text and alphanumeric by name. Numeric columns
+// use the built-in basic comparison. Last active requests datetime explicitly.
 const features = tableFeatures({
 	rowSortingFeature,
 	columnFilteringFeature,
 	globalFilteringFeature,
 	sortedRowModel: createSortedRowModel(),
 	filteredRowModel: createFilteredRowModel(),
-	sortFns,
+	sortFns: {
+		alphanumeric: sortFn_alphanumeric,
+		datetime: sortFn_datetime,
+		text: sortFn_text,
+	},
 });
 
 const columnHelper = createColumnHelper<typeof features, AdminUserRow>();
@@ -200,14 +205,7 @@ function SortIndicator({ direction }: { direction: false | "asc" | "desc" }) {
 
 // ── User Table ───────────────────────────────────────────────────
 
-/**
- * Interactive admin user table with sorting, filtering, and row navigation.
- *
- * Client component because it manages table state (sorting, search filter)
- * and handles row click/keyboard navigation via useExternalNavigate.
- */
-export function UserTable({ users }: { users: AdminUserRow[] }) {
-	const navigate = useExternalNavigate();
+export function useUserTable(users: AdminUserRow[]) {
 	const [sorting, setSorting] = useState<SortingState>([
 		{ id: "last_active_at", desc: true },
 	]);
@@ -221,6 +219,13 @@ export function UserTable({ users }: { users: AdminUserRow[] }) {
 		onSortingChange: setSorting,
 		onGlobalFilterChange: setGlobalFilter,
 	});
+
+	return { table, globalFilter, setGlobalFilter };
+}
+
+export function UserTable({ users }: { users: AdminUserRow[] }) {
+	const navigate = useExternalNavigate();
+	const { table, globalFilter, setGlobalFilter } = useUserTable(users);
 
 	return (
 		<div className="space-y-6">

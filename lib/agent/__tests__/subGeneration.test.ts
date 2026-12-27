@@ -8,8 +8,16 @@ import { log } from "@/lib/logger";
 import { MODEL_ROLES, reasoningProviderOptions } from "@/lib/models";
 import { classifyError } from "../errorClassifier";
 import { runStructuredWith } from "../modelRunContext";
+import { modelFailureDiagnostics } from "../modelStepError";
 import { streamObjectWith } from "../subGeneration";
-import { respondWithObject, withResponsesPeer } from "./responsesPeer";
+import { shouldRetryTurn } from "../turnRetry";
+import {
+	endFailedResponse,
+	respondWithObject,
+	withAcceptedStreamFailure,
+	withResponsesPeer,
+	writePartial,
+} from "./responsesPeer";
 
 // The SDK and provider run unchanged. Socket ownership, final results and
 // rejection are the evidence; SDK-internal inert promise allocations are not
@@ -346,19 +354,6 @@ it("serializes images and native PDF input through the real adapter", async () =
 	}
 });
 
-function writePartial(response: ServerResponse) {
-	response.writeHead(200, { "content-type": "text/event-stream" });
-	response.write(
-		'data: {"type":"response.created","response":{"id":"resp_partial","created_at":1,"model":"gpt-5"}}\n\n',
-	);
-	response.write(
-		'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_partial"}}\n\n',
-	);
-	response.write(
-		'data: {"type":"response.output_text.delta","item_id":"msg_partial","delta":"{\\"ans"}\n\n',
-	);
-}
-
 it("finishes an enabled local diagnostic write before returning malformed output", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "nova-structured-diagnostic-"));
 	const previous = process.env.NOVA_DEBUG_STRUCTURED_OUTPUT_DIR;
@@ -385,43 +380,259 @@ it("finishes an enabled local diagnostic write before returning malformed output
 	}
 });
 
+it("meters a replaced stream, an opening failure and the completed extraction once each in order", async () => {
+	const settledBeforeRetry: number[] = [];
+	const tracked: unknown[] = [];
+	const result = await withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			settledBeforeRetry.push(tracked.length);
+			if (settledBeforeRetry.length === 1) {
+				// The provider rejects this attempt while opening the stream.
+				// Its receipt must replace neither neighbor, even on the last retry.
+				response.writeHead(200, {
+					"content-type": "text/event-stream",
+					"retry-after-ms": "0",
+				});
+				const event = {
+					type: "response.failed",
+					sequence_number: 0,
+					response: {
+						error: { code: "server_error", message: "Please try again." },
+						usage: { input_tokens: 5, output_tokens: 0 },
+					},
+				};
+				response.end(`data: ${JSON.stringify(event)}\n\n`);
+				return;
+			}
+			respondWithObject(response, '{"answer":"yes","note":null}');
+		},
+		(model) =>
+			runStructuredWith(model, args, (usage) => {
+				tracked.push(usage);
+			}),
+	);
+	expect(settledBeforeRetry).toEqual([1, 2]);
+	expect(result.object).toEqual({ answer: "yes" });
+	expect(result.usage).toMatchObject({ inputTokens: 11, outputTokens: 7 });
+	expect(tracked).toEqual([
+		{
+			inputTokens: 8,
+			outputTokens: 2,
+			totalTokens: 10,
+			inputTokenDetails: {
+				noCacheTokens: 4,
+				cacheReadTokens: 3,
+				cacheWriteTokens: 1,
+			},
+			outputTokenDetails: { textTokens: 1, reasoningTokens: 1 },
+		},
+		expect.objectContaining({
+			inputTokens: 5,
+			outputTokens: 0,
+			totalTokens: 5,
+		}),
+		result.usage,
+	]);
+});
+
 it.each([
+	["opening", { input_tokens: 10, output_tokens: -3 }],
+	["accepted", { input_tokens: 0, output_tokens: 0, total_tokens: 1000 }],
 	[
-		"invalid_prompt",
-		"Invalid prompt was flagged as potentially violating usage policy",
-		"prompt_flagged",
+		"accepted",
+		{
+			input_tokens: 10,
+			output_tokens: 2,
+			input_tokens_details: { cached_tokens: 11 },
+		},
 	],
 	[
-		"server_error",
-		"The server had an error processing the request",
-		"api_server",
+		"partial",
+		{
+			input_tokens: 10,
+			output_tokens: 2,
+			output_tokens_details: { reasoning_tokens: 3 },
+		},
 	],
+	["accepted", null],
 ] as const)(
-	"preserves the native mid-stream %s event for classification",
-	async (code, message, expected) => {
-		await withResponsesPeer(
+	"distinguishes missing and invalid usage on a failed %s request (%o)",
+	async (phase, usage) => {
+		const record = vi.fn();
+		const retry = vi.fn((response: ServerResponse) => {
+			respondWithObject(response, '{"answer":"yes","note":null}');
+		});
+		const fail = (response: ServerResponse) =>
+			endFailedResponse(response, "server_error", usage);
+		let opened = false;
+		const result =
+			phase === "accepted"
+				? withAcceptedStreamFailure(
+						MODEL,
+						retry,
+						(model) => runStructuredWith(model, args, record),
+						fail,
+					)
+				: withResponsesPeer(
+						(request, response) => {
+							request.resume();
+							if (opened) return retry(response);
+							opened = true;
+							if (phase === "partial") writePartial(response);
+							else
+								response.writeHead(200, {
+									"content-type": "text/event-stream",
+									"retry-after-ms": "0",
+								});
+							fail(response);
+						},
+						(provider) => runStructuredWith(provider(MODEL), args, record),
+					);
+		if (usage === null) {
+			const completed = await result;
+			expect(retry).toHaveBeenCalledTimes(1);
+			expect(completed.object).toEqual({ answer: "yes" });
+			expect(record).toHaveBeenCalledExactlyOnceWith(completed.usage);
+			return;
+		}
+		const failure = await result.then(
+			() => {
+				throw new Error("Invalid usage allowed a successful result");
+			},
+			(error: unknown) => error,
+		);
+		expect(failure).toMatchObject({
+			message: expect.stringContaining("couldn't verify"),
+		});
+		expect(shouldRetryTurn(classifyError(failure), 0)).toBe(false);
+		expect(retry).not.toHaveBeenCalled();
+		expect(record).not.toHaveBeenCalled();
+	},
+);
+
+it("joins the interrupted receipt write on abort before another request can start", async () => {
+	const controller = new AbortController();
+	const writeFailure = new Error("Usage write failed.");
+	const tracked: unknown[] = [];
+	let retries = 0;
+	const outcome = withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			retries++;
+			respondWithObject(response, '{"answer":"yes"}');
+		},
+		(model) =>
+			streamObjectWith({
+				model,
+				schema,
+				system: "Extract",
+				prompt: "Question",
+				abortSignal: controller.signal,
+				async onUsage(usage) {
+					tracked.push(usage);
+					controller.abort();
+					throw writeFailure;
+				},
+			}),
+	);
+	await expect(outcome).rejects.toBe(writeFailure);
+	expect(retries).toBe(0);
+	expect(tracked).toEqual([
+		expect.objectContaining({ inputTokens: 8, outputTokens: 2 }),
+	]);
+});
+
+it("shares the retry budget with HTTP errors and reports the final attempt", async () => {
+	let retries = 0;
+	const tracked: unknown[] = [];
+	const failure = await withAcceptedStreamFailure(
+		MODEL,
+		(response) => {
+			retries++;
+			response.writeHead(429, {
+				"content-type": "application/json",
+				"retry-after-ms": "0",
+				"x-request-id": `retry-${retries}`,
+			});
+			response.end('{"error":{"message":"Not available."}}');
+		},
+		(model) => runStructuredWith(model, args, (usage) => tracked.push(usage)),
+	).then(
+		() => {
+			throw new Error("Exhausted retries produced a result");
+		},
+		(error: unknown) => error,
+	);
+	expect(retries).toBe(2);
+	expect(tracked).toEqual([
+		expect.objectContaining({ inputTokens: 8, outputTokens: 2 }),
+	]);
+	expect(modelFailureDiagnostics(failure)).toEqual({
+		providerStatus: 429,
+		providerRequestId: "retry-2",
+	});
+	expect(classifyError(failure).type).toBe("api_rate_limit");
+});
+
+it.each([
+	["invalid_prompt", "error", "prompt_flagged", true],
+	["server_error", "error", "api_server", true],
+	["rate_limit_exceeded", "response.failed", "api_rate_limit", true],
+	["insufficient_quota", "response.failed", "api_rate_limit", false],
+] as const)(
+	"classifies %s after partial output without repeating the request and keeps any reported usage",
+	async (code, type, expected, retryTurn) => {
+		let requests = 0;
+		const tracked: unknown[] = [];
+		const failure = await withResponsesPeer(
 			(request, response) => {
 				request.resume();
+				requests++;
 				writePartial(response);
-				response.end(
-					`data: ${JSON.stringify({ type: "error", sequence_number: 1, error: { type: code === "server_error" ? "server_error" : "invalid_request_error", code, message, param: null } })}\n\n`,
-				);
+				const error = { code, message: "Please try again." };
+				const event =
+					type === "error"
+						? {
+								type,
+								sequence_number: 4,
+								error: {
+									...error,
+									type:
+										code === "server_error"
+											? "server_error"
+											: "invalid_request_error",
+								},
+							}
+						: {
+								type,
+								sequence_number: 4,
+								response: {
+									error,
+									usage: { input_tokens: 8, output_tokens: 2 },
+								},
+							};
+				response.end(`data: ${JSON.stringify(event)}\n\n`);
 			},
-			async (provider) => {
-				const outcome = await runStructuredWith(
-					provider(MODEL),
-					args,
-					() => {},
-				).then(
-					() => ({ ok: true as const }),
-					(error: unknown) => ({ ok: false as const, error }),
-				);
-				expect(outcome.ok).toBe(false);
-				if (outcome.ok)
-					throw new Error("Provider error unexpectedly produced an object");
-				expect(classifyError(outcome.error).type).toBe(expected);
+			(provider) =>
+				runStructuredWith(provider(MODEL), args, (usage) => {
+					tracked.push(usage);
+				}),
+		).then(
+			() => {
+				throw new Error("Provider error unexpectedly produced an object");
 			},
+			(error: unknown) => error,
 		);
+		expect(requests).toBe(1);
+		expect(tracked).toEqual(
+			type === "response.failed"
+				? [expect.objectContaining({ inputTokens: 8, outputTokens: 2 })]
+				: [],
+		);
+		const classified = classifyError(failure);
+		expect(classified.type).toBe(expected);
+		expect(shouldRetryTurn(classified, 0)).toBe(retryTurn);
 	},
 );
 

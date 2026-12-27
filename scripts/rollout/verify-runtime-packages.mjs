@@ -222,12 +222,24 @@ try {
 		resolve(".next/server/instrumentation.js"),
 	);
 	await instrumentation.register();
-	assert.ok(Sentry.getClient().getIntegrationByName("DistDirRewriteFrames"));
+	const client = Sentry.getClient();
+	assert.ok(client.getIntegrationByName("DistDirRewriteFrames"));
+	const collection = client.getDataCollectionOptions();
+	assert.deepEqual(collection.mcp, { inputs: false, outputs: false });
+	assert.equal(collection.stackFrameVariables, false);
 	const error = new Error("Native SDK contract");
 	error.stack = `Error: Native SDK contract\n    at contract (${resolve(".next/server/chunks/nova-runtime-contract.js")}:1:1)`;
-	instrumentation.onRequestError(
+	await instrumentation.onRequestError(
 		error,
-		{ path: "/contract", method: "GET", headers: {} },
+		{
+			path: "/contract?view=summary&remote-user=nova-private-user",
+			method: "GET",
+			headers: {
+				"x-nova-probe": "present",
+				"x-remote-user": "nova-private-header",
+				cookie: "probe=nova-private-cookie",
+			},
+		},
 		{ routerKind: "App Router", routePath: "/contract", routeType: "route" },
 	);
 	await Sentry.flush(3000);
@@ -246,6 +258,9 @@ try {
 	);
 	assert.equal(event.release, process.env.NOVA_BUILD_ID);
 	assert.equal(event.transaction, "GET /contract");
+	assert.equal(event.request.headers["x-nova-probe"], "present");
+	assert.match(event.contexts.nextjs.request_path, /view=summary/);
+	assert.doesNotMatch(JSON.stringify(event), /nova-private-/);
 	assert.equal(
 		event.exception.values[0].mechanism.type,
 		"auto.function.nextjs.on_request_error",

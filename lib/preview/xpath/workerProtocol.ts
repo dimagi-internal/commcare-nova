@@ -24,11 +24,7 @@ export const XPATH_WORKER_BUILD_ID =
 
 /** A finite, non-identifying label for the surface requesting evaluation. */
 export type XPathWorkerProfile =
-	| "form"
-	| "form-link"
-	| "lookup"
-	| "navigation"
-	| "search";
+	"form" | "form-link" | "lookup" | "navigation" | "search";
 
 /** An XPath Date as its two parts: the local calendar day it was built on and
  * the instant it holds, when it has a clock. */
@@ -39,10 +35,7 @@ export interface SerializedXPathDate {
 }
 
 export type SerializedXPathValue =
-	| string
-	| number
-	| boolean
-	| SerializedXPathDate;
+	string | number | boolean | SerializedXPathDate;
 
 export interface XPathWorkerNodeSnapshot {
 	readonly invalidCaseOpenedDate?: true;

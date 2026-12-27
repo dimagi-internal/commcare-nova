@@ -49,8 +49,7 @@ const saveSchema = z.strictObject({
 	changes: previewSearchChangesSchema,
 });
 type WriteResult =
-	| { ok: true; revision: string }
-	| { error: string; code?: string };
+	{ ok: true; revision: string } | { error: string; code?: string };
 function saved(revision: string): MutatingToolResult<WriteResult> {
 	return {
 		kind: "mutate" as const,

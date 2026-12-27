@@ -9,17 +9,23 @@
  * reads through it, so a file's verdict is the same wherever its bytes are.
  */
 
-import type { IReadChunkOptions, ITokenizerOptions } from "strtok3";
-import { AbstractTokenizer, EndOfStreamError } from "strtok3";
+import {
+	AbortError,
+	AbstractRandomAccessTokenizer,
+	EndOfStreamError,
+	type INormalizedReadChunkOptions,
+	type ITokenizerOptions,
+} from "strtok3";
 
 export interface RandomAccessBytes {
 	/** How many bytes the file holds. */
 	readonly size: number;
 	/**
 	 * The bytes from `at`, at most `length` of them: fewer only where the file
-	 * ends first, and none at or past its end.
+	 * ends first, and none at or past its end. An aborted read must not
+	 * start another range request.
 	 */
-	read(at: number, length: number): Promise<Uint8Array>;
+	read(at: number, length: number, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
 /**
@@ -47,7 +53,8 @@ export function isBodyReadError(error: unknown): boolean {
 export function bufferBytes(bytes: Uint8Array): RandomAccessBytes {
 	return {
 		size: bytes.byteLength,
-		async read(at, length) {
+		async read(at, length, signal) {
+			signal?.throwIfAborted();
 			if (at >= bytes.byteLength || length <= 0) return new Uint8Array(0);
 			return bytes.subarray(at, Math.min(bytes.byteLength, at + length));
 		},
@@ -101,7 +108,8 @@ export function blockBytes(input: {
 	};
 	return {
 		size,
-		async read(at, length) {
+		async read(at, length, signal) {
+			signal?.throwIfAborted();
 			const end = Math.min(size, at + Math.max(0, length));
 			if (at >= end) return new Uint8Array(0);
 			const first = Math.floor(at / blockSize);
@@ -110,6 +118,8 @@ export function blockBytes(input: {
 			const out = new Uint8Array(end - at);
 			for (let index = first; index <= last; index++) {
 				const bytes = await block(index);
+				// A range already sent can finish after the parser has stopped.
+				signal?.throwIfAborted();
 				const blockStart = index * blockSize;
 				const from = Math.max(at, blockStart);
 				const to = Math.min(end, blockStart + bytes.byteLength);
@@ -125,7 +135,8 @@ export function blockBytes(input: {
  * `BufferTokenizer` is over a buffer: random access, the file's size known.
  * `file-type` and `music-metadata` take it where they take a buffer's.
  */
-export class RandomAccessTokenizer extends AbstractTokenizer {
+export class RandomAccessTokenizer extends AbstractRandomAccessTokenizer {
+	private readonly reads = new AbortController();
 	readonly fileInfo: { size: number; mimeType?: string };
 
 	constructor(
@@ -136,21 +147,25 @@ export class RandomAccessTokenizer extends AbstractTokenizer {
 		this.fileInfo = { ...(options.fileInfo ?? {}), size: source.size };
 	}
 
-	async readBuffer(
-		target: Uint8Array,
-		options?: IReadChunkOptions,
-	): Promise<number> {
-		const normalized = this.normalizeOptions(target, options);
-		const read = await this.peekBuffer(target, normalized);
-		this.position = normalized.position + read;
-		return read;
+	/** music-metadata calls abort() when its signal fires. The base class
+	 * detaches its listener and leaves stopping the source to the reader. */
+	override abort(): Promise<void> {
+		this.reads.abort(new AbortError());
+		return super.abort();
 	}
 
-	async peekBuffer(
+	/** A parser can turn a failed peek into a warning and return partial
+	 * metadata. Keep a storage failure as the reason the reads stopped. */
+	throwIfAborted(): void {
+		this.reads.signal.throwIfAborted();
+	}
+
+	protected async readAt(
 		target: Uint8Array,
-		options?: IReadChunkOptions,
+		normalized: INormalizedReadChunkOptions,
 	): Promise<number> {
-		const normalized = this.normalizeOptions(target, options);
+		const { signal } = this.reads;
+		signal.throwIfAborted();
 		const wanted = Math.max(
 			0,
 			Math.min(this.source.size - normalized.position, normalized.length),
@@ -159,23 +174,22 @@ export class RandomAccessTokenizer extends AbstractTokenizer {
 			throw new EndOfStreamError();
 		let done = 0;
 		while (done < wanted) {
-			const chunk = await this.source.read(
-				normalized.position + done,
-				wanted - done,
-			);
+			let chunk: Uint8Array;
+			try {
+				chunk = await this.source.read(
+					normalized.position + done,
+					wanted - done,
+					signal,
+				);
+			} catch (error) {
+				if (isBodyReadError(error)) this.reads.abort(error);
+				throw error;
+			}
+			signal.throwIfAborted();
 			if (chunk.byteLength === 0) throw new EndOfStreamError();
 			target.set(chunk, done);
 			done += chunk.byteLength;
 		}
 		return done;
-	}
-
-	supportsRandomAccess(): boolean {
-		return true;
-	}
-
-	setPosition(position: number): void {
-		this.validateLength(position, "position");
-		this.position = position;
 	}
 }

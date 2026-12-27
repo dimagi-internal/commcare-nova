@@ -8,8 +8,7 @@ export const IDENTITY_MOVE_PENDING_MESSAGE =
  *  builder's concise person-to-person lines, ready for the error toast or an
  *  inline `CommitOutcome`. */
 export type BuilderWriteAdmission =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly messages: string[] };
+	{ readonly ok: true } | { readonly ok: false; readonly messages: string[] };
 
 /**
  * The admission every builder write runs BEFORE its commit verdict — the one

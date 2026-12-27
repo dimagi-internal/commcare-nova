@@ -90,10 +90,26 @@ it("lets a strict MCP client discover the canonical issuer through the public ho
 	expect(discovery.resourceMetadata?.authorization_servers).toEqual([
 		AS_ISSUER,
 	]);
-	expect(discovery.authorizationServerMetadata?.issuer).toBe(AS_ISSUER);
-	expect(discovery.authorizationServerMetadata?.token_endpoint).toBe(
-		`${AS_ISSUER}/oauth2/token`,
-	);
+	// A public client can exchange and revoke its own tokens. Discovery must
+	// never offer that client unauthenticated token introspection.
+	const metadata = discovery.authorizationServerMetadata;
+	expect(metadata).toMatchObject({
+		issuer: AS_ISSUER,
+		token_endpoint: `${AS_ISSUER}/oauth2/token`,
+		revocation_endpoint: `${AS_ISSUER}/oauth2/revoke`,
+		token_endpoint_auth_methods_supported: expect.arrayContaining(["none"]),
+		revocation_endpoint_auth_methods_supported: expect.arrayContaining([
+			"none",
+		]),
+		introspection_endpoint_auth_methods_supported: expect.arrayContaining([
+			expect.any(String),
+		]),
+	});
+	expect(metadata).not.toMatchObject({
+		introspection_endpoint_auth_methods_supported: expect.arrayContaining([
+			"none",
+		]),
+	});
 	expect(requested).toEqual([
 		MCP_RESOURCE_METADATA_URL,
 		`${AS_ORIGIN}/.well-known/oauth-authorization-server/api/auth`,

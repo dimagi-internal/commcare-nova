@@ -34,6 +34,7 @@
 
 import { AnimatePresence } from "motion/react";
 import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { SiteDraftScope } from "@/components/builder/media/chatDraftFiles";
 import { AccountMenu } from "@/components/ui/AccountMenu";
 import { AppHeader } from "@/components/ui/AppHeader";
 import { HeaderNavLinks } from "@/components/ui/HeaderNav";
@@ -98,6 +99,7 @@ export function AppChrome({
 		[centerSlot, actionsSlot, accountSlot, claimBand],
 	);
 
+	const draftScope = useMemo(() => ({ activeProjectId }), [activeProjectId]);
 	if (!isAuthenticated) return children;
 
 	const activeProject = projects.find(
@@ -118,85 +120,90 @@ export function AppChrome({
 	) : null;
 
 	return (
-		<HeaderSlotsProvider value={slots}>
-			<AppHeader
-				homeLabel={claim?.homeLabel ?? "commcare nova"}
-				markOnly={claim?.markOnly ?? false}
-				handoff={claim?.handoff ?? false}
-				stacked={claim?.stacked ?? false}
-				/* Beside the mark on every surface. It used to be centred on the
-				 * site, but the centre is where a claimed control the user is meant
-				 * to reach goes, and one placement everywhere is worth more than the
-				 * extra prominence. */
-				banner={banner}
-				start={
-					/* `data-header-site-menus` is what the build marker's `:has()` rule
+		<SiteDraftScope.Provider value={draftScope}>
+			<HeaderSlotsProvider value={slots}>
+				<AppHeader
+					homeLabel={claim?.homeLabel ?? "commcare nova"}
+					markOnly={claim?.markOnly ?? false}
+					handoff={claim?.handoff ?? false}
+					stacked={claim?.stacked ?? false}
+					/* Beside the mark on every surface. It used to be centred on the
+					 * site, but the centre is where a claimed control the user is meant
+					 * to reach goes, and one placement everywhere is worth more than the
+					 * extra prominence. */
+					banner={banner}
+					start={
+						/* `data-header-site-menus` is what the build marker's `:has()` rule
 					   in `globals.css` hides, and it sits on a plain wrapper rather
 					   than being handed to `HeaderCluster`: the wrapper is here in the
 					   server HTML whether or not the cluster inside it is, which is
 					   exactly what has to be true for CSS to settle the first paint. */
-					<span data-header-site-menus className="flex min-w-0 items-center">
-						{/* The `AnimatePresence` is rendered unconditionally and the
+						<span data-header-site-menus className="flex min-w-0 items-center">
+							{/* The `AnimatePresence` is rendered unconditionally and the
 						    CONTENT is what comes and goes. Swapping the presence itself
 						    for other content would take the nav's exit with it: a
 						    presence can only animate a child it is still rendering, so
 						    the nav would vanish in a frame at the exact moment the
 						    handoff is meant to be visible. */}
-						<AnimatePresence>
-							{siteMenus ? (
-								<HeaderCluster
-									key="site-nav"
-									delay={HEADER_HANDOFF_DELAY}
-									className="flex min-w-0 items-center"
-								>
-									<HeaderNavLinks isAdmin={isAdmin} />
-								</HeaderCluster>
-							) : null}
-						</AnimatePresence>
-					</span>
-				}
-				/* A real box, not `display: contents`. The band places its overlap
-				 * grid's DIRECT children, and a contents span is skipped by that
-				 * rule while its portaled child — the actual grid item — is left
-				 * unplaced and auto-flows into a second row. */
-				center={
-					<span ref={setCenterSlot} className="flex min-w-0 items-center" />
-				}
-				actions={
-					<>
-						<span
-							ref={setActionsSlot}
-							className="flex min-w-0 items-center justify-end"
-						/>
-						<span data-header-site-menus className="flex min-w-0 items-center">
 							<AnimatePresence>
 								{siteMenus ? (
 									<HeaderCluster
-										key="site-actions"
+										key="site-nav"
 										delay={HEADER_HANDOFF_DELAY}
+										className="flex min-w-0 items-center"
 									>
-										<ProjectSwitcher
-											projects={projects}
-											activeProjectId={activeProjectId}
-										/>
+										<HeaderNavLinks isAdmin={isAdmin} />
 									</HeaderCluster>
 								) : null}
 							</AnimatePresence>
 						</span>
-					</>
-				}
-				account={
-					<span ref={setAccountSlot} className="flex items-center">
-						{siteMenus ? (
-							<AccountMenu
-								key={activeProjectId ?? "no-active-project"}
-								canManageFiles={canEditActiveProject}
+					}
+					/* A real box, not `display: contents`. The band places its overlap
+					 * grid's DIRECT children, and a contents span is skipped by that
+					 * rule while its portaled child — the actual grid item — is left
+					 * unplaced and auto-flows into a second row. */
+					center={
+						<span ref={setCenterSlot} className="flex min-w-0 items-center" />
+					}
+					actions={
+						<>
+							<span
+								ref={setActionsSlot}
+								className="flex min-w-0 items-center justify-end"
 							/>
-						) : null}
-					</span>
-				}
-			/>
-			{children}
-		</HeaderSlotsProvider>
+							<span
+								data-header-site-menus
+								className="flex min-w-0 items-center"
+							>
+								<AnimatePresence>
+									{siteMenus ? (
+										<HeaderCluster
+											key="site-actions"
+											delay={HEADER_HANDOFF_DELAY}
+										>
+											<ProjectSwitcher
+												projects={projects}
+												activeProjectId={activeProjectId}
+											/>
+										</HeaderCluster>
+									) : null}
+								</AnimatePresence>
+							</span>
+						</>
+					}
+					account={
+						<span ref={setAccountSlot} className="flex items-center">
+							{siteMenus ? (
+								<AccountMenu
+									key={activeProjectId ?? "no-active-project"}
+									canManageFiles={canEditActiveProject}
+								/>
+							) : null}
+						</span>
+					}
+				/>
+				{children}
+			</HeaderSlotsProvider>
+		</SiteDraftScope.Provider>
 	);
 }

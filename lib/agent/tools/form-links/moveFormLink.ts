@@ -39,8 +39,7 @@ export interface MoveFormLinkSuccess extends MutationSuccess {
 }
 
 export type MoveFormLinkResult =
-	| MoveFormLinkSuccess
-	| { readonly error: string };
+	MoveFormLinkSuccess | { readonly error: string };
 
 export const moveFormLinkTool = {
 	description:

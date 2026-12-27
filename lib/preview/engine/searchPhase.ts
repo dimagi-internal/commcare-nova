@@ -14,9 +14,7 @@ import type { PreviewSearchOutcome } from "@/lib/session/previewSearchState";
 import type { LoadCasesResult } from "./caseDataBindingTypes";
 
 export type SearchLoadState =
-	| LoadCasesResult
-	| { readonly kind: "idle" }
-	| { readonly kind: "loading" };
+	LoadCasesResult | { readonly kind: "idle" } | { readonly kind: "loading" };
 
 export function searchOutcomeFromLoad(
 	state: SearchLoadState,

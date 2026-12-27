@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace 'app.commcare.nova.androidpreview'
+    namespace = 'app.commcare.nova.androidpreview'
     compileSdk 36
 
     defaultConfig {
@@ -24,7 +24,7 @@ android {
     testOptions.unitTests.includeAndroidResources = true
 
     buildFeatures {
-        buildConfig true
+        buildConfig = true
     }
 
     compileOptions {

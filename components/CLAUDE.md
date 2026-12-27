@@ -170,22 +170,62 @@ An explicit restart carries the current expired checkpoint fingerprint.
 Once a renewed invitation arrives, its answers carry only the new live
 identity, even if the SDK reused the recovery request options.
 
+The builder pairs `NovaChat` with `NovaChatTransport`. On a cold reconnect the
+SDK builds a fresh response. The transport skips steps already in the saved
+message named by the stream, and the Chat keeps that exact prefix in each
+snapshot. A second reconnect can start with a partially displayed step.
+Only the stored transcript determines the replay window and saved prefix,
+so that step streams again. Earlier completed replies retain their local
+text. This includes answers from an earlier stream. A new assistant id
+starts fresh even if the preceding message was another assistant response.
+
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
 question tool part alone grants no interaction: cards and the typed-answer
-route enable only the exact pending round's tool-call IDs. Each round may
+route enable only the exact pending round's tool-call IDs after the stream
+closes. A reconnect can still lose its final frame and find the thread idle
+or pointing to a new stream. Nova reloads the saved answers before accepting
+input even when the assistant message id is unchanged. An idle cursor after
+a reported terminal error preserves that failure. A server request for
+reconciliation always takes priority over a stream change. Each round may
 trigger one automatic answer POST; text and review pauses need a deliberate
-user action. Answer attachments await the SDK's committed tool output and use
-the same round ID. Stale/consumed responses freeze that Chat instance, refetch
+user action. Only the invited assistant message accepts the answer. An earlier
+interrupted card can share the same call ID. A superseded question displays as
+ended and no longer anchors scrolling or invites text. Nova commits the answer to that
+message in the closed Chat and sends the complete round once, including any
+staged files. If a failed renewal saved the answers while leaving the
+invitation pending, only its holder can choose **Send answers** after
+reopening. Hydrating the reply never submits it. Stale/consumed responses freeze that Chat instance, refetch
 the exact authoritative transcript, and reconnect to its active stream without
-re-driving or retaining a richer local copy. Every callback belongs to both its
+re-driving or retaining a richer local copy. When that read confirms a typed
+instruction never landed, the same authorized composer can restore the text
+and files still attached to the request into an empty draft. History keeps
+unsent drafts in memory by thread until the app closes or its Project changes.
+New chat keeps its draft until History lists it or an assistant replies.
+Staged files keep a single
+extraction observer across drafts. Removing a chip affects that draft.
+All Library pickers in the builder report file preparation and confirmed deletions
+to the current Project's composer. A file picked while the Library result
+arrives takes the updated draft status even before the next render.
+Before the first prompt the site's account
+menu reaches only the new builder for that shell's active Project.
+An answer already naming a file holds it until the round is sent or the
+conversation is left. Opening History or temporarily covering the card
+keeps the partial answers with those files. A newer extraction version
+supersedes an older snapshot even when the new read failed. Polls for
+an existing read use only the metadata GET. A failure waits for the
+person to retry. A scope reset discards staged file
+handles immediately and keeps inactive text only for the same Project.
+A Project reset or different chat retires the restore callback. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may
 accept a deliberate fresh text turn, never automatic question replay.
 
-A clean reconnect or re-drive without an actionable receipt refetches the
-thread once. A committed invitation keeps its card and staged files in place.
-Terminal failures keep their error state. A later send or conversation change
-invalidates outstanding transcript reads. Refreshing the same conversation
+A clean reconnect refetches the thread once even when it replayed an invitation.
+A re-drive does this only without an actionable receipt. A committed invitation
+keeps its card and staged files in place. Terminal failures keep their error
+state. A later send, explicit refresh or successful conversation change retires
+an older read. A failed switch leaves recovery of the open conversation intact.
+Refreshing the same conversation
 retains its plan only within the same Project epoch, design session and app.
 
 A client leaf that branches its render on `useAuth().isPending` will hydration-mismatch: the auth client resolves the session synchronously client-side (`isPending` false on first paint) while SSR has none (`isPending` true), so server and client first-render differ. Gate the first render on a `mounted` flag (see `AccountMenu`).
@@ -291,10 +331,10 @@ invitation, the new activation starts it unanswered. Temporarily disabling the
 card within one activation preserves partial answers. A cold reconnect reads
 the current thread after replay. A matching pending invitation restores the
 saved steps on the same Chat, preserving selections and staged files. A changed
-holder or consumed invitation requires a fresh activation. Thread recovery keeps a
-longer local text or reasoning part only when the server part is its strict
-prefix and the remaining part metadata agrees; equal part counts alone do not
-prove equal transcript progress.
+holder or consumed invitation requires a fresh activation. Thread recovery keeps
+a longer completed local reply only when the stored parts form a compatible
+prefix. A text or reasoning part can grow. Tool results and the rest of the
+part metadata must agree, regardless of JSON key order.
 
 ## Component tests
 

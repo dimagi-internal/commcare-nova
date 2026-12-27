@@ -65,11 +65,7 @@ export interface PreviewPinnedCaseTile {
 
 /** The running screens that can carry the tile. */
 export type PinnedTileSurface =
-	| "menu"
-	| "case-list"
-	| "case-details"
-	| "search"
-	| "form";
+	"menu" | "case-list" | "case-details" | "search" | "form";
 
 /**
  * The datum a case's details choose for, which decides the persistent detail

@@ -11,7 +11,8 @@
  *   2. After namespace "#form/pat" → shows filtered references
  */
 
-import type { Editor, Range } from "@tiptap/core";
+import type { Editor, Extensions, Range } from "@tiptap/core";
+import Mention from "@tiptap/extension-mention";
 import type {
 	SuggestionKeyDownProps,
 	SuggestionOptions,
@@ -76,6 +77,23 @@ function parseQuery(
 	return { namespace: ns, partial: query.slice(ns.length + 1) };
 }
 
+/** Mention drives the menu only. A chosen reference renders as a CommcareRef
+ * atom, so Mention itself contributes no label to text or HTML. */
+export function referenceSuggestionExtensions(
+	provider: ReferenceProvider | null,
+	getFormUuid: () => string | undefined,
+): Extensions {
+	if (!provider) return [];
+	return [
+		Mention.configure({
+			HTMLAttributes: { class: "commcare-ref-mention" },
+			suggestion: createRefSuggestion(provider, getFormUuid),
+			renderText: () => "",
+			renderHTML: ({ options }) => ["span", options.HTMLAttributes],
+		}),
+	];
+}
+
 /**
  * Create a TipTap Suggestion config wired to a ReferenceProvider.
  * The suggestion triggers on "#", shows namespace options first
@@ -135,9 +153,9 @@ export function createRefSuggestion(
 		}) => {
 			if ("kind" in props && props.kind === "namespace") {
 				/* Namespace stage: replace the partial with "#<namespace>/" to re-trigger suggestion. */
+				editor.view.focus();
 				editor
 					.chain()
-					.focus()
 					.deleteRange(range)
 					.insertContent(`#${props.namespace}/`)
 					.run();

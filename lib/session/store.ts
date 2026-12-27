@@ -106,11 +106,7 @@ export type SidebarKind = "chat" | "structure";
  *  means the authoritative GET has not succeeded yet. Both are deliberately
  *  non-editable while the user's pending mutations remain in the reconciler. */
 export type AccessPhase =
-	| "authorized"
-	| "refreshing"
-	| "reconnecting"
-	| "upgradeRequired"
-	| "revoked";
+	"authorized" | "refreshing" | "reconnecting" | "upgradeRequired" | "revoked";
 
 /** The capability tuple returned atomically with an app blueprint. */
 export interface BuilderAccessSnapshot {
@@ -131,7 +127,7 @@ export interface EditScrollMemory {
 	/** Virtualizer scroll offset in px (`virtualizer.scrollOffset`). */
 	offset: number;
 	/** Snapshot of measured row sizes (`virtualizer.measurementsCache`). */
-	measurements: VirtualItem[];
+	measurements: VirtualItem<string>[];
 }
 
 /**

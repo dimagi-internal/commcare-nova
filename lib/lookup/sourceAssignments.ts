@@ -17,8 +17,7 @@ export interface SourceAssignmentPages {
 	): Promise<readonly SourceRowAssignment[]>;
 }
 export type SourceAssignments =
-	| readonly SourceRowAssignment[]
-	| SourceAssignmentPages;
+	readonly SourceRowAssignment[] | SourceAssignmentPages;
 
 function identitiesMoved(): never {
 	throw new LookupError(

@@ -195,10 +195,7 @@ export function firstPublishOf(
 
 /** What the next publish to a target does with the app there. */
 export type NextPublishAction =
-	| "creates"
-	| "creates-beside"
-	| "fills-shell"
-	| "updates";
+	"creates" | "creates-beside" | "fills-shell" | "updates";
 
 /**
  * What the next publish does: create an app, create one beside the app a

@@ -19,7 +19,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AttachmentCondenser } from "@/lib/agent/documentExtraction";
 import {
 	decideExtractAction,
-	EXTRACTING_STALE_MS,
 	ensureStoredExtract,
 } from "@/lib/agent/documentExtractionStore";
 import type { MediaAssetRecord } from "@/lib/db/mediaAssets";
@@ -28,6 +27,7 @@ import {
 	publishClaimedAssetExtract,
 } from "@/lib/db/mediaAssets";
 import { asMediaAssetId, EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
+import { EXTRACTING_STALE_MS } from "@/lib/media/extractMetadata";
 import { MODEL_ROLES } from "@/lib/models";
 import { deleteAsset, writeTextObject } from "@/lib/storage/media";
 import { withMediaObjectKeyLock } from "@/lib/storage/mediaObjectKeyLock";

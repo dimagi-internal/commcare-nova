@@ -4,6 +4,14 @@
 
 import * as Sentry from "@sentry/nextjs";
 import { SENTRY_TUNNEL_PATH } from "./lib/hostnames";
+import { includesCaseAddress } from "./lib/routing/caseAddress";
+import {
+	browserReplayPrivacy,
+	caseReplayGuard,
+	filterBrowserCaseFields,
+} from "./sentry.dataCollection";
+
+const guard = caseReplayGuard();
 
 Sentry.init({
 	tunnel: { path: SENTRY_TUNNEL_PATH },
@@ -19,8 +27,51 @@ Sentry.init({
 		typeof window !== "undefined" &&
 		!["localhost", "127.0.0.1"].includes(window.location.hostname),
 
-	// Add optional integrations for additional features
-	integrations: [Sentry.replayIntegration()],
+	integrations: [
+		// Keep the element path in click and input breadcrumbs. Labels can
+		// include filenames, and controls can have an authored name.
+		Sentry.breadcrumbsIntegration({
+			dom: { maskAttribute: () => "[Filtered]" },
+		}),
+		guard,
+		Sentry.replayIntegration(browserReplayPrivacy),
+	],
+	// The SDK copies the nearest component annotation separately from
+	// its masked path.
+	beforeBreadcrumb(crumb) {
+		if (!guard.beforeBreadcrumb(crumb)) return null;
+		if (
+			!crumb.data ||
+			(crumb.category !== "ui.click" && crumb.category !== "ui.input")
+		)
+			return crumb;
+		const { "ui.component_name": _annotation, ...data } = crumb.data;
+		return { ...crumb, data };
+	},
+	beforeSend(event) {
+		// Keep the error when a page or its referrer names an open case.
+		filterBrowserCaseFields(event);
+		return event;
+	},
+	// Streamed Web Vitals build their own DOM selectors. Keep timings and
+	// sizes without the HTML attributes, element IDs or resource addresses.
+	beforeSendSpan(span) {
+		if (includesCaseAddress(span.name)) span.name = "Case detail";
+		for (const key of Object.keys(span.attributes)) {
+			const value = span.attributes[key];
+			if (
+				includesCaseAddress(value) ||
+				(Array.isArray(value) && value.some(includesCaseAddress)) ||
+				key === "browser.web_vital.inp.target" ||
+				key === "browser.web_vital.lcp.element" ||
+				key === "browser.web_vital.lcp.id" ||
+				key === "browser.web_vital.lcp.url" ||
+				key.startsWith("browser.web_vital.cls.source.")
+			)
+				span.attributes[key] = "[Filtered]";
+		}
+		return span;
+	},
 
 	// Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
 	tracesSampleRate: 1,

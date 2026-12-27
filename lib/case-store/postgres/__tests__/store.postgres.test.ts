@@ -1242,11 +1242,7 @@ describe("PostgresCaseStore — atomic case schema changes", () => {
 	it("keeps the text a worker reads across every retype between text, choices, whole numbers and decimals", async () => {
 		const store = makeStore(OWNER_A);
 		type Declared =
-			| "text"
-			| "single_select"
-			| "multi_select"
-			| "int"
-			| "decimal";
+			"text" | "single_select" | "multi_select" | "int" | "decimal";
 		const types: readonly Declared[] = [
 			"text",
 			"single_select",

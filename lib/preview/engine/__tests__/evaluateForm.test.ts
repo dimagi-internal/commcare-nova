@@ -1299,7 +1299,7 @@ it.each([webAppsDevice(), androidDevice()])(
 	},
 );
 
-it("changes repeat rows only while their control is reachable and retains hidden rows on resume", async () => {
+function conditionalRoster() {
 	const form = testUuid("repeat-edit-form");
 	const doc = buildDoc({
 		modules: [
@@ -1358,32 +1358,49 @@ it("changes repeat rows only while their control is reachable and retains hidden
 			},
 			{ ...context, entry },
 		);
+	return { observe, repeatPath, notePath };
+}
+
+it("refuses to add a repeat row when resuming a form with the group closed", async () => {
+	const { observe, repeatPath } = conditionalRoster();
 	const closed = await observe();
+	expect(closed.entry).toBeDefined();
+	expect(
+		closed.fields.find((field) => field.path === repeatPath),
+	).toMatchObject({ visible: false, repeatCount: 0 });
 	await expect(observe(closed.entry, 1)).rejects.toThrow(
 		`Open the page with repeat ${repeatPath}`,
 	);
-	const opened = await observe(closed.entry, undefined, [
+});
+
+it("hides a newly entered repeat row without losing it and permits removal after reopening", async () => {
+	const { observe, repeatPath, notePath } = conditionalRoster();
+	const opened = await observe(undefined, undefined, [
 		{ path: "open", value: "yes" },
 	]);
-	const edited = await observe(opened.entry, 1, [
+	// Web Apps applies answers in order. Fill the row and hide it in
+	// one visit, then try to remove it from the saved, hidden entry.
+	const hidden = await observe(opened.entry, 1, [
 		{ path: notePath, value: "Keep me" },
-	]);
-	const hidden = await observe(edited.entry, undefined, [
 		{ path: "open", value: "no" },
 	]);
+	expect(hidden.fields.find((field) => field.path === notePath)).toMatchObject({
+		visible: false,
+		participates: false,
+	});
 	await expect(observe(hidden.entry, 0)).rejects.toThrow(
 		`Open the page with repeat ${repeatPath}`,
 	);
 	const returned = await observe(hidden.entry, undefined, [
 		{ path: "open", value: "yes" },
 	]);
-	expect(returned.fields.find((field) => field.path === notePath)?.value).toBe(
-		"Keep me",
-	);
+	expect(
+		returned.fields.find((field) => field.path === notePath),
+	).toMatchObject({ visible: true, value: "Keep me" });
 	const removed = await observe(returned.entry, 0);
 	expect(
-		removed.fields.find((field) => field.path === repeatPath)?.repeatCount,
-	).toBe(0);
+		removed.fields.find((field) => field.path === repeatPath),
+	).toMatchObject({ visible: true, repeatCount: 0 });
 });
 
 it("requires the Android repeat invitation and its preceding answers before adding nested entries", async () => {

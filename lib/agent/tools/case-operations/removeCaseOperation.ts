@@ -28,8 +28,7 @@ export type RemoveCaseOperationInput = z.infer<
 >;
 
 export type RemoveCaseOperationResult =
-	| MutationSuccess
-	| { readonly error: string };
+	MutationSuccess | { readonly error: string };
 
 /**
  * Why the removal was refused, in words that fit the constraint that

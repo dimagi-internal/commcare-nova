@@ -2,8 +2,7 @@ import type { RetainedMediaPlacement } from "@/lib/domain/mediaPlacement";
 import type { ReadContext } from "./context";
 
 type Candidate =
-	| RetainedMediaPlacement
-	| (() => RetainedMediaPlacement | undefined);
+	RetainedMediaPlacement | (() => RetainedMediaPlacement | undefined);
 const placed = new WeakMap<ReadContext, Candidate[]>();
 
 /** Readers record the physical slot where they resolve a path. The assembled

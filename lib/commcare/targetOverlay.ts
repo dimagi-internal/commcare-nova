@@ -48,10 +48,7 @@ import type { HqApplication, HqApplicationProfile } from "./types";
 
 /** How this app's derived Search profile intent meets one HQ target. */
 export type DerivedProfileTargetState =
-	| "not-needed"
-	| "available"
-	| "missing"
-	| "unverified";
+	"not-needed" | "available" | "missing" | "unverified";
 
 /**
  * What Nova owns inside the keys HQ holds beside Nova's own. Structurally

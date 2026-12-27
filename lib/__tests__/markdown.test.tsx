@@ -1,15 +1,12 @@
-import Markdown, { type MarkdownToJSX, RuleType } from "markdown-to-jsx";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	ChatMarkdown,
-	composeRenderRules,
 	type LabelMarkdownRendering,
-	labelMarkdownOptions,
 	PREVIEW_LABEL_RENDERING,
 	PreviewMarkdown,
-	withChipInjection,
 } from "../markdown";
+import { LabelContent } from "../references/LabelContent";
 
 const WEB_APPS = PREVIEW_LABEL_RENDERING;
 const ANDROID: LabelMarkdownRendering = {
@@ -106,13 +103,22 @@ describe("ChatMarkdown", () => {
 		expect(output).toContain("<li>item 2</li>");
 	});
 
-	it("renders tables", () => {
-		const output = html(
-			<ChatMarkdown>{"| A | B |\n|---|---|\n| 1 | 2 |"}</ChatMarkdown>,
-		);
-		expect(output).toContain("<table>");
-		expect(output).toContain("<th");
-		expect(output).toContain("<td");
+	it("renders a table header and body without React key warnings", () => {
+		const errors = vi.spyOn(console, "error");
+		try {
+			const table = "| A | B |\n|---|---|\n| 1 | 2 |";
+			for (const output of [
+				html(<ChatMarkdown>{table}</ChatMarkdown>),
+				label(table),
+			]) {
+				expect(output).toContain("<thead>");
+				expect(output).toContain("<tbody>");
+				expect(output).toContain(">1</td>");
+			}
+			expect(errors).not.toHaveBeenCalled();
+		} finally {
+			errors.mockRestore();
+		}
 	});
 });
 
@@ -122,9 +128,10 @@ describe("ChatMarkdown", () => {
 
 describe("PreviewMarkdown", () => {
 	it('renders a web link with target="_blank" and rel="noopener noreferrer"', () => {
-		const output = label("[docs](https://example.com)");
+		const output = label('[docs](https://example.com "Read more")');
 		expect(output).toContain("<a");
 		expect(output).toContain('href="https://example.com"');
+		expect(output).toContain('title="Read more"');
 		expect(output).toContain('target="_blank"');
 		expect(output).toContain('rel="noopener noreferrer"');
 		expect(output).toContain("docs</a>");
@@ -220,14 +227,23 @@ describe("a label's text on the builder's page", () => {
 	});
 
 	it("holds the same policy with reference chips layered on", () => {
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), (next) =>
-			next(),
-		);
 		const output = html(
-			<Markdown options={options}>
-				{"https://bare.example [x](file:///etc) ![p](https://a.example/p.png)"}
-			</Markdown>,
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={WEB_APPS}
+				label={{
+					parts: [
+						{ kind: "case-ref", caseType: "case", property: "region" },
+						{
+							kind: "text",
+							text: " https://bare.example [x](file:///etc) ![p](https://a.example/p.png)",
+						},
+					],
+				}}
+			/>,
 		);
+		expect(output).toContain('data-reference-repair="case-ref"');
 		expect(output).not.toContain("<a");
 		expect(output).not.toContain("<img");
 	});
@@ -249,133 +265,117 @@ describe("breaks behavior", () => {
 		expect(label("line 1\nline 2")).toContain("<br/>");
 	});
 
-	it("does not add <br> when there are no newlines", () => {
-		const output = html(<ChatMarkdown>{"no newlines here"}</ChatMarkdown>);
-		expect(output).not.toContain("<br");
+	it("classifies soft breaks before dropping Android's inline tags", () => {
+		const output = html(
+			<PreviewMarkdown inline rendering={ANDROID}>
+				{"First\n<b>\nSecond\n</b>\nThird"}
+			</PreviewMarkdown>,
+		);
+		expect(output).toContain("First  Second  Third");
+	});
+
+	it("joins only soft breaks on Android, keeping hard breaks and blank lines in inline choices", () => {
+		const text = "First\nSecond  \nThird\n\nFourth";
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<PreviewMarkdown inline rendering={rendering}>
+					{text}
+				</PreviewMarkdown>,
+			);
+			expect(output).toContain(
+				rendering === WEB_APPS
+					? "First<br/>Second<br/>Third<br/><br/>Fourth"
+					: "First Second<br/>Third\n\nFourth",
+			);
+		}
 	});
 });
 
-/* ---------------------------------------------------------------------------
- * composeRenderRules
- * ------------------------------------------------------------------------ */
-
-describe("composeRenderRules", () => {
-	/** Helper: a renderRule that matches text containing a marker and replaces it. */
-	function markerRule(
-		marker: string,
-		replacement: string,
-	): NonNullable<MarkdownToJSX.Options["renderRule"]> {
-		return (next, node, _renderChildren, state) => {
-			if (
-				node.type === RuleType.text &&
-				typeof node.text === "string" &&
-				node.text.includes(marker)
-			) {
-				return (
-					<span key={state.key}>{node.text.replace(marker, replacement)}</span>
-				);
-			}
-			return next();
-		};
-	}
-
-	it("returns undefined when no rules are provided", () => {
-		expect(composeRenderRules()).toBeUndefined();
-	});
-
-	it("returns the single rule when only one is provided", () => {
-		const rule = markerRule("x", "y");
-		expect(composeRenderRules(rule)).toBe(rule);
-	});
-
-	it("first rule takes priority when both match", () => {
-		const composed = composeRenderRules(
-			markerRule("hello", "FIRST"),
-			markerRule("hello", "SECOND"),
-		);
-		expect(composed).toBeDefined();
+describe("reference chips in a label", () => {
+	it("keeps authored text on either side of an Android tag from consuming the next reference", () => {
+		// Removing the tag could otherwise join this text into the internal
+		// marker for the first chip and put the chip before the word "then".
 		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={ANDROID}
+				label={{
+					parts: [
+						{ kind: "text", text: "\uE000NOVA_<b>REF_0_0\uE001 then " },
+						{ kind: "case-ref", caseType: "case", property: "region" },
+					],
+				}}
+			/>,
 		);
-		expect(output).toContain("FIRST");
-		expect(output).not.toContain("SECOND");
+		expect(output).toContain("\uE000NOVA_REF_0_0\uE001 then ");
+		expect(output.indexOf('data-reference-repair="case-ref"')).toBeGreaterThan(
+			output.indexOf(" then "),
+		);
 	});
 
-	it("falls through to second rule when first does not match", () => {
-		const composed = composeRenderRules(
-			markerRule("NOMATCH", "FIRST"),
-			markerRule("hello", "SECOND"),
-		);
-		expect(composed).toBeDefined();
+	it("renders Android references and literal brackets independently across inline tags", () => {
 		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
+			<LabelContent
+				className=""
+				isEditMode
+				rendering={ANDROID}
+				label={{
+					parts: [
+						{ kind: "text", text: "<b>" },
+						{ kind: "case-ref", caseType: "case", property: "region" },
+						{ kind: "text", text: "</b> &lt;<i>name</i>&gt; <b>" },
+						{ kind: "case-ref", caseType: "case", property: "district" },
+						{ kind: "text", text: "</b>" },
+					],
+				}}
+			/>,
 		);
-		expect(output).toContain("SECOND");
+		expect(output.match(/data-reference-repair="case-ref"/g)).toHaveLength(2);
+		expect(output).toContain(" &lt;name&gt; ");
+		expect(output).not.toContain("<name>");
+		expect(output).not.toContain("&lt;b&gt;");
 	});
 
-	it("falls through to default rendering when no rules match", () => {
-		const composed = composeRenderRules(
-			markerRule("NOMATCH1", "FIRST"),
-			markerRule("NOMATCH2", "SECOND"),
-		);
-		expect(composed).toBeDefined();
-		const output = html(
-			<Markdown options={{ renderRule: composed }}>{"hello world"}</Markdown>,
-		);
-		expect(output).toContain("hello world");
+	it("applies the runtime's soft break rule on both sides of a reference chip", () => {
+		// Without a provider the typed reference draws its repair chip. The
+		// chip consumes its text node, so a text-only break rule missed both.
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<LabelContent
+					className=""
+					isEditMode
+					rendering={rendering}
+					label={{
+						parts: [
+							{ kind: "text", text: "First\n" },
+							{ kind: "case-ref", caseType: "case", property: "region" },
+							{ kind: "text", text: "\nLast" },
+						],
+					}}
+				/>,
+			);
+			const separator = rendering === WEB_APPS ? "<br/>" : " ";
+			expect(output).toContain(`First${separator}`);
+			expect(output).toContain('data-reference-repair="case-ref"');
+			expect(output).toContain(`${separator}Last`);
+		}
 	});
 
-	it("filters out undefined rules", () => {
-		const rule = markerRule("hello", "MATCH");
-		const composed = composeRenderRules(undefined, rule, undefined);
-		/* Should simplify to the single rule. */
-		expect(composed).toBe(rule);
-	});
-});
-
-/* ---------------------------------------------------------------------------
- * withChipInjection
- * ------------------------------------------------------------------------ */
-
-describe("withChipInjection", () => {
-	it("composes a chip rule on top of base options", () => {
-		const chipRule: NonNullable<MarkdownToJSX.Options["renderRule"]> = (
-			next,
-			node,
-			_rc,
-			state,
-		) => {
-			if (
-				node.type === RuleType.text &&
-				typeof node.text === "string" &&
-				node.text.includes("#chip")
-			) {
-				return (
-					<span key={state.key} data-testid="chip">
-						CHIP
-					</span>
-				);
-			}
-			return next();
-		};
-
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), chipRule);
-		const output = html(
-			<Markdown options={options}>{"text with #chip ref"}</Markdown>,
-		);
-		expect(output).toContain('data-testid="chip"');
-		expect(output).toContain("CHIP");
-	});
-
-	it("preserves breaks behavior when chip rule does not match", () => {
-		const chipRule: NonNullable<MarkdownToJSX.Options["renderRule"]> = (next) =>
-			next();
-
-		const options = withChipInjection(labelMarkdownOptions(WEB_APPS), chipRule);
-		const output = html(
-			<Markdown options={options}>{"line 1\nline 2"}</Markdown>,
-		);
-		expect(output).toContain("<br/>");
+	it("keeps the runtime's formatting when the text has no reference", () => {
+		for (const rendering of [WEB_APPS, ANDROID]) {
+			const output = html(
+				<LabelContent
+					className=""
+					isEditMode
+					rendering={rendering}
+					label={{ parts: [{ kind: "text", text: "First\nSecond" }] }}
+				/>,
+			);
+			expect(output).toContain(
+				rendering === WEB_APPS ? "First<br/>Second" : "First Second",
+			);
+		}
 	});
 });
 
@@ -393,13 +393,20 @@ describe("untrusted HTML stays literal in both renderers", () => {
 		expect(output).toContain("&lt;iframe");
 		expect(output).toContain("literal");
 	});
-	it("preserves newlines inside code blocks instead of injecting breaks", () => {
-		const output = html(
-			<ChatMarkdown>{"```text\nfirst\nsecond\n```"}</ChatMarkdown>,
-		);
-		expect(output).toContain("first\nsecond");
-		expect(output).not.toContain("<br");
-	});
+	it.each([
+		["chat", (text: string) => html(<ChatMarkdown>{text}</ChatMarkdown>)],
+		["Web Apps", (text: string) => label(text)],
+		["Android", (text: string) => label(text, ANDROID)],
+	])(
+		"keeps code and newlines without projecting fence metadata into %s",
+		(_name, render) => {
+			const output = render(
+				'```private-language data-sentry-component="private-annotation" title="private-title"\nfirst\n<second>\n```',
+			);
+			expect(output).toContain("<pre><code>first\n&lt;second&gt;</code></pre>");
+			expect(output).not.toContain("private-");
+		},
+	);
 });
 
 /* ---------------------------------------------------------------------------
@@ -422,6 +429,15 @@ describe("PreviewMarkdown's label rendering", () => {
 		expect(output).not.toContain("<img");
 		expect(output).not.toContain("&lt;b&gt;");
 		expect(visibleText(output)).toBe("a b x c");
+	});
+
+	it("keeps literal angle brackets exposed by dropping Android's inline tags", () => {
+		const output = html(
+			<PreviewMarkdown inline rendering={ANDROID}>
+				{"Use &lt;<b>name</b>&gt;"}
+			</PreviewMarkdown>,
+		);
+		expect(output).toContain("Use &lt;name&gt;");
 	});
 
 	it("drops raw HTML and still breaks lines where the runtime breaks them", () => {

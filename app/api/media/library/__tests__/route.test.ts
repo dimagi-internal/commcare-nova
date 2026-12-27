@@ -24,6 +24,8 @@ import {
 	MalformedCursorError,
 	type MediaAssetRecord,
 } from "@/lib/db/mediaAssets";
+import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
+import { EXTRACTING_STALE_MS } from "@/lib/media/extractMetadata";
 import { GET } from "../route";
 
 const {
@@ -93,6 +95,34 @@ beforeEach(() => {
 });
 
 describe("GET /api/media/library kind filter", () => {
+	it("offers a retry for an expired extraction without returning private claim details", async () => {
+		const document = asset(testMediaAssetId("expired-document"));
+		listReadyAssetsForProjectMock.mockResolvedValue({
+			assets: [
+				{
+					...document,
+					extract: {
+						status: "extracting",
+						version: EXTRACTOR_VERSION,
+						truncated: false,
+						charCount: 0,
+						extractedAt: Date.now() - EXTRACTING_STALE_MS,
+						model: "private-model",
+					},
+				},
+			],
+			nextCursor: null,
+		});
+		const response = await GET(reqWith("?kind=pdf"));
+		const body = await response.json();
+		expect(body.assets[0].extract).toEqual({
+			status: "failed",
+			version: EXTRACTOR_VERSION,
+			truncated: false,
+			charCount: 0,
+		});
+	});
+
 	it("accepts a single document kind and passes it as a one-element set", async () => {
 		const res = await GET(reqWith("?kind=pdf"));
 		expect(res.status).toBe(200);

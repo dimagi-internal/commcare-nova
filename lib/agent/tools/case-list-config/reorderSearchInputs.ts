@@ -53,8 +53,7 @@ export interface ReorderSearchInputsSuccess {
 }
 
 export type ReorderSearchInputsResult =
-	| ReorderSearchInputsSuccess
-	| { error: string };
+	ReorderSearchInputsSuccess | { error: string };
 
 export const reorderSearchInputsTool = {
 	description: "Arrange Search questions using their complete ordered list.",

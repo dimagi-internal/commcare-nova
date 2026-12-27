@@ -72,7 +72,10 @@ export async function readRetainedKeyNamespaces(
 		.selectFrom("app_recovered_case_keys")
 		.select(["form_uuid", "operation_uuid", "case_type", "prefix", "anchor"])
 		.where("app_id", "=", appId)
-		.orderBy(["prefix", "form_uuid", "operation_uuid", "case_type"])
+		.orderBy("prefix")
+		.orderBy("form_uuid")
+		.orderBy("operation_uuid")
+		.orderBy("case_type")
 		.execute();
 	for (const row of legacy) {
 		const scope = {

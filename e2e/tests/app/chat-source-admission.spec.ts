@@ -44,7 +44,7 @@ for (const mode of ["build", "edit"] as const) {
 				await preparation.promise;
 				await route.fulfill({
 					contentType: "application/x-ndjson",
-					body: `${JSON.stringify({ type: "done", extract: { status: "ready", version: EXTRACTOR_VERSION, truncated: false, charCount: 14 } })}\n`,
+					body: `${JSON.stringify({ type: "done", extract: { status: "ready", version: EXTRACTOR_VERSION, truncated: false, charCount: 14, title: "Household visits" } })}\n`,
 				});
 			});
 			const posts: { messages: NovaUIMessage[] }[] = [];
@@ -169,8 +169,12 @@ for (const mode of ["build", "edit"] as const) {
 				const retried = posts[1].messages.at(-1);
 				expect(retried?.id).toBe(first?.id);
 				expect(retried?.parts).toEqual(first?.parts);
+				const original = first?.metadata?.attachments;
+				expect(original).toMatchObject([{ assetId, title: "Visit workflow" }]);
 				expect(retried?.metadata?.attachments).toEqual(
-					mode === "build" ? first?.metadata?.attachments : [],
+					mode === "build"
+						? [{ ...original?.[0], title: "Household visits" }]
+						: [],
 				);
 				if (mode === "edit") expect(preparationRequests).toBe(0);
 			} finally {

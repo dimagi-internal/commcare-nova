@@ -75,9 +75,11 @@ a model call; preparation or retry remains available in the Library.
 
 The upload route supplies `createExtractionCondenser` with a required monthly
 usage writer for the initiating editor. The shared structured stream joins
-its SDK result promises and delivers one token receipt even when a provider
-error precedes that receipt. Standalone preparation awaits the write before
-publishing an extract. Embedded preparation reports to the run's meter only.
+its SDK result promises and records the reported tokens for each attempt
+separately, including an accepted failure that the SDK retries. Standalone
+preparation waits for the preceding write before retrying and requires the
+final attempt's own receipt before publication. Embedded preparation reports
+to the run's meter only.
 
 Successful admission copies the exact model-readable text or image into
 immutable `thread_source_contents`, once per thread/revision, with an immutable
@@ -271,6 +273,22 @@ already-compatible extraction schemas can use the provider's default strict
 mode. All calls stream; do not restore a blocking response path. A stream ending without
 a provider completion signal is `interrupted`: it cannot complete an authoring
 step or supply a structured result, even when its partial text is valid JSON.
+
+Request failures and retryable stream failures before the first output share
+one SDK retry budget per step. Ordinary edits have four retries. Standalone
+structured calls use the SDK default of two. Durable architect, peer and
+translator steps have zero because their ledger owns each provider attempt.
+Leave `streamRetries` unset. Once reasoning, text or tool output starts,
+only the ordinary edit route may restart a turn from current private work.
+For SDK failures, `modelFailureCause` selects the final attempt for both
+classification and diagnostics. Keep provider payloads out of conversation
+events and inspect request IDs only on HTTP errors. `modelAttemptUsage` observes
+decoded OpenAI failure events and keeps only numerical usage. A superseded
+attempt contributes its reported cost without advancing the step counter.
+An absent failure receipt allows a retry. Invalid counts or contradictory
+totals on a terminal receipt stop the attempt before another request can start, including
+a peer's closing fallback. A live chat still closes the interrupted parts.
+The last attempt owns the result and its usage, including on a durable step.
 
 Stable instructions and definitions precede changing app state. Ordinary edit
 turns place a request-local cache boundary before the volatile app snapshot;

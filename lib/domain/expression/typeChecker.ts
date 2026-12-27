@@ -8924,9 +8924,7 @@ function unwrapLiteralOperand(
 }
 
 type AssignmentRepresentationContext =
-	| "storage"
-	| "text-normalization"
-	| "scalar-coercion";
+	"storage" | "text-normalization" | "scalar-coercion";
 
 function assignmentRepresentationErrors(
 	expression: Expression,

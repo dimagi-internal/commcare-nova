@@ -88,8 +88,7 @@ export interface SetFormOtherwiseSuccess extends MutationSuccess {
 }
 
 export type SetFormOtherwiseResult =
-	| SetFormOtherwiseSuccess
-	| { readonly error: string };
+	SetFormOtherwiseSuccess | { readonly error: string };
 
 /** The stored otherwise for an admitted input arm. */
 function resolveOtherwiseInput(

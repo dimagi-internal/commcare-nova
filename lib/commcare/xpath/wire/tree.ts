@@ -3,10 +3,7 @@ import type { JavaRosaFunction } from "../functionCapabilities";
 import type { InstanceDecl } from "./instances";
 
 export type WireFunction =
-	| JavaRosaFunction
-	| "jr:itext"
-	| "jr:choice-name"
-	| "here";
+	JavaRosaFunction | "jr:itext" | "jr:choice-name" | "here";
 export type WireComparison = "=" | "!=" | "<" | "<=" | ">" | ">=";
 export type WireArithmetic = "+" | "-" | "*" | "div" | "mod";
 

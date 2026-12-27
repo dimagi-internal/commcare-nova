@@ -106,8 +106,7 @@ const ACTION_DETAIL: Record<TargetedAction, string> = {
 };
 
 type ActionChoice =
-	| { readonly next: TargetedCaseOperation }
-	| { readonly reason: string };
+	{ readonly next: TargetedCaseOperation } | { readonly reason: string };
 
 export function CaseOperationInspectorBody({
 	moduleUuid,

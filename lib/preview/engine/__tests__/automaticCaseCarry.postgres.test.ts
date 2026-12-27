@@ -3088,10 +3088,7 @@ type EpisodeTarget =
 	| "under household";
 type HouseholdRoute = "original" | "listing";
 type ChildLink =
-	| "child ID"
-	| "whole substring"
-	| "nested substring"
-	| "manual child ID";
+	"child ID" | "whole substring" | "nested substring" | "manual child ID";
 type ChildSource =
 	| ChildLink
 	| "skipped create"

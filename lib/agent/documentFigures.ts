@@ -53,10 +53,7 @@ export const MAX_EXTRACT_FIGURE_TOTAL_BYTES = 20 * 1024 * 1024;
 
 /** Why a collected figure is not attached to the extraction call. */
 export type OmittedFigureReason =
-	| "unsupported-format"
-	| "too-large"
-	| "over-attachment-budget"
-	| "unreadable";
+	"unsupported-format" | "too-large" | "over-attachment-budget" | "unreadable";
 
 /** One embedded image occurrence collected during docx conversion, in
  *  document order; `index` is the 1-based marker index. The collector is the

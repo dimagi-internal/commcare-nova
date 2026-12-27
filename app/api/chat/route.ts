@@ -5,6 +5,7 @@ import {
 	isTextUIPart,
 	toUIMessageStream,
 	type UIMessage,
+	type UIMessageChunk,
 	type UIMessageStreamWriter,
 } from "ai";
 import {
@@ -101,6 +102,7 @@ import {
 	authorizeChatTurn,
 	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
+	checkThreadAnswersInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	clawBackThreadResponse,
 	consumeInputRoundInTransaction,
@@ -415,6 +417,8 @@ export async function POST(req: Request) {
 			threadId,
 			messages,
 		}).catch((err: unknown) => {
+			if (err instanceof InputRoundRejectedError)
+				return Response.json(err.reconciliation, { status: 409 });
 			if (err instanceof AppAccessError) {
 				return Response.json(
 					{ error: "App not found", type: "not_found" },
@@ -613,7 +617,8 @@ export async function POST(req: Request) {
 			(!!presentedHolderNonce &&
 				parsed.data.runId !== undefined &&
 				existingThread !== null);
-		if (!expiredBuildPauseId && (!resumesPause || redrive)) return undefined;
+		if (!expiredBuildPauseId && !resumesPause && !existingThread)
+			return undefined;
 		if (projectId === undefined || existingThread === null)
 			throw new Error("Missing continuation identity");
 		const continuationTarget = existingThread.target;
@@ -636,6 +641,7 @@ export async function POST(req: Request) {
 					});
 					return;
 				}
+				if (!resumesPause || redrive) return;
 				if (!priorRunId) throw new Error("Missing continuation run");
 				consumeRound = await checkThreadClaimContinuationInTransaction(tx, {
 					target: continuationTarget,
@@ -651,6 +657,16 @@ export async function POST(req: Request) {
 				tx: import("kysely").Transaction<import("@/lib/db/pg").AppDatabase>,
 				acceptedNonce: string,
 			) => {
+				// Validate once the claim would win, never on every busy poll.
+				// An ordinary turn still needs a working stream and a fresh
+				// authorized snapshot before it can replace the prior marker.
+				if (!expiredBuildPauseId && (!resumesPause || redrive))
+					return checkThreadAnswersInTransaction(tx, {
+						target: continuationTarget,
+						threadId,
+						actorUserId: userId,
+						messages,
+					});
 				const persisted = await upsertThreadTurn(
 					{
 						actorUserId: userId,
@@ -1955,10 +1971,25 @@ export async function POST(req: Request) {
 							});
 						}
 						if (settleOutcome === "owned") {
-							ctx.emitError(failure, opts?.failureSource ?? "route:failure", {
-								reportedAtSource: opts?.failureReportedAtSource,
-								originalError: opts?.originalError,
-							});
+							// A late answer can reach the thread between a fresh
+							// claim and its first write. The claim still needs the
+							// normal refund and holder release. Once settled, reload
+							// the answer instead of reporting a generation fault.
+							if (
+								refundSettled &&
+								opts?.originalError instanceof InputRoundRejectedError
+							) {
+								writer.write({
+									type: "data-input-round-reconciliation",
+									data: opts.originalError.reconciliation,
+									transient: true,
+								});
+							} else {
+								ctx.emitError(failure, opts?.failureSource ?? "route:failure", {
+									reportedAtSource: opts?.failureReportedAtSource,
+									originalError: opts?.originalError,
+								});
+							}
 							if (chargeable && refundSettled && !refundSignalled) {
 								refundSignalled = true;
 								writer.write({
@@ -3382,6 +3413,9 @@ export async function POST(req: Request) {
 						 * first. Written through on every non-retry exit, so a clean turn's
 						 * wire is byte-identical to before. */
 						let heldFinish: Parameters<typeof writer.write>[0] | undefined;
+						let heldBoundary:
+							| Extract<UIMessageChunk, { type: "finish-step" }>
+							| undefined;
 
 						/* Every retry replaces the volatile tail with current private work.
 						 * Completed checkpoints and pending edits both survive interruption. */
@@ -3496,6 +3530,19 @@ export async function POST(req: Request) {
 							 * the first attempt's content under the old id: is dropped;
 							 * everything else appends after the closures written below. */
 							if (chunk.type === "start" && turnRetries > 0) continue;
+							// The SDK can finish a failed step before reporting an
+							// interruption. Keep its barrier behind part cleanup so
+							// no reader can hydrate half a tool call. A normal next
+							// step or a clean pause keeps the original boundary.
+							if (heldBoundary && chunk.type === "start-step") {
+								openParts.observe(heldBoundary);
+								writer.write(heldBoundary);
+								heldBoundary = undefined;
+							}
+							if (chunk.type === "finish-step" && openParts.hasOpenParts()) {
+								heldBoundary = chunk;
+								continue;
+							}
 							openParts.observe(chunk);
 							try {
 								writer.write(chunk);
@@ -3514,6 +3561,38 @@ export async function POST(req: Request) {
 						/* Block on the drain so finalization runs on the run's TRUE terminal
 						 * state even if forwarding broke off early when the client left. */
 						await drained;
+
+						// A lost claim, revoked access or a paused question must
+						// never carry into another attempt of this turn.
+						const failure =
+							sawFatalError &&
+							!ctx.holderLostError() &&
+							!ctx.reauthError() &&
+							!ctx.projectChangedError() &&
+							!ctx.batchIdCollisionError() &&
+							!ctx.pausedOnInput()
+								? classifyError(
+										pendingError ??
+											new Error("The generation stream ended in an error."),
+									)
+								: null;
+						const retry =
+							failure && shouldRetryTurn(failure, turnRetries) ? failure : null;
+						// A valid question can arrive before the provider reports
+						// failure. That run never commits an invitation, so the live
+						// card must close just like the stored one.
+						if (sawFatalError && (retry || openParts.hasOpenParts())) {
+							for (const closure of openParts.closures(
+								retry
+									? undefined
+									: "This attempt stopped before the tool finished.",
+								heldBoundary,
+							)) {
+								writer.write(closure);
+							}
+						} else if (heldBoundary) {
+							writer.write(heldBoundary);
+						}
 
 						// A clean SDK drain can still be a bounded stop after a tool,
 						// with no final answer. Persist the notice before the held finish
@@ -3555,57 +3634,23 @@ export async function POST(req: Request) {
 							}
 						}
 
-						/* Clean, paused, or deauthorized: the post-loop arms own all three.
-						 * A deauthorized run must never re-drive (the retry would run more
-						 * gated commits as an actor who lost access), and neither must a
-						 * PAUSED one: `pausedOnInput` is a one-way latch, so an
-						 * askQuestions round that completed before a trailing transient
-						 * error must keep today's semantics (the failure funnel) rather
-						 * than carry a stale pause latch into a retried attempt: a clean
-						 * attempt 2 would then wrongly park a finished run as
-						 * awaiting-input. */
-						if (
-							!sawFatalError ||
-							ctx.holderLostError() ||
-							ctx.reauthError() ||
-							ctx.projectChangedError() ||
-							ctx.pausedOnInput()
-						) {
-							if (heldFinish !== undefined) writer.write(heldFinish);
-							break;
-						}
-						const classified = classifyError(
-							pendingError ??
-								new Error("The generation stream ended in an error."),
-						);
-						if (!shouldRetryTurn(classified, turnRetries)) {
-							/* Exhausted or non-transient: the failure funnel takes it from
-							 * here. Restore the held finish first so the failing wire matches
-							 * the pre-retry-loop encoding exactly. */
+						if (!retry) {
 							if (heldFinish !== undefined) writer.write(heldFinish);
 							break;
 						}
 						turnRetries += 1;
-						/* Close the aborted attempt's dangling parts BEFORE anything else
-						 * lands on the wire: the transcript then reads as a step that
-						 * stopped cleanly, followed by the retried step: nothing stuck
-						 * in a streaming state, live or on replay. (The held finish is
-						 * deliberately discarded: the message is not done.) */
-						for (const closure of openParts.closures()) {
-							writer.write(closure);
-						}
 						/* Recoverable, not fatal: renders as a warning in the signal panel
 						 * and lands in the event log with the REAL classified type, the
 						 * admin-inspect breadcrumb for diagnosing in-flight provider
 						 * faults. The user-facing message says work is preserved. */
 						ctx.emitError(
 							{
-								...classified,
-								message: turnRetryMessage(classified.type),
+								...retry,
+								message: turnRetryMessage(retry.type),
 								recoverable: true,
 							},
 							"route:turn-retry",
-							{ runContinues: true },
+							{ runContinues: true, originalError: pendingError },
 						);
 						await new Promise((r) =>
 							setTimeout(r, turnRetryDelayMs(turnRetries)),

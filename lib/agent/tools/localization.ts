@@ -518,8 +518,7 @@ interface LanguageResultFacts {
 	updated?: number;
 }
 type LanguageMutationResult =
-	| (MutationSuccess & LanguageResultFacts)
-	| { error: string };
+	(MutationSuccess & LanguageResultFacts) | { error: string };
 
 async function commitLanguageMutations(
 	ctx: ToolInvocationContext,

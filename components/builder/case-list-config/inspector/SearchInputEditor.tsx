@@ -204,6 +204,7 @@ import {
 } from "@/lib/domain/propertyDisplay";
 import { useCanEdit } from "@/lib/session/hooks";
 import { DISCLOSURE_ROW_CLS } from "@/lib/styles";
+import { useDeferredFocus } from "@/lib/ui/hooks/useDeferredFocus";
 import { PlatformNoteRow } from "../../shared/PlatformNoteRow";
 import {
 	type PredicateSummaryContext,
@@ -584,6 +585,45 @@ interface VisibleSearchInputEditorProps
 	readonly value: VisibleSearchInputDef;
 }
 
+// Imported parts can repeat. When their count changes there's no way to
+// tell which occurrence a peer removed. Retire those menus together so
+// their selections and focus returns cannot move to another occurrence.
+function addressPartMenus(parts: readonly string[]) {
+	const counts = new Map<string, number>();
+	for (const part of parts) counts.set(part, (counts.get(part) ?? 0) + 1);
+	const seen = new Map<string, number>();
+	return parts.map((part) => {
+		const occurrence = (seen.get(part) ?? 0) + 1;
+		seen.set(part, occurrence);
+		return { part, key: `${part}:${occurrence}:${counts.get(part)}` };
+	});
+}
+
+// An explicit finalFocus callback overrides Base UI's normal check for
+// newer focus. Only return the keyboard if this menu still owns it.
+function AddressPartMenuContent({
+	children,
+	onClose,
+}: {
+	readonly children: React.ReactNode;
+	readonly onClose: (ownsFocus: boolean) => boolean;
+}) {
+	const popup = useRef<HTMLDivElement>(null);
+	return (
+		<DropdownMenuContent
+			ref={popup}
+			finalFocus={() => {
+				const active = document.activeElement;
+				return onClose(
+					active === document.body || !!popup.current?.contains(active),
+				);
+			}}
+		>
+			{children}
+		</DropdownMenuContent>
+	);
+}
+
 function AddressFillSetting({
 	hidden,
 	inputs,
@@ -598,12 +638,31 @@ function AddressFillSetting({
 	readonly hidden?: boolean;
 }) {
 	const triggerRef = useRef<HTMLButtonElement>(null);
+	const partTriggers = useRef(new Map<number, HTMLButtonElement>());
+	const addFallback = useRef<HTMLButtonElement>(null);
+	const deferFocus = useDeferredFocus();
+	const replacing = useRef<number | null>(null);
+	// Only a local edit that replaces the trigger needs a new target.
+	function returnToPart(index: number, ownsFocus: boolean) {
+		if (replacing.current !== index) return ownsFocus;
+		replacing.current = null;
+		if (ownsFocus) {
+			deferFocus(() => {
+				const target =
+					partTriggers.current.get(index) ??
+					addFallback.current ??
+					partTriggers.current.get(index - 1) ??
+					triggerRef.current;
+				target?.focus();
+			});
+		}
+		return false;
+	}
 	const reviewToken = review?.token;
 	useEffect(() => {
 		if (reviewToken === undefined) return;
-		const frame = requestAnimationFrame(() => triggerRef.current?.focus());
-		return () => cancelAnimationFrame(frame);
-	}, [reviewToken]);
+		return deferFocus(() => triggerRef.current?.focus());
+	}, [reviewToken, deferFocus]);
 	const addresses = inputs.filter(
 		(input) =>
 			input.kind === "address" && canSubscribeToSearchAddress(input.name),
@@ -873,77 +932,96 @@ function AddressFillSetting({
 					Back to {review.sourceLabel} search field
 				</Button>
 			)}
-			{linked?.parts.map((part, index) => (
-				<DropdownMenu
-					key={`${part}-${linked.parts.slice(0, index).filter((value) => value === part).length}`}
-				>
-					<DropdownMenuTrigger
-						render={<Button type="button" variant="outline" />}
-					>
-						{index === 0 ? "Address part" : "If unavailable"} ·{" "}
-						{part.replaceAll("_", " ")}
-					</DropdownMenuTrigger>
-					<DropdownMenuContent>
-						<DropdownMenuRadioGroup
-							value={part}
-							onValueChange={(choice) => {
-								const selected = SEARCH_ADDRESS_PARTS.find(
-									(value) => value === choice,
-								);
-								const parts =
-									selected === undefined
-										? linked.parts.filter((_, position) => position !== index)
-										: linked.parts.map((value, position) =>
-												position === index ? selected : value,
-											);
-								if (parts.length > 0) onChange({ ...linked, parts });
+			{linked &&
+				addressPartMenus(linked.parts).map(({ part, key }, index) => (
+					<DropdownMenu key={key}>
+						<DropdownMenuTrigger
+							ref={(button) => {
+								if (button) partTriggers.current.set(index, button);
+								else partTriggers.current.delete(index);
 							}}
+							render={<Button type="button" variant="outline" />}
 						>
-							{index > 0 && (
-								<DropdownMenuRadioItem value="">
-									Remove fallback
-								</DropdownMenuRadioItem>
-							)}
-							{SEARCH_ADDRESS_PARTS.filter(
-								(candidate) =>
-									candidate === part || !linked.parts.includes(candidate),
-							).map((value) => (
-								<DropdownMenuRadioItem key={value} value={value}>
-									{value.replaceAll("_", " ")}
-								</DropdownMenuRadioItem>
-							))}
-						</DropdownMenuRadioGroup>
-					</DropdownMenuContent>
-				</DropdownMenu>
-			))}
+							{index === 0 ? "Address part" : "If unavailable"} ·{" "}
+							{part.replaceAll("_", " ")}
+						</DropdownMenuTrigger>
+						<AddressPartMenuContent
+							onClose={(ownsFocus) => returnToPart(index, ownsFocus)}
+						>
+							<DropdownMenuRadioGroup
+								value={part}
+								onValueChange={(choice) => {
+									const selected = SEARCH_ADDRESS_PARTS.find(
+										(value) => value === choice,
+									);
+									if (selected === part) return;
+									const parts =
+										selected === undefined
+											? linked.parts.filter((_, position) => position !== index)
+											: linked.parts.map((value, position) =>
+													position === index ? selected : value,
+												);
+									if (parts.length > 0) {
+										replacing.current = index;
+										onChange({ ...linked, parts });
+									}
+								}}
+							>
+								{index > 0 && (
+									<DropdownMenuRadioItem value="" closeOnClick>
+										Remove fallback
+									</DropdownMenuRadioItem>
+								)}
+								{SEARCH_ADDRESS_PARTS.filter(
+									(candidate) =>
+										candidate === part || !linked.parts.includes(candidate),
+								).map((value) => (
+									<DropdownMenuRadioItem key={value} value={value} closeOnClick>
+										{value.replaceAll("_", " ")}
+									</DropdownMenuRadioItem>
+								))}
+							</DropdownMenuRadioGroup>
+						</AddressPartMenuContent>
+					</DropdownMenu>
+				))}
 			{linked &&
 				SEARCH_ADDRESS_PARTS.some((part) => !linked.parts.includes(part)) && (
 					<DropdownMenu>
 						<DropdownMenuTrigger
+							ref={addFallback}
 							render={<Button type="button" variant="ghost" />}
 						>
 							Add fallback
 						</DropdownMenuTrigger>
-						<DropdownMenuContent>
+						<AddressPartMenuContent
+							onClose={(ownsFocus) =>
+								returnToPart(linked.parts.length, ownsFocus)
+							}
+						>
 							<DropdownMenuRadioGroup
 								value=""
 								onValueChange={(choice) => {
 									const part = SEARCH_ADDRESS_PARTS.find(
 										(value) => value === choice,
 									);
-									if (part !== undefined)
-										onChange({ ...linked, parts: [...linked.parts, part] });
+									if (part === undefined) return;
+									const parts = [...linked.parts, part];
+									if (
+										SEARCH_ADDRESS_PARTS.every((value) => parts.includes(value))
+									)
+										replacing.current = linked.parts.length;
+									onChange({ ...linked, parts });
 								}}
 							>
 								{SEARCH_ADDRESS_PARTS.filter(
 									(value) => !linked.parts.includes(value),
 								).map((value) => (
-									<DropdownMenuRadioItem key={value} value={value}>
+									<DropdownMenuRadioItem key={value} value={value} closeOnClick>
 										{value.replaceAll("_", " ")}
 									</DropdownMenuRadioItem>
 								))}
 							</DropdownMenuRadioGroup>
-						</DropdownMenuContent>
+						</AddressPartMenuContent>
 					</DropdownMenu>
 				)}
 		</FieldRow>
@@ -2281,6 +2359,7 @@ function RequiredSlot({
 								<DropdownMenuRadioItem
 									key={candidate}
 									value={candidate}
+									closeOnClick
 									className={
 										isActive ? "text-nova-violet-bright bg-nova-violet/10" : ""
 									}
@@ -3252,6 +3331,7 @@ function TypePicker({
 							<DropdownMenuRadioItem
 								key={t}
 								value={t}
+								closeOnClick
 								disabled={!admitted}
 								className={
 									isActive ? "text-nova-violet-bright bg-nova-violet/10" : ""
@@ -3379,6 +3459,7 @@ function MatchPicker({
 							<DropdownMenuRadioItem
 								key={kind}
 								value={kind}
+								closeOnClick
 								disabled={!admitted}
 								className={
 									isActive ? "text-nova-violet-bright bg-nova-violet/10" : ""
@@ -3402,6 +3483,7 @@ function MatchPicker({
 					<DropdownMenuSeparator />
 					<DropdownMenuRadioItem
 						value="custom"
+						closeOnClick
 						disabled={customRefusal !== undefined}
 						className={
 							isCustom ? "text-nova-violet-bright bg-nova-violet/10" : ""

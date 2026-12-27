@@ -116,10 +116,7 @@ const USERNAME_PATTERN = /^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/;
 
 /** Why a bare name cannot be used, or `null` when it can. */
 export type WorkerUsernameProblem =
-	| "empty"
-	| "characters"
-	| "reserved"
-	| "too-long";
+	"empty" | "characters" | "reserved" | "too-long";
 
 export function workerUsernameProblem(
 	username: string,

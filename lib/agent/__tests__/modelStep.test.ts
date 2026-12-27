@@ -3,7 +3,12 @@ import { MODEL_ROLES } from "@/lib/models";
 import { classifyError } from "../errorClassifier";
 import { productionModelStep } from "../modelStep";
 import { modelFailureDiagnostics } from "../modelStepError";
-import { respondWithObject, withResponsesPeer } from "./responsesPeer";
+import {
+	endFailedResponse,
+	respondWithObject,
+	withAcceptedStreamFailure,
+	withResponsesPeer,
+} from "./responsesPeer";
 
 it.each([false, true])(
 	"requires a provider completion signal (interrupted: %s)",
@@ -90,3 +95,72 @@ it.each([401, 429, 503])(
 		);
 	},
 );
+
+it("reports an accepted stream failure without repeating a durable step", async () => {
+	let retries = 0;
+	await withAcceptedStreamFailure(
+		MODEL_ROLES.architect.modelId,
+		(response) => {
+			retries++;
+			respondWithObject(response, "Unexpected second attempt.");
+		},
+		async (model) => {
+			const step = productionModelStep(model, "medium", "local-test");
+			const failure = await step({
+				system: "Design the app.",
+				messages: [{ role: "user", content: "Build a survey." }],
+				tools: {},
+				signal: new AbortController().signal,
+			}).then(
+				() => {
+					throw new Error("A failed response completed the step");
+				},
+				(error: unknown) => error,
+			);
+			expect(modelFailureDiagnostics(failure)).toEqual({ providerStatus: 503 });
+			expect(failure).toMatchObject({
+				usage: { inputTokens: 8, outputTokens: 2 },
+			});
+			expect(classifyError(failure)).toMatchObject({
+				type: "api_overloaded",
+				raw: "Please try again.",
+			});
+		},
+	);
+	expect(retries).toBe(0);
+});
+
+it("keeps the receipt when the provider rejects a durable step while opening its stream", async () => {
+	let requests = 0;
+	await withResponsesPeer(
+		(request, response) => {
+			request.resume();
+			requests++;
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			endFailedResponse(response);
+		},
+		async (provider) => {
+			const step = productionModelStep(
+				provider(MODEL_ROLES.translator.modelId),
+				"medium",
+				"local-test",
+			);
+			await expect(
+				step({
+					system: "Translate the form.",
+					messages: [{ role: "user", content: "Visit" }],
+					tools: {},
+					signal: new AbortController().signal,
+				}),
+			).rejects.toMatchObject({
+				cause: { name: "AI_APICallError", statusCode: 503 },
+				usage: {
+					inputTokens: 8,
+					outputTokens: 2,
+					inputTokenDetails: { cacheReadTokens: 3, cacheWriteTokens: 1 },
+				},
+			});
+		},
+	);
+	expect(requests).toBe(1);
+});

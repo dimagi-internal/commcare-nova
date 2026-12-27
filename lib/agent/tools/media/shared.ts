@@ -283,8 +283,7 @@ export interface ResolvedMediaBatchItem {
 /** Outcome of {@link commitMediaBatch}: the flattened mutation batch, or the
  *  error string for the tool's `{ error }` envelope. */
 export type MediaBatchOutcome =
-	| { ok: true; mutations: AdmittedMutationBatch }
-	| { ok: false; error: string };
+	{ ok: true; mutations: AdmittedMutationBatch } | { ok: false; error: string };
 
 /**
  * The shared tail of every batch media tool. The batch is all-or-nothing:

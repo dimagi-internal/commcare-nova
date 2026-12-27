@@ -133,12 +133,7 @@ export function isCanonicalLookupUuid(value: unknown): value is string {
 }
 
 export type LegacyEntityKind =
-	| "module"
-	| "form"
-	| "field"
-	| "user_property"
-	| "user_type"
-	| "persona";
+	"module" | "form" | "field" | "user_property" | "user_type" | "persona";
 
 export interface LegacyEntityRow {
 	readonly appId: string;

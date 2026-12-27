@@ -107,10 +107,10 @@ export const ROLE_FACTS: Readonly<Record<AnatomyRoleId, RoleFacts>> = {
 					"stopWhen: isStepCount in createSolutionsArchitect. A clean stop after a tool persists an unfinished-turn notice without another model call.",
 			},
 			{
-				label: "Establishment retries",
+				label: "Retries before output",
 				value: String(SOLUTIONS_ARCHITECT_MAX_RETRIES),
 				detail:
-					"The SDK retries a failed request; a mid-stream fault re-drives the whole turn instead.",
+					"The SDK shares these retries between failed requests and temporary stream errors before the first output. Later failures can restart the turn from saved work.",
 			},
 		],
 		source: {
@@ -234,11 +234,7 @@ export function providerOptionsFor(role: AnatomyRoleId): unknown {
 // ── The lifecycles on the map ────────────────────────────────────────────
 
 export type LifecycleId =
-	| "chat-build"
-	| "chat-edit"
-	| "attachment"
-	| "translation"
-	| "mcp";
+	"chat-build" | "chat-edit" | "attachment" | "translation" | "mcp";
 
 export type LifecycleStep =
 	| {

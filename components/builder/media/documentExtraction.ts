@@ -4,7 +4,12 @@ import {
 	isDocumentKind,
 	type MediaExtractStatus,
 } from "@/lib/domain/multimedia";
-import { type ExtractMeta, triggerAssetExtraction } from "./mediaClient";
+import {
+	type ExtractMeta,
+	failedExtraction,
+	pollAssetExtraction,
+	triggerAssetExtraction,
+} from "./mediaClient";
 
 export interface ExtractableAsset {
 	id: string;
@@ -49,6 +54,7 @@ export function createDocumentExtraction({
 }) {
 	const isDocument = isDocumentKind(asset.kind);
 	let status = initialExtractStatus(asset);
+	let latestVersion = Math.max(EXTRACTOR_VERSION, asset.extract?.version ?? 0);
 	let active = false;
 	let requestId = 0;
 	let polls = 0;
@@ -71,46 +77,62 @@ export function createDocumentExtraction({
 		timer = setTimeout(() => {
 			timer = undefined;
 			polls += 1;
-			void request();
+			void request("poll");
 		}, 4000);
 	}
 	function complete(extract: ExtractMeta) {
 		setStatus(extract.status);
 		onExtracted?.(extract);
 	}
-	function request(): Promise<void> {
+	function request(operation: "prepare" | "poll"): Promise<void> {
 		if (!eligible()) return Promise.resolve();
 		if (pending) return pending;
 		setStatus("extracting");
 		const id = ++requestId;
-		pending = triggerAssetExtraction(asset.id, {
-			signal: signal ?? owned?.signal,
-			onProgress: (delta) => {
-				// Build-owned progress survives removal of its chip. Local observers
-				// and superseded requests stop producing progress immediately.
-				if (
-					id === requestId &&
-					mayExtract() &&
-					(active || (signal && !signal.aborted))
-				)
-					onProgress?.(delta);
-			},
-		})
+		const requestSignal = signal ?? owned?.signal;
+		const progress = (delta: number) => {
+			// Build-owned progress survives removal of its chip. Local observers
+			// and superseded requests stop producing progress immediately.
+			if (
+				id === requestId &&
+				mayExtract() &&
+				(active || (signal && !signal.aborted))
+			)
+				onProgress?.(delta);
+		};
+		const result =
+			operation === "poll"
+				? pollAssetExtraction(asset.id, requestSignal)
+				: triggerAssetExtraction(asset.id, {
+						signal: requestSignal,
+						onProgress: progress,
+					});
+		pending = result
 			.then((extract) => {
 				if (id !== requestId || !eligible()) return;
+				// An older server may answer after the Library or another poll
+				// observed a newer version. Never make that older result sendable.
+				// A preparation request can report another owner's job using
+				// the handling server's version. Confirm it with a read.
+				if (
+					extract.version < latestVersion &&
+					!(operation === "prepare" && extract.status === "extracting")
+				) {
+					complete(failedExtraction(latestVersion));
+					return;
+				}
+				const advanced = extract.version > latestVersion;
+				latestVersion = Math.max(latestVersion, extract.version);
 				if (extract.status === "ready" || extract.status === "failed") {
 					complete(extract);
 				} else if (polls < 75) {
 					schedulePoll();
+					// Let the composer reject a delayed Library result from an older job.
+					if (advanced) onExtracted?.(extract);
 				} else {
 					// A bounded observer must leave Reading when its five-minute budget
 					// ends, so the user can retry or remove the staged document.
-					complete({
-						status: "failed",
-						version: EXTRACTOR_VERSION,
-						truncated: false,
-						charCount: 0,
-					});
+					complete(failedExtraction(latestVersion));
 				}
 			})
 			.finally(() => {
@@ -149,13 +171,13 @@ export function createDocumentExtraction({
 				schedulePoll();
 				return Promise.resolve();
 			}
-			return request();
+			return request("prepare");
 		},
 		retry(): Promise<void> {
 			if (!eligible()) return Promise.resolve();
 			clearPoll();
 			polls = 0;
-			return request();
+			return request("prepare");
 		},
 		stop,
 	};

@@ -44,12 +44,27 @@ jobs:
           distribution: temurin
           problem-matcher: true
           java-version: 17
+          cache: gradle
+          cache-dependency-path: |
+            android-preview/**/*.gradle
+            android-preview/gradle.properties
+            proof/android/toolchain.json
       - uses: android-actions/setup-android@v4
         with:
           packages: platforms;android-36
-      - uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: 8.14.4
+      - name: Install the Gradle distribution pinned for Android proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/gradle.XXXXXXXX")"
+          version="$(python3 proof/android/toolchain.py get gradle version)"
+          url="$(python3 proof/android/toolchain.py get gradle url)"
+          digest="$(python3 proof/android/toolchain.py get gradle sha256)"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 "$url" -o "$dir/gradle.zip"
+          printf '%s  %s\n' "$digest" "$dir/gradle.zip" | sha256sum --check -
+          unzip -q "$dir/gradle.zip" -d "$dir"
+          test -x "$dir/gradle-$version/bin/gradle"
+          echo "$dir/gradle-$version/bin" >> "$GITHUB_PATH"
       - name: Test the companion with native parcel and attachment fixtures
         run: gradle --no-daemon --max-workers=2 -p android-preview :testDebugUnitTest :assembleDebug
       - uses: actions/setup-node@v7

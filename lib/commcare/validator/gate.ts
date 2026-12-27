@@ -73,11 +73,7 @@ import {
  *     never an authoring state the gate weighs.
  */
 export type ValidityClass =
-	| "shape"
-	| "soundness"
-	| "completeness"
-	| "environment"
-	| "oracle";
+	"shape" | "soundness" | "completeness" | "environment" | "oracle";
 
 /**
  * The classification table, typed-total over `ValidationErrorCode` — a new

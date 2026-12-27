@@ -47,6 +47,22 @@ const assistant = (id: string, parts: unknown[]): UIMessage =>
 	({ id, role: "assistant", parts }) as UIMessage;
 
 describe("sanitizeHistoricalToolParts", () => {
+	it("leaves interrupted discovery on the card but out of model history after dynamic conversion", async () => {
+		const text = { type: "text", text: "Looking for an action." };
+		const search = {
+			type: "dynamic-tool",
+			toolName: "toolSearch",
+			toolCallId: "search",
+			providerExecuted: true,
+			state: "output-error",
+			errorText: "Interrupted",
+		};
+		const message = assistant("a1", [text, search]);
+		const projected = await sanitizeHistoricalToolParts([message], tools);
+		expect(projected).toEqual([assistant("a1", [text])]);
+		expect(message.parts).toEqual([text, search]);
+	});
+
 	it("keeps a clean history untouched — same message references", async () => {
 		const messages = [
 			user("u1", "build it"),

@@ -54,7 +54,10 @@ import { createInProcessXPathWorkerFactory } from "@/lib/preview/xpath/inProcess
 import { XPathRuntime } from "@/lib/preview/xpath/workerClient";
 import { buildSimpleBlueprint } from "../../__tests__/fixtures/simpleBlueprint";
 import { HeuristicCaseGenerator } from "../../sample/heuristic";
-import { setupPerTestDatabase } from "../../sql/__tests__/perTestDatabase";
+import {
+	setupPerTestDatabase,
+	withCaseTables,
+} from "../../sql/__tests__/perTestDatabase";
 import { workerLookupSchemas } from "../../sql/compileLookup";
 import type { Database } from "../../sql/database";
 import { buildCaseTypeMap, type CaseRow } from "../../store";
@@ -104,7 +107,7 @@ const fixture = setupPerTestDatabase({
 			INSERT INTO auth_member (id, "userId", "organizationId", role)
 			VALUES ('conditional-write-member', ${ACTOR}, ${PROJECT_ID}, 'owner')
 		`.execute(db);
-		await makeStore(db as Kysely<Database>).applySchemaChange({
+		await makeStore(withCaseTables(db)).applySchemaChange({
 			appId: APP_ID,
 			caseType: INSPECTION.name,
 			caseTypeSchemas: SCHEMAS,
@@ -112,7 +115,7 @@ const fixture = setupPerTestDatabase({
 	},
 });
 
-function makeStore(db: Kysely<Database> = fixture.db as Kysely<Database>) {
+function makeStore(db: Kysely<Database> = withCaseTables(fixture.db)) {
 	return new PostgresCaseStore({
 		projectId: PROJECT_ID,
 		actorUserId: ACTOR,
@@ -336,7 +339,7 @@ describe("conditional numeric writes", () => {
 			},
 		};
 		const store = makeStore(
-			(fixture.db as Kysely<Database>).withPlugin(watchBindings),
+			withCaseTables(fixture.db).withPlugin(watchBindings),
 		);
 		await submit(store, capturedProgram);
 		const lookupQueries = observed.filter(({ richBinds }) => richBinds > 0);
@@ -350,7 +353,7 @@ describe("conditional numeric writes", () => {
 			),
 		).toHaveLength(2);
 		expect(generated).not.toContain('"lookup_rows"');
-		const saved = await (fixture.db as Kysely<Database>)
+		const saved = await withCaseTables(fixture.db)
 			.selectFrom("cases")
 			.select("properties")
 			.where("app_id", "=", APP_ID)
@@ -373,7 +376,7 @@ describe("conditional numeric writes", () => {
 			),
 		).rejects.toThrow("This worker’s current lookup rows are unavailable.");
 		expect(
-			await (fixture.db as Kysely<Database>)
+			await withCaseTables(fixture.db)
 				.selectFrom("cases")
 				.select("properties")
 				.where("app_id", "=", APP_ID)
@@ -462,7 +465,7 @@ describe("conditional numeric writes", () => {
 		).toHaveLength(2);
 		expect(diagnostics.at(-1)).toMatchObject({ richBinds: 0, emptyBinds: 2 });
 		expect(
-			await (fixture.db as Kysely<Database>)
+			await withCaseTables(fixture.db)
 				.selectFrom("cases")
 				.select("properties")
 				.where("app_id", "=", APP_ID)
@@ -605,31 +608,33 @@ describe("conditional numeric writes", () => {
 		try {
 			await vi.waitFor(() => expect(writerLocked).toBe(true));
 			submission = Promise.allSettled([
-				fixture.db.transaction().execute((tx) =>
-					withAppTestNamespace(
-						tx,
-						{ ...testScope, ownerId: ACTOR },
-						async (store, isolated) => {
-							await store.applySubmission({
-								appId: APP_ID,
-								ordinary: { kind: "none" },
-								operations: lookupProgram,
-								submissionReceipt: {
-									entryKey: "isolated-lookup",
-									formUuid: FORM_UUID,
-									expectedAppMutationSeq: 0,
-									blueprintDigest: "0".repeat(64),
-									requestDigest: "isolated-lookup",
-								},
-							});
-							const rows = await isolated
-								.selectFrom("cases")
-								.select("properties")
-								.execute();
-							expect(rows).toEqual([{ properties: { flow: "30" } }]);
-						},
+				withCaseTables(fixture.db)
+					.transaction()
+					.execute((tx) =>
+						withAppTestNamespace(
+							tx,
+							{ ...testScope, ownerId: ACTOR },
+							async (store, isolated) => {
+								await store.applySubmission({
+									appId: APP_ID,
+									ordinary: { kind: "none" },
+									operations: lookupProgram,
+									submissionReceipt: {
+										entryKey: "isolated-lookup",
+										formUuid: FORM_UUID,
+										expectedAppMutationSeq: 0,
+										blueprintDigest: "0".repeat(64),
+										requestDigest: "isolated-lookup",
+									},
+								});
+								const rows = await isolated
+									.selectFrom("cases")
+									.select("properties")
+									.execute();
+								expect(rows).toEqual([{ properties: { flow: "30" } }]);
+							},
+						),
 					),
-				),
 			]).then((results) => {
 				submitted = true;
 				return results;
@@ -644,7 +649,7 @@ describe("conditional numeric writes", () => {
 			expect(await writer).toMatchObject([{ status: "fulfilled" }]);
 		}
 		expect(
-			await (fixture.db as Kysely<Database>)
+			await withCaseTables(fixture.db)
 				.selectFrom("cases")
 				.selectAll()
 				.where("app_id", "=", APP_ID)
@@ -744,7 +749,7 @@ describe("conditional numeric writes", () => {
 		const submission = Promise.allSettled([
 			submit(
 				makeStore(
-					(fixture.db as Kysely<Database>).withPlugin(pauseActualGuardResult),
+					withCaseTables(fixture.db).withPlugin(pauseActualGuardResult),
 				),
 				lookupProgram,
 			),

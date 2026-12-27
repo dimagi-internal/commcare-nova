@@ -287,8 +287,7 @@ export interface ConfigureCaseListSuccess {
 }
 
 export type ConfigureCaseListResult =
-	| ConfigureCaseListSuccess
-	| { readonly error: string };
+	ConfigureCaseListSuccess | { readonly error: string };
 
 function displayMutations(mod: Module, input: SearchDisplayInput): Mutation[] {
 	const existing = snapshotCaseSearchConfig(mod);

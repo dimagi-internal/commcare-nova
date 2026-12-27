@@ -61,8 +61,7 @@ export interface SetCaseSearchDisplaySuccess {
 }
 
 export type SetCaseSearchDisplayResult =
-	| SetCaseSearchDisplaySuccess
-	| { error: string };
+	SetCaseSearchDisplaySuccess | { error: string };
 
 export const setCaseSearchDisplayTool = {
 	description:

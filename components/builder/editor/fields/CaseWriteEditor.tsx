@@ -317,8 +317,7 @@ function CaseWriteRow({
 
 /** The verdict of a row's switch destination, where it has arrived. */
 type SwitchVerdict =
-	| { readonly ok: true }
-	| { readonly ok: false; readonly reason: string };
+	{ readonly ok: true } | { readonly ok: false; readonly reason: string };
 
 function useRowModel(
 	field: Field,

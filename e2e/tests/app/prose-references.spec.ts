@@ -44,6 +44,27 @@ async function expectEmptyFormula(formula: Locator) {
 	await expect(formula).toHaveText("A formula's result shows here");
 }
 
+/** Playwright's keyboard cannot set the IME flag. The browser must still
+ * be able to use the key for the candidate, even if the editor hasn't
+ * received compositionstart yet. */
+async function expectCompositionKey(editor: Locator, key: "Escape" | "Enter") {
+	const allowed = await editor.evaluate(
+		(element, key) =>
+			element.dispatchEvent(
+				new KeyboardEvent("keydown", {
+					key,
+					code: key,
+					bubbles: true,
+					cancelable: true,
+					isComposing: true,
+				}),
+			),
+		key,
+	);
+	expect(allowed).toBe(true);
+	await expect(editor).toBeFocused();
+}
+
 test("inspector explicitly converts literal references, preserves drafts and saves identities", {
 	tag: "@seed:sections",
 }, async ({ page, scenario, request }) => {
@@ -59,9 +80,22 @@ test("inspector explicitly converts literal references, preserves drafts and sav
 	});
 	await properties.getByRole("button", { name: "Hint", exact: true }).click();
 	const hint = properties.getByRole("textbox", { name: "Hint", exact: true });
-	await hint.fill("#form/about_you/your_name");
-	await expect(page.getByRole("listbox", { name: "References" })).toBeVisible();
+	await expect(hint).toBeFocused();
+	await replaceRichText(hint, "#form/about_you/your_name");
+	const suggestions = page.getByRole("listbox", { name: "References" });
+	await expect(suggestions).toBeVisible();
+	await expectCompositionKey(hint, "Escape");
+	await expect(suggestions).toBeVisible();
+	// A key can also lack the flag while the editor still has a composition.
+	await hint.dispatchEvent("compositionstart");
+	try {
+		await hint.press("Escape");
+		await expect(suggestions).toBeVisible();
+	} finally {
+		await hint.dispatchEvent("compositionend");
+	}
 	await hint.press("Escape");
+	await expect(suggestions).toHaveCount(0);
 	await expect(hint).toHaveText("#form/about_you/your_name");
 	await expect(hint).toBeFocused();
 	await expect(hint.locator("[data-ref-raw]")).toHaveCount(0);
@@ -161,12 +195,28 @@ test("inspector explicitly converts literal references, preserves drafts and sav
 	await properties
 		.getByRole("button", { name: "Replace reference", exact: true })
 		.click();
-	await page
-		.getByRole("button", { name: "Convert to text", exact: true })
-		.click();
+	// A selection made while closing the picker also yields to the next
+	// click, even if the portal is still leaving.
+	const fieldId = properties.getByRole("textbox").first();
+	const stayedInFieldId = await withHeldFrame(page, async () => {
+		await page
+			.getByRole("button", { name: "Convert to text", exact: true })
+			.click();
+		await fieldId.click();
+		await expect(fieldId).toBeFocused();
+	});
+	expect(stayedInFieldId).toBe(true);
 	await expect(loaded).toHaveText("#form/about_you/given_name");
 	await expect(loaded.locator("[data-ref-raw]")).toHaveCount(0);
-	// An outside click commits, and keeps focus on the intended next field.
+	const savedHint = async () =>
+		(await (await request.get(`/api/apps/${formSections.appId}`)).json())
+			.blueprint.fields[source].hint;
+	await expect.poll(savedHint).toEqual({
+		parts: [{ kind: "text", text: "#form/about_you/given_name" }],
+	});
+	// An outside click commits a new draft, and keeps focus on the intended
+	// next field. The click after conversion already saved the bare path.
+	await replaceRichText(loaded, "#form/about_you/given_name today");
 	await properties
 		.getByRole("button", { name: "Insert reference", exact: true })
 		.click();
@@ -174,16 +224,11 @@ test("inspector explicitly converts literal references, preserves drafts and sav
 	await expect(
 		page.getByRole("status").filter({ hasText: "No matching references" }),
 	).toBeVisible();
-	const fieldId = properties.getByRole("textbox").first();
 	await fieldId.click();
 	await expect(fieldId).toBeFocused();
-	await expect
-		.poll(
-			async () =>
-				(await (await request.get(`/api/apps/${formSections.appId}`)).json())
-					.blueprint.fields[source].hint,
-		)
-		.toEqual({ parts: [{ kind: "text", text: "#form/about_you/given_name" }] });
+	await expect.poll(savedHint).toEqual({
+		parts: [{ kind: "text", text: "#form/about_you/given_name today" }],
+	});
 	await page.setViewportSize({ width: 500, height: 713 });
 	await properties
 		.getByRole("button", { name: "Insert reference", exact: true })
@@ -209,63 +254,139 @@ test("inspector explicitly converts literal references, preserves drafts and sav
 	).toBeFocused();
 });
 
+/** Put one frame on the far side of a user interaction. Work requested
+ * by those callbacks belongs to the next, ordinary browser frame. */
+async function withHeldFrame(page: Page, interact: () => Promise<void>) {
+	const resume = await page.evaluateHandle(() => {
+		const next = window.requestAnimationFrame;
+		const cancel = window.cancelAnimationFrame;
+		const pending = new Map<number, FrameRequestCallback>();
+		let id = 0;
+		window.requestAnimationFrame = (callback) => {
+			id -= 1;
+			pending.set(id, callback);
+			return id;
+		};
+		window.cancelAnimationFrame = (handle) => {
+			if (!pending.delete(handle)) cancel.call(window, handle);
+		};
+		return () => {
+			window.requestAnimationFrame = next;
+			return new Promise<boolean>((resolve) => {
+				window.requestAnimationFrame((time) => {
+					const active = document.activeElement;
+					let keptFocus = true;
+					const onBlur = () => {
+						keptFocus = false;
+					};
+					active?.addEventListener("blur", onBlur);
+					try {
+						for (const [handle, callback] of pending) {
+							pending.delete(handle);
+							callback(time);
+						}
+					} finally {
+						active?.removeEventListener("blur", onBlur);
+						window.cancelAnimationFrame = cancel;
+						resolve(keptFocus);
+					}
+				});
+			});
+		};
+	});
+	let keptFocus: boolean;
+	try {
+		await interact();
+	} finally {
+		try {
+			keptFocus = await resume.evaluate((release) => release());
+		} finally {
+			await resume.dispose();
+		}
+	}
+	return keptFocus;
+}
+
+test("keyboard activation places the first reference after the label before the next frame", {
+	tag: "@seed:sections",
+}, async ({ page, scenario }) => {
+	await openBuilder(page, seedFor(scenario, "sections").formSections.route);
+	const main = page.getByRole("main");
+	const label = main.getByRole("textbox", { name: "Label", exact: true });
+	await withHeldFrame(page, async () => {
+		await main
+			.getByRole("button", { name: "Your name", exact: true })
+			.press("Enter");
+		await page
+			.getByRole("button", { name: "Insert reference", exact: true })
+			.click();
+		const search = page.getByRole("combobox", { name: "Search references" });
+		await search.fill("commcare_first_name");
+		await search.press("Enter");
+	});
+	await expect(
+		label.locator('[data-ref-raw="#user/commcare_first_name"]'),
+	).toBeVisible();
+	await expect(label).toHaveText(/^Your name/);
+	await label.press("Escape");
+	await expect(label).toHaveCount(0);
+});
+
+test("switching canvas labels before the next frame retires the first editor", {
+	tag: "@seed:sections",
+}, async ({ page, scenario }) => {
+	await openBuilder(page, seedFor(scenario, "sections").formSections.route);
+	const main = page.getByRole("main");
+	const first = main.getByRole("button", { name: "Your name", exact: true });
+	const label = main.getByRole("textbox", { name: "Label", exact: true });
+	await withHeldFrame(page, async () => {
+		await first.click();
+		await expect(label).toBeVisible();
+		await main
+			.getByRole("button", { name: "Anything to add", exact: true })
+			.click();
+	});
+	await expect(label).toHaveCount(1);
+	await expect(label).toHaveText("Anything to add");
+	await expect(label).toBeFocused();
+	await expect(first).toBeVisible();
+	await label.press("Escape");
+	await expect(label).toHaveCount(0);
+});
+
 test("canvas reference picker supports keyboard insertion, replacement and literal text", {
 	tag: "@seed:sections",
 }, async ({ page, scenario, request }) => {
 	const { formSections } = seedFor(scenario, "sections");
-	// Every frame runs late, as on a busy machine. Choosing a reference then
-	// closes the picker and returns focus to the label before the frame that
-	// checks the blur which opened it, and that check must see the editor
-	// still focused rather than save and close it.
-	await page.addInitScript(() => {
-		const nextFrame = window.requestAnimationFrame.bind(window);
-		const cancelFrame = window.cancelAnimationFrame.bind(window);
-		const pending = new Map<number, { timer: number; frame?: number }>();
-		let lastHandle = 0;
-		window.requestAnimationFrame = (callback) => {
-			const handle = ++lastHandle;
-			const entry: { timer: number; frame?: number } = {
-				timer: window.setTimeout(() => {
-					entry.frame = nextFrame((time) => {
-						pending.delete(handle);
-						callback(time);
-					});
-				}, 80),
-			};
-			pending.set(handle, entry);
-			return handle;
-		};
-		window.cancelAnimationFrame = (handle) => {
-			const entry = pending.get(handle);
-			if (entry === undefined) return;
-			pending.delete(handle);
-			window.clearTimeout(entry.timer);
-			if (entry.frame !== undefined) cancelFrame(entry.frame);
-		};
-	});
 	await openBuilder(page, formSections.route);
 	const main = page.getByRole("main");
-	await main.getByRole("button", { name: "Your name", exact: true }).click();
 	const label = main.getByRole("textbox", { name: "Label", exact: true });
-	await page.setViewportSize({ width: 980, height: 850 });
-	await replaceRichText(label, "Hello ");
-	await page
-		.getByRole("button", { name: "Insert reference", exact: true })
-		.click();
 	const search = page.getByRole("combobox", { name: "Search references" });
 	const picker = page.getByRole("dialog", {
 		name: "Insert reference",
 		exact: true,
 	});
-	await expect(picker).toBeVisible();
-	const bounds = await picker.boundingBox();
-	expect(bounds).not.toBeNull();
-	if (!bounds) throw new Error("Reference picker has no bounds");
-	expect(bounds.x).toBeGreaterThanOrEqual(0);
-	expect(bounds.x + bounds.width).toBeLessThanOrEqual(980);
-	await search.fill("first");
-	await search.press("Space");
-	await search.pressSequentially("name");
+	// The editor's opening frame cannot take focus back in the middle of
+	// a search. The second word uses the actual keyboard without refocusing.
+	const stayedInSearch = await withHeldFrame(page, async () => {
+		await main.getByRole("button", { name: "Your name", exact: true }).click();
+		await page.setViewportSize({ width: 980, height: 850 });
+		await replaceRichText(label, "Hello ");
+		await page
+			.getByRole("button", { name: "Insert reference", exact: true })
+			.click();
+		await expect(picker).toBeVisible();
+		const bounds = await picker.boundingBox();
+		expect(bounds).not.toBeNull();
+		if (!bounds) throw new Error("Reference picker has no bounds");
+		expect(bounds.x).toBeGreaterThanOrEqual(0);
+		expect(bounds.x + bounds.width).toBeLessThanOrEqual(980);
+		await search.fill("first");
+		await search.press("Space");
+		await expect(search).toBeFocused();
+	});
+	expect(stayedInSearch).toBe(true);
+	await page.keyboard.type("name");
 	await expect(search).toHaveValue("first name");
 	await search.press("Enter");
 	await expect(label).toBeFocused();
@@ -274,11 +395,16 @@ test("canvas reference picker supports keyboard insertion, replacement and liter
 	).toBeVisible();
 	await label.locator("[data-ref-raw]").click();
 	await label.press("ControlOrMeta+b");
-	await page
-		.getByRole("button", { name: "Replace reference", exact: true })
-		.click();
-	await search.fill("commcare_last_name");
-	await search.press("Enter");
+	// The blur that opened the picker runs after the choice returned
+	// focus to the label. It must leave that draft open.
+	await withHeldFrame(page, async () => {
+		await page
+			.getByRole("button", { name: "Replace reference", exact: true })
+			.click();
+		await search.fill("commcare_last_name");
+		await search.press("Enter");
+	});
+	await expect(label).toBeFocused();
 	await expect(
 		label.locator('[data-ref-raw="#user/commcare_last_name"]'),
 	).toBeVisible();
@@ -326,9 +452,15 @@ test("hashtag suggestions select namespaces and references without ending the dr
 	await expect(label).toBeFocused();
 	await label.press("ControlOrMeta+a");
 	await label.pressSequentially("#");
-	await expect(
-		page.getByRole("option", { name: "#form/ Form field", exact: true }),
-	).toBeVisible();
+	const namespace = page.getByRole("option", {
+		name: "#form/ Form field",
+		exact: true,
+	});
+	await expect(namespace).toBeVisible();
+	await expectCompositionKey(label, "Escape");
+	await expectCompositionKey(label, "Enter");
+	await expect(label).toHaveText("#");
+	await expect(namespace).toBeVisible();
 	await label.press("Enter");
 	await expect(label).toHaveText("#form/");
 	await expect(

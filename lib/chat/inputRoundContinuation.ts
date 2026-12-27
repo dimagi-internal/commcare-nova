@@ -11,6 +11,34 @@ export type InputRoundActivation = {
 	expiredBuildPause?: ExpiredBuildPause;
 };
 
+/** Apply an answer to the one pending call in the trailing assistant message.
+ * The caller checks the invitation. Older messages may reuse the call ID. */
+export function withTrailingQuestionAnswer<Metadata>(
+	messages: readonly UIMessage<Metadata>[],
+	toolCallId: string,
+	output: unknown,
+): UIMessage<Metadata>[] | null {
+	const message = messages.at(-1);
+	if (message?.role !== "assistant") return null;
+	const calls = message.parts.filter(
+		(part) =>
+			part.type === "tool-askQuestions" && part.toolCallId === toolCallId,
+	);
+	const call = calls[0];
+	if (
+		calls.length !== 1 ||
+		call.type !== "tool-askQuestions" ||
+		call.state !== "input-available"
+	)
+		return null;
+	const parts = message.parts.map((part) =>
+		part === call
+			? { ...call, state: "output-available" as const, output }
+			: part,
+	);
+	return [...messages.slice(0, -1), { ...message, parts }];
+}
+
 /** Status is shared, but only the actor receiving the private holder nonce
  * can answer a pending invitation. Keep both on the Chat instance so a thread
  * switch or replay cannot inherit a prior run's authority. */
@@ -22,8 +50,9 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	let holderNonce = runId ? initial.holderNonce : undefined;
 	const recoveryPending = initial.recoveryPending === true;
 	let suspended = recoveryPending;
-	let submitted = 0;
+	let transcriptGeneration = 0;
 	let resumeHealPending: "reconnect" | "redrive" | null = null;
+	let reconciliation: "rejected" | "stream-changed" | null = null;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
 		!suspended && holderNonce && round?.state === "pending" ? round : null;
@@ -100,7 +129,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		},
 		acceptsAnswer,
 		markSubmitted(redrive = false) {
-			submitted++;
+			transcriptGeneration++;
 			resumeHealPending = redrive ? "redrive" : null;
 			const invitation = actionableRound();
 			if (invitation) attempted.add(invitation.id);
@@ -110,6 +139,21 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		},
 		cancelResumeHeal() {
 			resumeHealPending = null;
+		},
+		/** A replay can ask for an authoritative refresh, lose its finish,
+		 * then find a different stream on the cursor GET. Honor the server's
+		 * decision once. An idle cursor after a terminal failure must not
+		 * restart a cancelled refresh and erase that failure. */
+		reconcileOnClose(reason: "rejected" | "idle" | "stream-changed") {
+			if (reason === "idle" && resumeHealPending !== "reconnect") return;
+			if (reason !== "rejected" && suspended) return;
+			suspended = true;
+			reconciliation = reason === "rejected" ? "rejected" : "stream-changed";
+		},
+		takeReconciliation() {
+			const reason = reconciliation;
+			reconciliation = null;
+			return reason;
 		},
 		/** An empty close can mean a competing claim won. A fresh restart
 		 * can commit a new invitation, but a replay can show a historical
@@ -177,18 +221,43 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 				};
 			});
 		},
-		/** A GET that predates a newer POST cannot replace its transcript,
-		 * even when that POST has already finished on the same Chat. */
-		guardTranscriptRead() {
-			const atStart = submitted;
-			return () => atStart === submitted;
+		/** A newer POST or explicit refresh of this conversation takes
+		 * priority even after it has finished. Navigation to another thread
+		 * retires this Chat only once the other thread is available. */
+		guardTranscriptRead({ refresh = false } = {}) {
+			if (refresh) transcriptGeneration++;
+			const atStart = transcriptGeneration;
+			return () => atStart === transcriptGeneration;
 		},
 		suspend() {
 			suspended = true;
 		},
-		/** Called only for a deliberate answer action, never on request finish. */
-		retryAnswer(toolCallId: string) {
-			if (acceptsAnswer(toolCallId) && round) attempted.delete(round.id);
+		/** SDK addToolOutput locates the first call id in the transcript.
+		 * Recovery can repeat a failed call. Only the invited assistant owns
+		 * this answer, and only after the transport has finished its writes. */
+		answerQuestion<Metadata>(
+			messages: readonly UIMessage<Metadata>[],
+			toolCallId: string,
+			output: unknown,
+		): UIMessage<Metadata>[] | null {
+			if (
+				!acceptsAnswer(toolCallId) ||
+				!round ||
+				messages.at(-1)?.id !== round.assistantMessageId
+			)
+				return null;
+			const answered = withTrailingQuestionAnswer(messages, toolCallId, output);
+			if (answered) attempted.delete(round.id);
+			return answered;
+		},
+		/** A lease renewal can fail after the server saves the reply.
+		 * Offer a deliberate submission on hydration, never a passive POST.
+		 * Never include an intervening user turn. It can be another editor's
+		 * queued instruction and would turn a free answer into a paid send. */
+		hasSavedAnswers(messages: readonly UIMessage[]) {
+			const invitation = actionableRound();
+			if (!invitation || attempted.has(invitation.id)) return false;
+			return answeredInputRound(messages, invitation);
 		},
 		claimAutomatic(messages: readonly UIMessage[]): boolean {
 			const invitation = actionableRound();

@@ -1,7 +1,14 @@
 "use client";
 import { Icon } from "@iconify/react/offline";
 import tablerPaperclip from "@iconify-icons/tabler/paperclip";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+	type KeyboardEvent,
+	useContext,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import {
 	PromptInput,
 	PromptInputBody,
@@ -17,11 +24,16 @@ import {
 	AssetPreviewDialog,
 	type AssetPreviewTarget,
 } from "@/components/builder/media/AssetPreviewDialog";
+import {
+	registerDraftFiles,
+	SiteDraftScope,
+} from "@/components/builder/media/chatDraftFiles";
 import { initialExtractStatus } from "@/components/builder/media/documentExtraction";
 import { MediaPickerDialog } from "@/components/builder/media/MediaPickerDialog";
-import type {
-	ExtractMeta,
-	MediaAssetView,
+import {
+	type ExtractMeta,
+	type MediaAssetView,
+	olderExtract,
 } from "@/components/builder/media/mediaClient";
 import { CharCounter } from "@/components/chat/CharCounter";
 import { ChatAttachmentBar } from "@/components/chat/ChatAttachmentBar";
@@ -34,6 +46,7 @@ import {
 import { CreditAmount } from "@/components/ui/CreditAmount";
 import {
 	type AttachmentRef,
+	attachmentHeader,
 	CHAT_ATTACHMENT_KINDS,
 } from "@/lib/chat/attachmentRefs";
 import { MAX_CHAT_MESSAGE_CHARS } from "@/lib/chat/limits";
@@ -47,6 +60,7 @@ import { chargeAmount } from "@/lib/db/creditPolicy";
 import {
 	acceptedFormatFor,
 	assetKindForMimeType,
+	EXTRACTOR_VERSION,
 	isDocumentKind,
 	isModelReadableImageMimeType,
 } from "@/lib/domain/multimedia";
@@ -54,8 +68,10 @@ import {
 	useAccessPhase,
 	useAppId,
 	useChatAppReady,
+	useProjectId,
 	useProjectScopeEpoch,
 } from "@/lib/session/hooks";
+import { useOptionalBuilderSessionApi } from "@/lib/session/provider";
 import { showToast } from "@/lib/ui/toastStore";
 import { cn } from "@/lib/utils";
 
@@ -95,15 +111,22 @@ function toAttachmentRef(asset: MediaAssetView): AttachmentRef {
 		mimeType: asset.mimeType,
 		// Snapshot the extract's header metadata so the transcript chip's preview
 		// has it in-band (no fetch). Absent when the doc wasn't extracted yet.
-		...(asset.extract?.title && { title: asset.extract.title }),
-		...(asset.extract?.summary && { summary: asset.extract.summary }),
+		...attachmentHeader(asset.extract),
 	};
 }
 
 interface ChatInputProps {
+	threadId?: string;
+	unlisted?: boolean;
+	history?: readonly { thread_id: string }[];
+	answerHasFile?: (id: string) => boolean;
+	mayRestoreFiles?: boolean;
 	/** Send a turn. `attachments` are asset-id refs to files the user picked from
 	 *  the file manager; the server resolves each to its extract or image bytes. */
-	onSend: (message: { text: string; attachments?: AttachmentRef[] }) => void;
+	onSend: (
+		message: { text: string; attachments?: AttachmentRef[] },
+		restoreDraft: (attachments: readonly AttachmentRef[]) => void,
+	) => void;
 	/** The composer can't be typed in or submitted. Says nothing about WHY:
 	 *  a turn may be in flight, or something else may simply own the screen. */
 	disabled?: boolean;
@@ -146,6 +169,11 @@ export function ChatInput(props: ChatInputProps) {
 }
 
 function ChatInputComposer({
+	threadId,
+	unlisted,
+	history,
+	answerHasFile,
+	mayRestoreFiles,
 	onSend,
 	disabled,
 	centered,
@@ -171,17 +199,86 @@ function ChatInputComposer({
 	const overLimit = textLength > MAX_CHAT_MESSAGE_CHARS;
 	const accessPhase = useAccessPhase();
 	const scopeEpoch = useProjectScopeEpoch();
+	const session = useOptionalBuilderSessionApi();
+	const site = useContext(SiteDraftScope);
+	const projectId = useProjectId();
 	const reconcilerContext = useReconcilerContext();
 	const scopeEpochRef = useRef(scopeEpoch);
 	scopeEpochRef.current = scopeEpoch;
 	const previousScopeEpochRef = useRef(scopeEpoch);
 	const visiblePicked =
 		previousScopeEpochRef.current === scopeEpoch ? picked : [];
+	const emptyDraft = useRef(true);
+	emptyDraft.current = !textInput.value && visiblePicked.length === 0;
+	const draftThread = useRef({ threadId, unlisted });
+	const newChatDraft = useRef<string | undefined>(undefined);
+	const drafts = useRef(
+		new Map<string, { text: string; picked: MediaAssetView[] }>(),
+	);
+	const draftProject = useRef(projectId);
+	const pendingFiles = useRef<MediaAssetView[]>([]);
 	const ownsCurrentProjectScope = () =>
-		accessPhase === "authorized" && scopeEpochRef.current === scopeEpoch;
+		accessPhase === "authorized" &&
+		scopeEpochRef.current === scopeEpoch &&
+		draftThread.current.threadId === threadId;
+	// History can finish opening another thread immediately after a stale
+	// send restores the draft. Keep each thread's composer with its owner.
+	useLayoutEffect(() => {
+		if (accessPhase === "authorized" && draftProject.current !== projectId) {
+			draftProject.current = projectId;
+			drafts.current.clear();
+			newChatDraft.current = undefined;
+		}
+		const previous = draftThread.current;
+		draftThread.current = { threadId, unlisted };
+		const switching = previous.threadId !== threadId;
+		if (
+			switching &&
+			previous.threadId &&
+			previousScopeEpochRef.current === scopeEpoch &&
+			(textInput.value || picked.length)
+		) {
+			drafts.current.set(previous.threadId, { text: textInput.value, picked });
+			if (previous.unlisted) newChatDraft.current = previous.threadId;
+		}
+		// A first send can be listed after we leave. New chat is only a
+		// shortcut until then. The actual thread ID always owns the draft.
+		if (
+			newChatDraft.current &&
+			history?.some((entry) => entry.thread_id === newChatDraft.current)
+		)
+			newChatDraft.current = undefined;
+		if (!switching) return;
+		pendingFiles.current = [];
+		const key =
+			(threadId && drafts.current.has(threadId)) || !unlisted
+				? threadId
+				: newChatDraft.current;
+		const next =
+			key && previousScopeEpochRef.current === scopeEpoch
+				? drafts.current.get(key)
+				: undefined;
+		if (key) drafts.current.delete(key);
+		if (key === newChatDraft.current) newChatDraft.current = undefined;
+		textInput.setInput(next?.text ?? "");
+		setPicked(next?.picked ?? []);
+		setPickerOpen(false);
+		setPreviewTarget(null);
+	}, [
+		threadId,
+		unlisted,
+		history,
+		scopeEpoch,
+		textInput,
+		picked,
+		projectId,
+		accessPhase,
+	]);
 	useEffect(() => {
 		if (previousScopeEpochRef.current === scopeEpoch) return;
 		previousScopeEpochRef.current = scopeEpoch;
+		pendingFiles.current = [];
+		for (const draft of drafts.current.values()) draft.picked = [];
 		/* The provider owns the typed draft and remains mounted. Only stored
 		 * Project asset handles and their portaled surfaces are discarded. */
 		setPicked([]);
@@ -195,6 +292,8 @@ function ChatInputComposer({
 				/* Disown callbacks synchronously with the boundary. Extraction and
 				 * upload promises may settle before React commits the epoch render. */
 				scopeEpochRef.current = nextScopeEpoch;
+				pendingFiles.current = [];
+				for (const draft of drafts.current.values()) draft.picked = [];
 				setPicked([]);
 				setRetrying(new Set());
 				setPickerOpen(false);
@@ -222,16 +321,82 @@ function ChatInputComposer({
 	 * behind auth, so the fetch can't race sign-in here. */
 	const { summary } = useCreditBalance();
 
+	// Observe each staged file once for this Project. Switching History
+	// cannot abandon a read and accidentally start another on return.
+	const staged = new Map(visiblePicked.map((asset) => [asset.id, asset]));
+	if (previousScopeEpochRef.current === scopeEpoch) {
+		for (const draft of drafts.current.values())
+			for (const asset of draft.picked)
+				if (!staged.has(asset.id)) staged.set(asset.id, asset);
+	}
+	// Library and deduplicated uploads can both observe another tab's
+	// successful retry or its in-progress read. Never restart our own retry.
+	const observedRows = useRef(new WeakSet<MediaAssetView>());
+	// The Library can publish a row and the user can choose it before
+	// React commits the next render. Inactive drafts have already taken
+	// the new result, but the map rendered by the chips still has the old one.
+	const currentFile = (id: string) => {
+		if (previousScopeEpochRef.current !== scopeEpoch) return;
+		const visible = visiblePicked.find((file) => file.id === id);
+		if (visible) return visible;
+		for (const draft of drafts.current.values()) {
+			const saved = draft.picked.find((file) => file.id === id);
+			if (saved) return saved;
+		}
+		return pendingFiles.current.find((file) => file.id === id);
+	};
+	const observeFile = (asset: MediaAssetView) => {
+		const previous = currentFile(asset.id);
+		if (!previous || !asset.extract || asset.extract.localFailure)
+			return previous ?? asset;
+		// A selection or another page can report the same cached row after
+		// a retry has already replaced it. Observe each snapshot once.
+		if (observedRows.current.has(asset)) return previous;
+		observedRows.current.add(asset);
+		const current = initialExtractStatus(previous);
+		const seen = initialExtractStatus(asset);
+		const version = previous.extract?.version ?? EXTRACTOR_VERSION;
+		if (
+			asset.extract.version < version ||
+			olderExtract(asset.extract, previous.extract)
+		)
+			return previous;
+		if (
+			asset.extract.version > version ||
+			// Another tab can repair missing bytes without a version bump.
+			(current === "ready" && (seen === "failed" || seen === "extracting")) ||
+			(seen === "ready" &&
+				(current !== "ready" ||
+					asset.extract.title !== previous.extract?.title ||
+					asset.extract.summary !== previous.extract?.summary)) ||
+			(seen === "extracting" && current === "failed" && !retrying.has(asset.id))
+		) {
+			reconcileExtract(asset.id, asset.extract);
+			return asset;
+		}
+		return previous;
+	};
 	const addPicked = (asset: MediaAssetView) => {
-		const callbackScopeEpoch = scopeEpoch;
-		if (scopeEpochRef.current !== callbackScopeEpoch) return;
+		if (!ownsCurrentProjectScope()) return;
+		const selected = observeFile(asset);
 		setPicked((cur) =>
-			cur.some((a) => a.id === asset.id) ? cur : [...cur, asset],
+			cur.some((a) => a.id === asset.id) ? cur : [...cur, selected],
 		);
 	};
 	const removePicked = (assetId: string) => {
-		const callbackScopeEpoch = scopeEpoch;
-		if (scopeEpochRef.current !== callbackScopeEpoch) return;
+		if (!ownsCurrentProjectScope()) return;
+		setPicked((cur) => cur.filter((a) => a.id !== assetId));
+		setRetrying((cur) => new Set([...cur].filter((id) => id !== assetId)));
+	};
+	const removeDeletedFile = (assetId: string) => {
+		if (scopeEpochRef.current !== scopeEpoch) return;
+		pendingFiles.current = pendingFiles.current.filter(
+			(asset) => asset.id !== assetId,
+		);
+		for (const [key, draft] of drafts.current) {
+			draft.picked = draft.picked.filter((asset) => asset.id !== assetId);
+			if (!draft.text && !draft.picked.length) drafts.current.delete(key);
+		}
 		setPicked((cur) => cur.filter((a) => a.id !== assetId));
 		setRetrying((cur) => new Set([...cur].filter((id) => id !== assetId)));
 	};
@@ -241,13 +406,42 @@ function ChatInputComposer({
 	// away (not only after a library re-fetch) and the ref sent on submit carries
 	// them too (`toAttachmentRef` reads `asset.extract`).
 	const reconcileExtract = (assetId: string, extract: ExtractMeta) => {
-		const callbackScopeEpoch = scopeEpoch;
-		if (scopeEpochRef.current !== callbackScopeEpoch) return;
+		if (scopeEpochRef.current !== scopeEpoch) return;
+		const update = (a: MediaAssetView) =>
+			a.id === assetId && !olderExtract(extract, a.extract)
+				? { ...a, extract }
+				: a;
+		pendingFiles.current = pendingFiles.current.map(update);
+		for (const draft of drafts.current.values())
+			draft.picked = draft.picked.map(update);
 		setRetrying((cur) => new Set([...cur].filter((id) => id !== assetId)));
-		setPicked((cur) =>
-			cur.map((a) => (a.id === assetId ? { ...a, extract } : a)),
-		);
+		setPicked((cur) => cur.map(update));
 	};
+
+	// Every Library in this builder can prepare or delete a staged file,
+	// including Account → Files while a rejected send is being refreshed.
+	useLayoutEffect(() => {
+		// Once the assistant has replied the submission is no longer a draft.
+		if (!mayRestoreFiles) pendingFiles.current = [];
+		if (!session) return;
+		return registerDraftFiles(session, scopeEpoch, site, {
+			has: (id) =>
+				staged.has(id) || pendingFiles.current.some((asset) => asset.id === id),
+			inAnswer: (id) => answerHasFile?.(id) ?? false,
+			deleted: removeDeletedFile,
+			observed: observeFile,
+			pending: (id) => pendingFiles.current.find((item) => item.id === id),
+			repaired(id, extract) {
+				// An interrupted repair blocks this send, but says nothing about
+				// the stored file that other conversation drafts are using.
+				if (extract.localFailure) return false;
+				const pending = pendingFiles.current.find((file) => file.id === id);
+				if (olderExtract(extract, pending?.extract)) return false;
+				reconcileExtract(id, extract);
+				return true;
+			},
+		});
+	});
 
 	// A staged document is "reading" until its extract settles. Derived from
 	// `picked` (not the chip badges): a freshly staged doc has no extract yet, and
@@ -320,14 +514,27 @@ function ChatInputComposer({
 		// round's answers (a question can ask for data, and the file IS part of
 		// the answer). Either way the files leave the composer with this send.
 		const attachments = visiblePicked.map(toAttachmentRef);
-		onSend({
-			text,
-			attachments: attachments.length > 0 ? attachments : undefined,
-		});
+		pendingFiles.current = visiblePicked;
+		onSend(
+			{
+				text,
+				attachments: attachments.length > 0 ? attachments : undefined,
+			},
+			(retained) => {
+				if (!ownsCurrentProjectScope() || !emptyDraft.current) return;
+				textInput.setInput(message.text);
+				// A retry may have removed files from the original request.
+				setPicked(
+					pendingFiles.current.filter((asset) =>
+						retained.some((ref) => ref.assetId === asset.id),
+					),
+				);
+				pendingFiles.current = [];
+			},
+		);
 		// PromptInput clears the draft after we return; we clear the staged
 		// attachments.
 		setPicked([]);
-		setRetrying(new Set());
 	};
 
 	return (
@@ -345,7 +552,8 @@ function ChatInputComposer({
 				onSubmit={handleSubmit}
 			>
 				<ChatAttachmentBar
-					assets={visiblePicked}
+					staged={staged}
+					visible={visiblePicked}
 					onRemove={removePicked}
 					onExtracted={reconcileExtract}
 					onRetry={(assetId) => {
@@ -475,11 +683,6 @@ function ChatInputComposer({
 				onPick={(selection) => {
 					if (selection.kind === "uploaded") addPicked(selection.asset);
 				}}
-				// Let the file manager warn before deleting a file that's staged as a
-				// chip here, and drop the chip when it's deleted: otherwise the chip
-				// would dangle, pointing at bytes that no longer exist.
-				attachedAssetIds={visiblePicked.map((a) => a.id)}
-				onAssetDeleted={removePicked}
 			/>
 			<AssetPreviewDialog
 				target={accessPhase === "authorized" ? previewTarget : null}

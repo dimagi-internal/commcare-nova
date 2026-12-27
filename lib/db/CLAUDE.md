@@ -967,8 +967,22 @@ include their reservation replacement in that transaction too. For a server
 round the locked net debit decides affordability, even if the balance before
 the refund is below the edit price. A holder nonce or an answered transcript alone grants
 no new continuation. Duplicate/stale requests return reconciliation without
-changing history or holder state. Question answers must match the stored calls
-and input; message and review invitations require new user input. Legacy clients
+changing history or holder state. Each question answer must match one stored
+call and input on an unambiguous assistant message. The same question call
+cannot have another answer elsewhere in the history. A recovered call can
+keep its earlier failed card, which supplied no answer. A continuation must
+also preserve earlier answers in that message. After authorization, admission
+checks every saved answer, including cards a stale tab missed entirely.
+Existing conversations repeat that check within the winning claim and at the
+thread write. A queued instruction with outdated answers rolls back its claim
+and reservation. Ordinary turns still wait for stream startup and any renewed
+authorization before replacing a thread marker. If a late answer arrives in
+that interval, the run settles its own hold and asks the client to reload.
+A stale or bailed history merge keeps the saved message if the client copy
+would lose or change a previous answer. Historical repeated message
+ids retain their original occurrences in order. Only a pending invitation can
+still replace its own provisional answer. Message and review invitations
+require new user input. Legacy clients
 can only answer the exact pending question calls, with a bounded compatibility
 path for a genuinely new user message on a thread predating input rounds. A
 legacy paused transcript ending with unresolved question calls gets a deterministic
@@ -1123,6 +1137,12 @@ The reconnect endpoint resolves a GET id as stream-first, thread-second, so
 `useChat`'s `resumeStream({chatId: threadId})` reconnects a refreshed page
 to the in-flight run by thread id alone; a thread with nothing in flight
 answers a bare `finish` (the transport errors on any non-OK response).
+Every cold GET, including a retry with a cursor, checks the returned
+`x-workflow-run-id` against the hydrated `active_stream_id`. A different
+or idle stream suspends sends until the client reloads the scoped thread.
+A continuation can reuse the same run, holder and assistant ids but carry
+only the suffix after an answer from another tab. A fresh POST gets its
+own stream and recovers by that stream's id.
 When that reconnect closes, the client performs one authoritative transcript
 heal through the app-scoped thread route, or through the owner-private
 `/api/design-sessions/{id}/threads/{threadId}` route before materialization.

@@ -27,6 +27,23 @@ function req(body: unknown): Request {
 }
 
 describe("POST /api/log/error", () => {
+	it("removes the open case address from reports sent by older tabs", async () => {
+		const result = await POST(
+			req({
+				message: "Case did not load",
+				source: "manual",
+				url: "https://app.example/build/one/module/cases/private%20name",
+			}),
+		);
+		expect(result.status).toBe(204);
+		expect(logError).toHaveBeenLastCalledWith(
+			"[client] Case did not load",
+			expect.any(Error),
+			expect.objectContaining({ url: "[Filtered]" }),
+			{ sentry: false },
+		);
+	});
+
 	it("accepts the legacy client report shape without diagnostics (204)", async () => {
 		const res = await POST(
 			req({

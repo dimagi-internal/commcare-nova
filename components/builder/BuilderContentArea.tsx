@@ -116,10 +116,7 @@ export const HANDSET_BUILDER_DOCK_BREAKPOINT = 560;
 
 type NarrowPanel = "structure" | "right" | null;
 type SidebarToggleIntent =
-	| "collapse-structure"
-	| "expand-structure"
-	| "collapse-chat"
-	| "expand-chat";
+	"collapse-structure" | "expand-structure" | "collapse-chat" | "expand-chat";
 
 const SIDEBAR_TOGGLE_OUTCOME: Record<
 	SidebarToggleIntent,

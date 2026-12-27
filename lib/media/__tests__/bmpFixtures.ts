@@ -130,8 +130,8 @@ export function bmpV5Srgb32(): Buffer {
 }
 
 /**
- * A 108-byte `BITMAPV4HEADER` at 24 bits per pixel, colour space sRGB: the
- * near miss WebKit on macOS refuses, so Nova refuses it.
+ * A 108-byte `BITMAPV4HEADER` at 24 bits per pixel with sRGB color.
+ * Some browsers display this file even though Nova excludes this header.
  */
 export function bmpV4Srgb24(): Buffer {
 	const pixels = bars24();

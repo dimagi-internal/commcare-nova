@@ -1005,11 +1005,7 @@ export function refusalCopy(
 
 /** Where a data refusal stops the running app. */
 export type DataRefusalSurface =
-	| PreviewDataRefusalStage
-	| "menu"
-	| "search"
-	| "list"
-	| "filter";
+	PreviewDataRefusalStage | "menu" | "search" | "list" | "filter";
 
 /** The names a data refusal's copy reads, resolved by the surface showing it. */
 export interface DataRefusalCopyNames {

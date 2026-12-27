@@ -25,8 +25,67 @@ const answer = {
 const transcript: UIMessage[] = [
 	{ id: "assistant-a", role: "assistant", parts: [answer] },
 ];
+const pendingCard = {
+	id: "assistant-a",
+	role: "assistant" as const,
+	parts: [{ ...answer, state: "input-available" as const, output: undefined }],
+};
 
 describe("server-owned input invitation", () => {
+	it.each(["idle", "stream-changed"] as const)(
+		"gives the server's refresh request priority over a later %s cursor",
+		(reason) => {
+			const continuation = createInputRoundContinuation({
+				...actor,
+				inputRound: round,
+			});
+			continuation.markResuming();
+			continuation.reconcileOnClose("rejected");
+			continuation.reconcileOnClose(reason);
+			continuation.cancelResumeHeal();
+			expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+			expect(continuation.takeResumeHeal("error")).toBe(false);
+			expect(continuation.takeReconciliation()).toBe("rejected");
+			expect(continuation.takeReconciliation()).toBeNull();
+		},
+	);
+
+	it("preserves a reported terminal failure on idle but refreshes a successor stream", () => {
+		const continuation = createInputRoundContinuation(actor);
+		continuation.markResuming();
+		continuation.cancelResumeHeal();
+		continuation.reconcileOnClose("idle");
+		expect(continuation.requiresReconciliation).toBe(false);
+		expect(continuation.takeReconciliation()).toBeNull();
+		continuation.reconcileOnClose("stream-changed");
+		expect(continuation.takeReconciliation()).toBe("stream-changed");
+	});
+
+	it("blocks a stale answer until an ordinary idle close has refreshed the thread", () => {
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
+		continuation.markResuming();
+		continuation.reconcileOnClose("idle");
+		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+		continuation.cancelResumeHeal();
+		expect(continuation.takeReconciliation()).toBe("stream-changed");
+	});
+	it("keeps a pending recovery through an unsuccessful switch but yields to an explicit refresh and a send", () => {
+		const continuation = createInputRoundContinuation({});
+		const recovery = continuation.guardTranscriptRead();
+		const switchAway = continuation.guardTranscriptRead({ refresh: false });
+		expect(switchAway()).toBe(true);
+		expect(recovery()).toBe(true);
+		const refresh = continuation.guardTranscriptRead({ refresh: true });
+		expect(recovery()).toBe(false);
+		expect(switchAway()).toBe(false);
+		expect(refresh()).toBe(true);
+		continuation.markSubmitted();
+		expect(refresh()).toBe(false);
+	});
+
 	it.each(["redrive", "reconnect"] as const)(
 		"checks a clean %s once and distinguishes a fresh invitation from a replay",
 		(source) => {
@@ -133,7 +192,9 @@ describe("server-owned input invitation", () => {
 				expect(continuation.awaitsTypedMessage).toBe(false);
 				expect(continuation.canContinueReview).toBe(false);
 				expect(continuation.acceptsAnswer("ask-a")).toBe(false);
-				continuation.retryAnswer("ask-a");
+				expect(
+					continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+				).toBeNull();
 				expect(continuation.claimAutomatic(transcript)).toBe(false);
 			}
 			stream.beginRun("new");
@@ -241,7 +302,9 @@ describe("server-owned input invitation", () => {
 			},
 		});
 		continuation.adopt(round);
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		continuation.adopt({ ...round, id: "round-b", toolCallIds: ["ask-b"] });
 		const next = [
@@ -249,6 +312,30 @@ describe("server-owned input invitation", () => {
 		];
 		expect(continuation.claimAutomatic(next)).toBe(true);
 		expect(continuation.claimAutomatic(next)).toBe(false);
+	});
+
+	it("offers a saved reply once to the holder of a still pending question", () => {
+		const owner = createInputRoundContinuation({ ...actor, inputRound: round });
+		const observer = createInputRoundContinuation({
+			runId: actor.runId,
+			inputRound: round,
+		});
+		const withLaterInstruction: UIMessage[] = [
+			...transcript,
+			{
+				id: "other-editor",
+				role: "user",
+				parts: [{ type: "text", text: "Add the other clinic" }],
+			},
+		];
+		expect(owner.hasSavedAnswers([pendingCard])).toBe(false);
+		expect(observer.hasSavedAnswers(transcript)).toBe(false);
+		expect(owner.hasSavedAnswers(transcript)).toBe(true);
+		expect(owner.hasSavedAnswers(withLaterInstruction)).toBe(false);
+		owner.markSubmitted();
+		expect(owner.hasSavedAnswers(transcript)).toBe(false);
+		owner.adopt({ ...round, id: "another", assistantMessageId: "next" });
+		expect(owner.hasSavedAnswers(transcript)).toBe(false);
 	});
 
 	it("manual and attachment-bearing submissions consume the same automatic attempt", () => {
@@ -269,14 +356,48 @@ describe("server-owned input invitation", () => {
 			inputRound: round,
 		});
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
-		continuation.retryAnswer("different");
+		expect(
+			continuation.answerQuestion([pendingCard], "different", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toEqual(transcript);
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
 		continuation.suspend();
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+	});
+
+	it("requires the invited assistant and a single open card, then sends only after all cards have answers", () => {
+		const owner = createInputRoundContinuation({
+			...actor,
+			inputRound: { ...round, toolCallIds: ["ask-a", "ask-b"] },
+		});
+		const first = pendingCard.parts[0];
+		const two = {
+			...pendingCard,
+			parts: [first, { ...first, toolCallId: "ask-b" }],
+		};
+		for (const invalid of [
+			{ ...two, id: "another-message" },
+			{ ...two, parts: [first, first] },
+			{ ...two, parts: [answer] },
+		])
+			expect(
+				owner.answerQuestion([invalid], "ask-a", answer.output),
+			).toBeNull();
+		const partial = owner.answerQuestion([two], "ask-b", answer.output);
+		if (!partial) throw new Error("Expected the first card answer");
+		expect(owner.claimAutomatic(partial)).toBe(false);
+		const all = owner.answerQuestion(partial, "ask-a", answer.output);
+		if (!all) throw new Error("Expected the remaining card answer");
+		expect(owner.claimAutomatic(all)).toBe(true);
+		expect(owner.claimAutomatic(all)).toBe(false);
+		expect(two.parts[0].state).toBe("input-available");
 	});
 
 	it("a verified legacy pause allows deliberate text but grants no card or automatic authority", () => {

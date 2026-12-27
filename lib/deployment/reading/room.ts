@@ -44,10 +44,7 @@ import {
  * in CommCare HQ to one Nova publishes there.
  */
 export type BringInWork =
-	| "review"
-	| "create"
-	| "changes-review"
-	| "changes-bring-in";
+	"review" | "create" | "changes-review" | "changes-bring-in";
 
 /** What a request running in the room is handed. */
 export interface BringInRoom {

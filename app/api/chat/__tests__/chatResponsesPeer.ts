@@ -157,20 +157,24 @@ export class ModelResponse {
 		});
 	}
 
-	tool(
-		name: string,
-		input: unknown,
-		options: { callId?: string; deltaSize?: number } = {},
-	): void {
+	beginTool(name: string, callId = `call_${this.ordinal}_${this.outputIndex}`) {
 		this.endText();
 		const id = `fc_${this.ordinal}_${this.outputIndex}`;
-		const callId = options.callId ?? `call_${this.ordinal}_${this.outputIndex}`;
-		const args = JSON.stringify(input);
 		this.event({
 			type: "response.output_item.added",
 			output_index: this.outputIndex,
 			item: { type: "function_call", id, call_id: callId, name, arguments: "" },
 		});
+		return { id, callId };
+	}
+
+	tool(
+		name: string,
+		input: unknown,
+		options: { callId?: string; deltaSize?: number } = {},
+	): void {
+		const { id, callId } = this.beginTool(name, options.callId);
+		const args = JSON.stringify(input);
 		const size = options.deltaSize ?? args.length;
 		for (let offset = 0; offset < args.length; offset += size)
 			this.event({
@@ -193,7 +197,7 @@ export class ModelResponse {
 		});
 	}
 
-	hostedSearch(): void {
+	hostedSearch(through: "start" | "input" | "output" = "output"): void {
 		const call = {
 			type: "tool_search_call",
 			id: `search_${this.ordinal}`,
@@ -207,11 +211,13 @@ export class ModelResponse {
 			output_index: this.outputIndex,
 			item: call,
 		});
+		if (through === "start") return;
 		this.event({
 			type: "response.output_item.done",
 			output_index: this.outputIndex++,
 			item: call,
 		});
+		if (through === "input") return;
 		this.event({
 			type: "response.output_item.done",
 			output_index: this.outputIndex++,
@@ -233,7 +239,11 @@ export class ModelResponse {
 		this.socket?.end();
 	}
 
-	finish(options?: { omitUsage?: boolean; outputTokens?: number }): void {
+	finish(options?: {
+		omitUsage?: boolean;
+		outputTokens?: number;
+		totalTokens?: number;
+	}): void {
 		if (this.ended) return;
 		this.endText();
 		this.event({
@@ -244,6 +254,7 @@ export class ModelResponse {
 					: {
 							...usage,
 							output_tokens: options?.outputTokens ?? usage.output_tokens,
+							total_tokens: options?.totalTokens,
 						},
 				incomplete_details: null,
 			},
@@ -252,15 +263,19 @@ export class ModelResponse {
 		this.socket?.end();
 	}
 
-	fail(message: string): void {
+	fail(
+		message: string,
+		code = "invalid_request_error",
+		outputTokens = usage.output_tokens,
+	): void {
 		if (this.ended) return;
 		this.endText();
 		this.event({
 			type: "response.failed",
 			sequence_number: 1,
 			response: {
-				usage,
-				error: { code: "invalid_request_error", message },
+				usage: { ...usage, output_tokens: outputTokens },
+				error: { code, message },
 			},
 		});
 		this.ended = true;

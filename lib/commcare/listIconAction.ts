@@ -225,10 +225,7 @@ export function listIconDestinations(
 
 /** Why an icon's action is not one a worker can run. */
 export type ListIconActionReason =
-	| "not-on-results"
-	| "grouped-body"
-	| "grouped-by-case-type"
-	| "no-destination";
+	"not-on-results" | "grouped-body" | "grouped-by-case-type" | "no-destination";
 
 /** The sentence each reason reads as, about the column `label` names (when
  * known) and the case type its tap passes. Shared by the validator's message
