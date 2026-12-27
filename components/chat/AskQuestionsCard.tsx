@@ -60,7 +60,7 @@ export function AskQuestionsCard({
 
 	/**
 	 * Stable ID map for questions within this tool call. Questions arrive from
-	 * the SA without intrinsic IDs: the `toolCallId` is globally unique, and
+	 * the SA without intrinsic IDs. A recovered card can reuse a call id, and
 	 * questions within a tool call are immutable (never reordered/removed).
 	 * IDs are assigned once on first observation and stored in this ref.
 	 */

@@ -5749,6 +5749,103 @@ test.describe("authenticated builder", () => {
 		}
 	});
 
+	for (const earlierState of ["output-error", "input-available"] as const)
+		test(`a recovered question writes the answer only to the invited card (earlier ${earlierState})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			const routes = removableRoutes(page);
+			const stub = await stubChatSends(page);
+			const sent: Request[] = [];
+			await routes.route("**/api/chat", async (route) => {
+				if (route.request().method() === "POST") sent.push(route.request());
+				await route.fallback();
+			});
+			await routes.route(
+				`**/api/apps/${seed.scrollAppId}/threads/${seed.scrollQuestionThreadId}`,
+				async (route) => {
+					const response = await route.fetch();
+					try {
+						const body = await response.json();
+						const messages = body.thread.messages;
+						// The architect recovered the same call after its first pause
+						// did not commit. The old card can still look open in a live tab.
+						const earlier = structuredClone(messages.at(-1));
+						earlier.id = "before-pause-outage";
+						const call = earlier.parts.at(-1);
+						call.state = earlierState;
+						if (earlierState === "output-error") call.errorText = "Interrupted";
+						messages.splice(-1, 0, earlier, {
+							role: "user",
+							id: "resume",
+							// Enough context to separate the old card and the reply by
+							// more than a viewport. A stale scroll anchor is visible.
+							parts: [
+								{
+									type: "text",
+									text:
+										"Please ask again.\n" +
+										Array.from(
+											{ length: 40 },
+											(_, index) => `Visit site ${index + 1}`,
+										).join("\n"),
+								},
+							],
+						});
+						await route.fulfill({ response, json: body });
+					} finally {
+						await response.dispose();
+					}
+				},
+			);
+			try {
+				await openBuilder(page, `/build/${seed.scrollAppId}`);
+				await expect(
+					page.getByText(seed.scrollThreadAssistantText),
+				).toBeVisible();
+				await page.getByRole("button", { name: "History" }).click();
+				await page
+					.getByRole("button", {
+						name: new RegExp(seed.scrollQuestionThreadUserText),
+					})
+					.click();
+				await expect(
+					page.getByText(seed.scrollQuestionOneText, { exact: true }),
+				).toHaveCount(2);
+				const choices = page.getByRole("button", {
+					name: "Community health workers",
+					exact: true,
+				});
+				await expect(
+					page.getByText("This question round ended before it was answered"),
+				).toHaveCount(1);
+				await expect(choices).toHaveCount(1);
+				await choices.click();
+				await page
+					.getByRole("button", { name: seed.scrollQuestionFinalOption })
+					.click();
+				await expect(page.getByText(stub.reply(1))).toBeVisible();
+				await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
+				await expect(page.getByText(stub.reply(1))).toBeInViewport();
+				expect(sent).toHaveLength(1);
+				const request = sent[0].postDataJSON();
+				expect(request.inputRoundId).toBe(seed.scrollQuestionRoundId);
+				const previous = request.messages.at(-3).parts.at(-1);
+				const current = request.messages.at(-1).parts.at(-1);
+				expect(previous.state).toBe(earlierState);
+				expect(current).toMatchObject({
+					toolCallId: previous.toolCallId,
+					state: "output-available",
+					output: {
+						"0": "Community health workers",
+						"1": seed.scrollQuestionFinalOption,
+					},
+				});
+			} finally {
+				await routes.removeAll();
+			}
+		});
+
 	for (const withAttachment of [false, true])
 		test(`a hydrated question round sends its identity once even when the reply has no step frames (${withAttachment ? "with attachment" : "answers only"})`, {
 			tag: "@seed:scroll",

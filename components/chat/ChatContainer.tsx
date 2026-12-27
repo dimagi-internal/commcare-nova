@@ -275,7 +275,7 @@ function installCreatedApp(
 	markAppListStale();
 }
 
-/** Create a Chat instance with transport, data handling, and auto-resend config.
+/** Create a Chat instance with transport, data handling and continuation state.
  *  Closures capture refs (not direct values) so they always read the latest
  *  store references: safe across re-renders within the same app session. */
 function createChatInstance(
@@ -438,23 +438,6 @@ function createChatInstance(
 				finishReason === "error"
 			)
 				continuation.cancelResumeHeal();
-		},
-		sendAutomaticallyWhen: (args) => {
-			if (!ownerMountedRef.current || activeChatRef.current !== instance)
-				return false;
-			/* Files staged with answers own the resume: `handleToolOutput`
-			 * flushes them as the attachment-bearing user message the model
-			 * needs, so the bare auto-resend must stand down or the turn would
-			 * run without the files the answers reference. */
-			if (pendingAnswerAttachmentsRef.current.length > 0) return false;
-			const owner = sessionStoreRef.current?.getState();
-			return (
-				chatGenerationCanWrite(
-					owner,
-					ownerScopeEpoch,
-					threadHydrationStateRef.current,
-				) && continuation.claimAutomatic(args.messages)
-			);
 		},
 		onData: (part) => {
 			if (!ownerMountedRef.current || activeChatRef.current !== instance)
@@ -1086,7 +1069,6 @@ export function ChatContainer({
 	const {
 		messages,
 		sendMessage,
-		addToolOutput,
 		setMessages,
 		status,
 		error: chatError,
@@ -2079,7 +2061,15 @@ export function ChatContainer({
 
 	const handleToolOutput = useCallback(
 		async (params: { tool: string; toolCallId: string; output: unknown }) => {
-			if (activeChatRef.current !== chat) return;
+			if (
+				!mountedRef.current ||
+				activeChatRef.current !== chat ||
+				chatOwnerEpochs.get(chat) !== scopeEpoch ||
+				chat.status === "submitted" ||
+				chat.status === "streaming" ||
+				params.tool !== "askQuestions"
+			)
+				return;
 			const session = sessionStoreRef.current?.getState();
 			if (
 				!chatGenerationCanWrite(
@@ -2090,44 +2080,30 @@ export function ChatContainer({
 			)
 				return;
 			const continuation = chatInputRounds.get(chat);
-			if (
-				params.tool === "askQuestions" &&
-				!continuation?.acceptsAnswer(params.toolCallId)
-			)
-				return;
-			continuation?.retryAnswer(params.toolCallId);
-			await addToolOutput(params);
-			if (
-				activeChatRef.current !== chat ||
-				!chatGenerationCanWrite(
-					sessionStoreRef.current?.getState(),
-					scopeEpoch,
-					threadHydrationStateRef.current,
-				)
-			)
-				return;
-			/* The round's last answer just landed. If files were staged with the
-			 * answers, resume the turn OURSELVES with the attachment-bearing
-			 * user message (the auto-resend stands down while the buffer is
-			 * non-empty): the server resolves the refs into stored extracts —
-			 * waiting on any still-running extraction — and a design session
-			 * extends its source package from the same message. The text is the
-			 * plain manifest of what the user did, nothing invented. */
+			if (!continuation) return;
+			const answered = continuation.answerQuestion(
+				chat.messages,
+				params.toolCallId,
+				params.output,
+			);
+			if (!answered) return;
+			// Publish to the same Chat before sending. A passive replay or a
+			// refresh that restores an answered card never initiates a POST.
+			chat.messages = answered;
+			if (!continuation.claimAutomatic(answered)) return;
 			const buffered = pendingAnswerAttachmentsRef.current;
-			if (
-				params.tool === "askQuestions" &&
-				buffered.length > 0 &&
-				answeredInputRound(chat.messages, continuation?.actionableRound ?? null)
-			) {
-				pendingAnswerAttachmentsRef.current = [];
-				const names = buffered.map((ref) => ref.filename).join(", ");
-				sendMessage({
-					text: `Attached: ${names}`,
-					metadata: { attachments: buffered },
-				});
+			if (buffered.length === 0) {
+				await sendMessage();
+				return;
 			}
+			pendingAnswerAttachmentsRef.current = [];
+			const names = buffered.map((ref) => ref.filename).join(", ");
+			await sendMessage({
+				text: `Attached: ${names}`,
+				metadata: { attachments: buffered },
+			});
 		},
-		[addToolOutput, chat, scopeEpoch, sendMessage],
+		[chat, scopeEpoch, sendMessage],
 	);
 
 	/**
@@ -2443,10 +2419,10 @@ export function ChatContainer({
 			onAnswerAttachments={handleAnswerAttachments}
 			addToolOutput={handleToolOutput}
 			questionActivationId={continuation?.activationId}
-			pendingQuestionToolCallIds={
+			pendingQuestions={
 				inputRound?.state === "pending" && inputRound.kind === "questions"
-					? inputRound.toolCallIds
-					: []
+					? inputRound
+					: undefined
 			}
 			readOnly={readOnly}
 			readOnlyNotice={

@@ -33,6 +33,7 @@ import { ThreadList } from "@/components/chat/ThreadList";
 import { Button } from "@/components/shadcn/button";
 import { SimpleTooltip } from "@/components/shadcn/tooltip";
 import type { AttachmentRef, NovaUIMessage } from "@/lib/chat/attachmentRefs";
+import type { InputRound } from "@/lib/chat/inputRound";
 import { useReconcilerContext } from "@/lib/collab/context";
 import type { ThreadMeta } from "@/lib/db/types";
 import { BuilderPhase } from "@/lib/session/builderTypes";
@@ -99,8 +100,8 @@ interface ChatSidebarProps {
 	messages: NovaUIMessage[];
 	/** A reloaded transcript can restore the same question after a failed answer. */
 	questionActivationId: string | undefined;
-	/** Only question calls belonging to the server's committed pending round. */
-	pendingQuestionToolCallIds?: readonly string[];
+	/** An earlier interrupted card can share the recovered call's id. */
+	pendingQuestions?: Pick<InputRound, "assistantMessageId" | "toolCallIds">;
 	status: "submitted" | "streaming" | "ready" | "error";
 	/** Send a turn. `attachments` are asset-id refs to files picked from the file
 	 *  manager; the server resolves each to its stored extract or image bytes. */
@@ -159,7 +160,7 @@ export function ChatSidebar({
 	interactionBlockedRecovery,
 	messages,
 	questionActivationId,
-	pendingQuestionToolCallIds = [],
+	pendingQuestions,
 	status,
 	onSend,
 	onAnswerAttachments,
@@ -431,11 +432,17 @@ export function ChatSidebar({
 
 	let activeQuestionCount = 0;
 	for (const msg of messages) {
+		if (
+			!pendingQuestions ||
+			msg.id !== pendingQuestions.assistantMessageId ||
+			msg.role !== "assistant"
+		)
+			continue;
 		for (const part of msg.parts) {
 			if (
 				part.type === "tool-askQuestions" &&
 				part.state === "input-available" &&
-				pendingQuestionToolCallIds.includes(part.toolCallId)
+				pendingQuestions.toolCallIds.includes(part.toolCallId)
 			) {
 				activeQuestionCount++;
 			}
@@ -661,7 +668,16 @@ export function ChatSidebar({
 										interactionBlocked || readOnly || streamOpen
 									}
 									questionActivationId={questionActivationId}
-									pendingQuestionToolCallIds={pendingQuestionToolCallIds}
+									questionsSuperseded={
+										msgIndex < messages.length - 1 &&
+										msg.id !== pendingQuestions?.assistantMessageId
+									}
+									pendingQuestionToolCallIds={
+										msg.role === "assistant" &&
+										pendingQuestions?.assistantMessageId === msg.id
+											? pendingQuestions.toolCallIds
+											: undefined
+									}
 									isStreaming={isLoading && msgIndex === messages.length - 1}
 								/>
 							))}

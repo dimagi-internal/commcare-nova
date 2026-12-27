@@ -189,8 +189,11 @@ input even when the assistant message id is unchanged. An idle cursor after
 a reported terminal error preserves that failure. A server request for
 reconciliation always takes priority over a stream change. Each round may
 trigger one automatic answer POST; text and review pauses need a deliberate
-user action. Answer attachments await the SDK's committed tool output and use
-the same round ID. Stale/consumed responses freeze that Chat instance, refetch
+user action. Only the invited assistant message accepts the answer. An earlier
+interrupted card can share the same call ID. A superseded question displays as
+ended and no longer anchors scrolling or invites text. Nova commits the answer to that
+message in the closed Chat and sends the complete round once, including any
+staged files. Stale/consumed responses freeze that Chat instance, refetch
 the exact authoritative transcript, and reconnect to its active stream without
 re-driving or retaining a richer local copy. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may

@@ -25,6 +25,11 @@ const answer = {
 const transcript: UIMessage[] = [
 	{ id: "assistant-a", role: "assistant", parts: [answer] },
 ];
+const pendingCard = {
+	id: "assistant-a",
+	role: "assistant" as const,
+	parts: [{ ...answer, state: "input-available" as const, output: undefined }],
+};
 
 describe("server-owned input invitation", () => {
 	it.each(["idle", "stream-changed"] as const)(
@@ -187,7 +192,9 @@ describe("server-owned input invitation", () => {
 				expect(continuation.awaitsTypedMessage).toBe(false);
 				expect(continuation.canContinueReview).toBe(false);
 				expect(continuation.acceptsAnswer("ask-a")).toBe(false);
-				continuation.retryAnswer("ask-a");
+				expect(
+					continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+				).toBeNull();
 				expect(continuation.claimAutomatic(transcript)).toBe(false);
 			}
 			stream.beginRun("new");
@@ -295,7 +302,9 @@ describe("server-owned input invitation", () => {
 			},
 		});
 		continuation.adopt(round);
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		continuation.adopt({ ...round, id: "round-b", toolCallIds: ["ask-b"] });
 		const next = [
@@ -323,14 +332,48 @@ describe("server-owned input invitation", () => {
 			inputRound: round,
 		});
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
-		continuation.retryAnswer("different");
+		expect(
+			continuation.answerQuestion([pendingCard], "different", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toEqual(transcript);
 		expect(continuation.claimAutomatic(transcript)).toBe(true);
 		continuation.suspend();
-		continuation.retryAnswer("ask-a");
+		expect(
+			continuation.answerQuestion([pendingCard], "ask-a", answer.output),
+		).toBeNull();
 		expect(continuation.claimAutomatic(transcript)).toBe(false);
 		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+	});
+
+	it("requires the invited assistant and a single open card, then sends only after all cards have answers", () => {
+		const owner = createInputRoundContinuation({
+			...actor,
+			inputRound: { ...round, toolCallIds: ["ask-a", "ask-b"] },
+		});
+		const first = pendingCard.parts[0];
+		const two = {
+			...pendingCard,
+			parts: [first, { ...first, toolCallId: "ask-b" }],
+		};
+		for (const invalid of [
+			{ ...two, id: "another-message" },
+			{ ...two, parts: [first, first] },
+			{ ...two, parts: [answer] },
+		])
+			expect(
+				owner.answerQuestion([invalid], "ask-a", answer.output),
+			).toBeNull();
+		const partial = owner.answerQuestion([two], "ask-b", answer.output);
+		if (!partial) throw new Error("Expected the first card answer");
+		expect(owner.claimAutomatic(partial)).toBe(false);
+		const all = owner.answerQuestion(partial, "ask-a", answer.output);
+		if (!all) throw new Error("Expected the remaining card answer");
+		expect(owner.claimAutomatic(all)).toBe(true);
+		expect(owner.claimAutomatic(all)).toBe(false);
+		expect(two.parts[0].state).toBe("input-available");
 	});
 
 	it("a verified legacy pause allows deliberate text but grants no card or automatic authority", () => {

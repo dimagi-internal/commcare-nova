@@ -28,6 +28,8 @@ interface ChatMessageProps {
 	toolInteractionsDisabled?: boolean;
 	questionActivationId: string | undefined;
 	pendingQuestionToolCallIds?: readonly string[];
+	/** A later turn has already replaced any unanswered card here. */
+	questionsSuperseded?: boolean;
 	/** Set by ChatSidebar for the last message while the SSE stream is open.
 	 *  Drives the reasoning panel's "Thinking…" shimmer: narrowed below to "the
 	 *  trailing part is still reasoning" so the shimmer stops the instant the model
@@ -42,6 +44,7 @@ export function ChatMessage({
 	toolInteractionsDisabled,
 	questionActivationId,
 	pendingQuestionToolCallIds = [],
+	questionsSuperseded = false,
 	isStreaming,
 }: ChatMessageProps) {
 	const isUser = message.role === "user";
@@ -216,7 +219,11 @@ export function ChatMessage({
 						toolInteractionsDisabled ||
 						!pendingQuestionToolCallIds.includes(part.toolCallId)
 					}
-					state={part.state}
+					state={
+						questionsSuperseded && part.state === "input-available"
+							? "output-error"
+							: part.state
+					}
 					toolCallId={part.toolCallId}
 				/>,
 			);

@@ -1,5 +1,6 @@
 import type { ChatStatus, UIMessage } from "ai";
 import { v4 as uuidv4 } from "uuid";
+import type { NovaUIMessage } from "./attachmentRefs";
 import type { ExpiredBuildPause, InputRound } from "./inputRound";
 
 export type InputRoundActivation = {
@@ -204,9 +205,39 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		suspend() {
 			suspended = true;
 		},
-		/** Called only for a deliberate answer action, never on request finish. */
-		retryAnswer(toolCallId: string) {
-			if (acceptsAnswer(toolCallId) && round) attempted.delete(round.id);
+		/** SDK addToolOutput locates the first call id in the transcript.
+		 * Recovery can repeat a failed call. Only the invited assistant owns
+		 * this answer, and only after the transport has finished its writes. */
+		answerQuestion(
+			messages: readonly NovaUIMessage[],
+			toolCallId: string,
+			output: unknown,
+		): NovaUIMessage[] | null {
+			const message = messages.at(-1);
+			if (
+				!acceptsAnswer(toolCallId) ||
+				message?.role !== "assistant" ||
+				message.id !== round?.assistantMessageId
+			)
+				return null;
+			const calls = message.parts.filter(
+				(part) =>
+					part.type === "tool-askQuestions" && part.toolCallId === toolCallId,
+			);
+			const call = calls[0];
+			if (
+				calls.length !== 1 ||
+				call.type !== "tool-askQuestions" ||
+				call.state !== "input-available"
+			)
+				return null;
+			const parts = message.parts.map((part) =>
+				part === call
+					? { ...call, state: "output-available" as const, output }
+					: part,
+			);
+			attempted.delete(round.id);
+			return [...messages.slice(0, -1), { ...message, parts }];
 		},
 		claimAutomatic(messages: readonly UIMessage[]): boolean {
 			const invitation = actionableRound();
