@@ -983,6 +983,92 @@ describe("serialize-with-wait authorized snapshot admission", () => {
 		}
 	});
 
+	for (const when of ["before", "after"] as const) {
+		it(`reconciles an answer saved just ${when} a queued claim wins`, async () => {
+			await h.seedCreditMonth(USER, getCurrentPeriod(), {
+				allowance: 100,
+				consumed: 3,
+				bonus: 0,
+			});
+			await seedSerializeWaitEdit();
+			await seedWaitingThread();
+			const apps =
+				await vi.importActual<typeof import("@/lib/db/apps")>("@/lib/db/apps");
+			const { mergeThreadTurnMessages } = await import("@/lib/db/threads");
+			let saved: Awaited<ReturnType<typeof waitingThread>> | undefined;
+			// The fixture releases the first holder after the initial conflict.
+			// Save the answer on either side of the winning transaction. Only
+			// the later case has a committed hold that needs refunding.
+			claimAndReserveRunMock.mockImplementationOnce(
+				async (...args: Parameters<typeof apps.claimAndReserveRun>) => {
+					const claimed =
+						when === "after"
+							? await apps.claimAndReserveRun(...args)
+							: undefined;
+					await mergeThreadTurnMessages({
+						target: { kind: "app", appId: WAIT_APP },
+						expectedProjectId: PROJECT,
+						threadId: WAIT_THREAD,
+						actorUserId: MEMBER,
+						messages: [
+							{
+								role: "assistant",
+								id: "other-tab",
+								parts: [
+									{
+										type: "tool-askQuestions",
+										toolCallId: "question",
+										state: "output-available",
+										input: {
+											header: "Location",
+											questions: [{ question: "Where?", options: [] }],
+										},
+										output: { "0": "District clinics" },
+									},
+								],
+							},
+						],
+					});
+					saved = await waitingThread();
+					return claimed ?? apps.claimAndReserveRun(...args);
+				},
+			);
+			const response = await post(waitingEditRequest());
+			expect(response.status).toBe(200);
+			const wire = await responseText(response);
+			expect(wire).toContain('"type":"data-input-round-reconciliation"');
+			expect(wire).toContain('"code":"input_round_stale"');
+			expect(wire.includes('"type":"data-credit-refund"')).toBe(
+				when === "after",
+			);
+			expect(wire).not.toContain('"type":"internal"');
+			expect(settleAndReleaseMock).toHaveBeenCalledTimes(
+				when === "after" ? 1 : 0,
+			);
+			expect(claimAndReserveRunMock).toHaveBeenCalledTimes(2);
+			expect(createSolutionsArchitectMock).not.toHaveBeenCalled();
+			expect(saved?.messages).toMatchObject([
+				{ id: "m-owner" },
+				{ id: "other-tab" },
+			]);
+			expect(await waitingThread()).toEqual(saved);
+			expect(
+				await appDb
+					.selectFrom("apps")
+					.select("lock_run_id")
+					.where("id", "=", WAIT_APP)
+					.executeTakeFirstOrThrow(),
+			).toEqual({ lock_run_id: null });
+			expect(
+				await appDb
+					.selectFrom("credit_months")
+					.select("consumed")
+					.where("user_id", "=", USER)
+					.executeTakeFirstOrThrow(),
+			).toEqual({ consumed: 3 });
+		}, 30_000);
+	}
+
 	for (const loss of ["removed", "viewer"] as const) {
 		it(`refunds and preserves the owning run's entire thread when the editor is ${loss} after the claim`, async () => {
 			await seedSerializeWaitEdit();

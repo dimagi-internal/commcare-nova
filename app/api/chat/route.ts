@@ -102,6 +102,7 @@ import {
 	authorizeChatTurn,
 	checkExpiredBuildPauseInTransaction,
 	checkInputRoundInTransaction,
+	checkThreadAnswersInTransaction,
 	checkThreadClaimContinuationInTransaction,
 	clawBackThreadResponse,
 	consumeInputRoundInTransaction,
@@ -416,6 +417,8 @@ export async function POST(req: Request) {
 			threadId,
 			messages,
 		}).catch((err: unknown) => {
+			if (err instanceof InputRoundRejectedError)
+				return Response.json(err.reconciliation, { status: 409 });
 			if (err instanceof AppAccessError) {
 				return Response.json(
 					{ error: "App not found", type: "not_found" },
@@ -614,7 +617,8 @@ export async function POST(req: Request) {
 			(!!presentedHolderNonce &&
 				parsed.data.runId !== undefined &&
 				existingThread !== null);
-		if (!expiredBuildPauseId && (!resumesPause || redrive)) return undefined;
+		if (!expiredBuildPauseId && !resumesPause && !existingThread)
+			return undefined;
 		if (projectId === undefined || existingThread === null)
 			throw new Error("Missing continuation identity");
 		const continuationTarget = existingThread.target;
@@ -637,6 +641,7 @@ export async function POST(req: Request) {
 					});
 					return;
 				}
+				if (!resumesPause || redrive) return;
 				if (!priorRunId) throw new Error("Missing continuation run");
 				consumeRound = await checkThreadClaimContinuationInTransaction(tx, {
 					target: continuationTarget,
@@ -652,6 +657,16 @@ export async function POST(req: Request) {
 				tx: import("kysely").Transaction<import("@/lib/db/pg").AppDatabase>,
 				acceptedNonce: string,
 			) => {
+				// Validate once the claim would win, never on every busy poll.
+				// An ordinary turn still needs a working stream and a fresh
+				// authorized snapshot before it can replace the prior marker.
+				if (!expiredBuildPauseId && (!resumesPause || redrive))
+					return checkThreadAnswersInTransaction(tx, {
+						target: continuationTarget,
+						threadId,
+						actorUserId: userId,
+						messages,
+					});
 				const persisted = await upsertThreadTurn(
 					{
 						actorUserId: userId,
@@ -1956,10 +1971,25 @@ export async function POST(req: Request) {
 							});
 						}
 						if (settleOutcome === "owned") {
-							ctx.emitError(failure, opts?.failureSource ?? "route:failure", {
-								reportedAtSource: opts?.failureReportedAtSource,
-								originalError: opts?.originalError,
-							});
+							// A late answer can reach the thread between a fresh
+							// claim and its first write. The claim still needs the
+							// normal refund and holder release. Once settled, reload
+							// the answer instead of reporting a generation fault.
+							if (
+								refundSettled &&
+								opts?.originalError instanceof InputRoundRejectedError
+							) {
+								writer.write({
+									type: "data-input-round-reconciliation",
+									data: opts.originalError.reconciliation,
+									transient: true,
+								});
+							} else {
+								ctx.emitError(failure, opts?.failureSource ?? "route:failure", {
+									reportedAtSource: opts?.failureReportedAtSource,
+									originalError: opts?.originalError,
+								});
+							}
 							if (chargeable && refundSettled && !refundSignalled) {
 								refundSignalled = true;
 								writer.write({

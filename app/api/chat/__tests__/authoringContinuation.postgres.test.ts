@@ -17,7 +17,7 @@ import {
 	__setListenerConfigForTests,
 	closeStreamListener,
 } from "@/lib/db/streamListener";
-import { loadThread } from "@/lib/db/threads";
+import { loadThread, mergeThreadTurnMessages } from "@/lib/db/threads";
 import { threadMessagesSql } from "@/lib/db/threadTranscript";
 import { ChatResponsesPeer } from "./chatResponsesPeer";
 
@@ -288,6 +288,47 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 				expect(peer.requests).toHaveLength(2);
 				expect(postedBodies[1].inputRoundId).toBe(firstRound);
 				const secondRound = continuation.round?.id;
+				// An older tab picked up the second invitation but its prefix
+				// still shows the first question as unanswered. It has the real
+				// holder and the correct second answer, but would erase the first.
+				if (!designSessionId) throw new Error("Missing design session receipt");
+				const design = { kind: "design-session" as const, designSessionId };
+				const pending = await loadThread(design, THREAD, USER);
+				const staleHistory = chat.messages.map((message) => ({
+					...message,
+					parts: message.parts.map((part) => {
+						if (part.type !== "tool-askQuestions") return part;
+						if (part.toolCallId === "second-question")
+							return {
+								...part,
+								state: "output-available",
+								output: { "0": "After seven days" },
+							};
+						return { ...part, state: "input-available", output: undefined };
+					}),
+				}));
+				const staleResponse = await POST(
+					new Request("http://localhost/api/chat", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							...continuation.requestIdentity,
+							messages: staleHistory,
+							threadId: THREAD,
+							designSessionId,
+							expectedProjectId: PROJECT,
+						}),
+					}),
+				);
+				const staleBody = await staleResponse.text();
+				expect(staleResponse.status).toBe(409);
+				expect(JSON.parse(staleBody)).toMatchObject({
+					code: "input_round_stale",
+					threadId: THREAD,
+					inputRound: { id: secondRound, state: "pending" },
+				});
+				expect(await loadThread(design, THREAD, USER)).toEqual(pending);
+				expect(peer.requests).toHaveLength(2);
 				await chat.addToolOutput({
 					tool: "askQuestions",
 					toolCallId: "second-question",
@@ -545,6 +586,126 @@ it("does not publish an actionable pause when its commit and retries fail", asyn
 				.where("user_id", "=", USER)
 				.executeTakeFirstOrThrow();
 			expect(credit.consumed).toBe(0);
+			// The architect saved its call before the pause failed. A fresh
+			// instruction recovers it under the same id in another message.
+			pauseFault.active = false;
+			const target = {
+				kind: "design-session" as const,
+				designSessionId: session.id,
+			};
+			const submit = async (fields: Record<string, unknown>) => {
+				const response = await POST(
+					new Request("http://localhost/api/chat", {
+						method: "POST",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({
+							threadId: THREAD,
+							expectedProjectId: PROJECT,
+							designSessionId: session.id,
+							...fields,
+						}),
+					}),
+				);
+				const text = await response.text();
+				expect(response.status).toBe(200);
+				expect(text).not.toContain("data-input-round-reconciliation");
+				return await loadThread(target, THREAD, USER);
+			};
+			const confirmation = peer.response();
+			confirmation.text("Your team is saved. Which detail should I add next?");
+			confirmation.finish();
+			const recovered = await submit({
+				messages: [
+					...thread.messages,
+					{
+						id: "retry",
+						role: "user",
+						parts: [{ type: "text", text: "Ask me that question again." }],
+					},
+				],
+			});
+			expect(recovered?.input_round).toMatchObject({
+				kind: "questions",
+				state: "pending",
+				toolCallIds: ["uncommitted-question"],
+			});
+			expect(peer.requests).toHaveLength(1);
+			if (!recovered?.input_round)
+				throw new Error("Missing recovered invitation");
+			const invitation = recovered.input_round;
+			const messages = (recovered.messages as UIMessage[]).map((message) =>
+				message.id !== invitation.assistantMessageId
+					? message
+					: {
+							...message,
+							parts: message.parts.map((part) =>
+								part.type === "tool-askQuestions" &&
+								part.state === "input-available"
+									? {
+											...part,
+											state: "output-available" as const,
+											output: { "0": "Our nurses" },
+										}
+									: part,
+							),
+						},
+			);
+			// A failed lease renewal can save this answer before the
+			// architect consumes it. A different tab that missed the whole
+			// turn must not prompt the architect to reissue the same call.
+			await mergeThreadTurnMessages({
+				target,
+				threadId: THREAD,
+				actorUserId: USER,
+				expectedProjectId: PROJECT,
+				messages,
+			});
+			const beforeRestart = await loadThread(target, THREAD, USER);
+			const staleRestart = await POST(
+				new Request("http://localhost/api/chat", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						threadId: THREAD,
+						expectedProjectId: PROJECT,
+						designSessionId: session.id,
+						messages: [
+							...messages.slice(0, -1),
+							{
+								role: "user",
+								id: "stale-restart",
+								parts: [{ type: "text", text: "Continue." }],
+							},
+						],
+					}),
+				}),
+			);
+			const restartBody = await staleRestart.text();
+			expect(staleRestart.status).toBe(409);
+			expect(JSON.parse(restartBody)).toMatchObject({
+				code: "input_round_stale",
+				threadId: THREAD,
+			});
+			expect(await loadThread(target, THREAD, USER)).toEqual(beforeRestart);
+			expect(peer.requests).toHaveLength(1);
+			const continued = await submit({
+				messages,
+				runId: recovered.run_id,
+				holderNonce: recovered.holder_nonce,
+				inputRoundId: invitation.id,
+			});
+			if (!continued) throw new Error("Missing continued conversation");
+			expect(continued.input_round?.kind).toBe("message");
+			expect(peer.requests).toHaveLength(2);
+			const states = (continued.messages as UIMessage[]).flatMap((message) =>
+				message.parts.flatMap((part) =>
+					part.type === "tool-askQuestions" &&
+					part.toolCallId === "uncommitted-question"
+						? [part.state]
+						: [],
+				),
+			);
+			expect(states).toEqual(["output-error", "output-available"]);
 			peer.assertHealthy();
 		} finally {
 			peer.close();
