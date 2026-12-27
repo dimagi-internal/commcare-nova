@@ -80,6 +80,11 @@ app-actor bindings may remain, while private fieldwork/example-row values stay
 excluded by the model guidance. This does not redact the uploaded source: its
 original bytes reach the extractor and remain in the Project's library.
 
+The Library, upload results and metadata GET share one public projection
+of a document read. At the extraction deadline a still-running claim appears
+as failed so the person can retry. A status poll only reads metadata, never
+claims work, and never replaces a newer extraction with an older one.
+
 Shared library discovery includes documents and supports text search before
 pagination. `readSource` returns revision-pinned pages of their working extract;
 only embedded authoring can prepare one within its metered, cancellable run.

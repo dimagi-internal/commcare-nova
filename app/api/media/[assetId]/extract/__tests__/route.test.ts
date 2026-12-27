@@ -23,6 +23,7 @@ import { ensureStoredExtract } from "@/lib/agent/documentExtractionStore";
 import { COST_BACKSTOP_USD } from "@/lib/db/creditPolicy";
 import type { MediaAssetRecord } from "@/lib/db/mediaAssets";
 import { EXTRACTOR_VERSION } from "@/lib/domain/multimedia";
+import { EXTRACTING_STALE_MS } from "@/lib/media/extractMetadata";
 import { readTextObject } from "@/lib/storage/media";
 import { GET, POST } from "../route";
 
@@ -413,6 +414,17 @@ describe("POST extract (streamed result)", () => {
 });
 
 describe("GET extract", () => {
+	const ready = {
+		status: "ready",
+		version: EXTRACTOR_VERSION,
+		model: "private-model",
+		truncated: true,
+		charCount: 5,
+		title: "ANC Program Requirements",
+		summary: "A data-collection spec for antenatal care visits.",
+		extractedAt: 123,
+	} as const;
+
 	it.each([
 		"HELLO",
 		String.raw`Regex \n and path C:\notes\new.txt with \t literal escapes`,
@@ -479,43 +491,141 @@ describe("GET extract", () => {
 		await drainBody(res);
 	});
 
-	it("404s a foreign-Project asset so ids stay non-enumerable", async () => {
-		loadAssetByIdMock.mockResolvedValue(docAsset());
-		userInProjectMock.mockResolvedValue(false);
-		const res = await GET(req(), ctx());
-		expect(res.status).toBe(404);
-		expect(res.headers.get("Cache-Control")).toBe("private, no-store");
-		expect(readTextObject).not.toHaveBeenCalled();
-		await drainBody(res);
-	});
+	it.each(["", "?meta=1"])(
+		"GET extract%s makes a foreign document indistinguishable from a missing one",
+		async (query) => {
+			loadAssetByIdMock
+				.mockResolvedValueOnce(docAsset({ extract: ready }))
+				.mockResolvedValueOnce(null);
+			userInProjectMock.mockResolvedValue(false);
+			const foreign = await GET(req(query), ctx());
+			const missing = await GET(req(query), ctx());
+			expect(await foreign.json()).toEqual(await missing.json());
+			for (const res of [foreign, missing]) {
+				expect(res.status).toBe(404);
+				expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+			}
+			expect(readTextObject).not.toHaveBeenCalled();
+			expect(ensureStoredExtract).not.toHaveBeenCalled();
+		},
+	);
 
-	it("?meta=1 returns the header title/summary as JSON without reading the body", async () => {
-		// The preview's fallback for a frozen-ref message attachment: a cheap
-		// asset-doc read, never the GCS extract text.
+	it("?meta=1 returns the public metadata of a newer ready result for viewers", async () => {
 		loadAssetByIdMock.mockResolvedValue(
 			docAsset({
-				extract: {
-					status: "ready",
-					version: EXTRACTOR_VERSION,
-					model: "gpt-5.6-luna",
-					truncated: false,
-					charCount: 5,
-					title: "ANC Program Requirements",
-					summary: "A data-collection spec for antenatal care visits.",
-					extractedAt: 123,
-				},
+				extract: { ...ready, version: EXTRACTOR_VERSION + 1 },
 			}),
 		);
 		const res = await GET(req("?meta=1"), ctx());
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+		expect(userInProjectMock).toHaveBeenCalledWith(
+			"user-1",
+			"project-1",
+			"view",
+		);
 		expect(await res.json()).toEqual({
 			status: "ready",
+			version: EXTRACTOR_VERSION + 1,
+			truncated: true,
+			charCount: 5,
 			title: "ANC Program Requirements",
 			summary: "A data-collection spec for antenatal care visits.",
 		});
-		// Metadata comes off the asset doc: the extract body is never fetched.
 		expect(readTextObject).not.toHaveBeenCalled();
+		expect(getMonthlyUsageMock).not.toHaveBeenCalled();
+		expect(ensureStoredExtract).not.toHaveBeenCalled();
+	});
+
+	it.each(["extracting", "failed"] as const)(
+		"?meta=1 reports %s without exposing claims, failures or stale headers",
+		async (status) => {
+			loadAssetByIdMock.mockResolvedValue(
+				docAsset({
+					extract: {
+						...ready,
+						status,
+						extractedAt: Date.now(),
+						truncated: false,
+						charCount: 0,
+						failureReason: "Private diagnostic",
+					},
+				}),
+			);
+			const res = await GET(req("?meta=1"), ctx());
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+			expect(await res.json()).toEqual({
+				status,
+				version: EXTRACTOR_VERSION,
+				truncated: false,
+				charCount: 0,
+			});
+			expect(readTextObject).not.toHaveBeenCalled();
+			expect(getMonthlyUsageMock).not.toHaveBeenCalled();
+			expect(ensureStoredExtract).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each([
+		[EXTRACTING_STALE_MS - 1, "extracting"],
+		[EXTRACTING_STALE_MS, "failed"],
+	] as const)(
+		"?meta=1 reports a claim aged %i ms as %s without starting another job",
+		async (age, status) => {
+			const now = 1_820_000_000_000;
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+			try {
+				loadAssetByIdMock.mockResolvedValue(
+					docAsset({
+						extract: {
+							...ready,
+							version: EXTRACTOR_VERSION + 1,
+							status: "extracting",
+							extractedAt: now - age,
+							truncated: false,
+							charCount: 0,
+						},
+					}),
+				);
+				const res = await GET(req("?meta=1"), ctx());
+				expect(await res.json()).toEqual({
+					status,
+					version: EXTRACTOR_VERSION + 1,
+					truncated: false,
+					charCount: 0,
+				});
+				expect(ensureStoredExtract).not.toHaveBeenCalled();
+				expect(readTextObject).not.toHaveBeenCalled();
+			} finally {
+				clock.mockRestore();
+			}
+		},
+	);
+
+	it("?meta=1 omits blank labels so the preview keeps its file name", async () => {
+		loadAssetByIdMock.mockResolvedValue(
+			docAsset({ extract: { ...ready, title: "   ", summary: "" } }),
+		);
+		const res = await GET(req("?meta=1"), ctx());
+		expect(await res.json()).toEqual({
+			status: "ready",
+			version: EXTRACTOR_VERSION,
+			truncated: true,
+			charCount: 5,
+		});
+	});
+
+	it("?meta=1 never reports an obsolete extract as ready", async () => {
+		loadAssetByIdMock.mockResolvedValue(
+			docAsset({
+				extract: { ...ready, version: EXTRACTOR_VERSION - 1 },
+			}),
+		);
+		const res = await GET(req("?meta=1"), ctx());
+		expect(await res.json()).toEqual({ status: null });
+		expect(readTextObject).not.toHaveBeenCalled();
+		expect(ensureStoredExtract).not.toHaveBeenCalled();
 	});
 
 	it("?meta=1 omits title/summary for a not-yet-extracted document", async () => {

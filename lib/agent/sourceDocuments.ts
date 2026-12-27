@@ -14,6 +14,7 @@ import {
 	isDocumentKind,
 	type MediaAssetId,
 } from "@/lib/domain/multimedia";
+import { EXTRACTING_STALE_MS } from "@/lib/media/extractMetadata";
 import { readTextObject } from "@/lib/storage/media";
 import { canonicalJsonDigest } from "@/lib/utils/canonicalJson";
 import {
@@ -21,7 +22,6 @@ import {
 	EXTRACT_MAX_BYTES,
 } from "./documentExtraction";
 import {
-	EXTRACTING_STALE_MS,
 	ensureStoredExtract,
 	type StoredExtractResult,
 } from "./documentExtractionStore";

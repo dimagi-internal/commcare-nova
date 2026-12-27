@@ -47,6 +47,7 @@ import {
 } from "@/lib/domain/multimedia";
 import type { Platform } from "@/lib/domain/platforms";
 import { log } from "@/lib/logger";
+import { publicExtractMetadata } from "@/lib/media/extractMetadata";
 import { playsOnEvery } from "@/lib/media/platformPlayback";
 import {
 	type AppDatabase,
@@ -217,16 +218,7 @@ export function toWireMediaAsset(record: MediaAssetRecord): WireMediaAsset {
 		// server-side. `title` + `summary` ride along so the library can label the
 		// asset and the preview header can show them the instant it opens — no
 		// second fetch.
-		extract: record.extract
-			? {
-					status: record.extract.status,
-					version: record.extract.version,
-					truncated: record.extract.truncated,
-					charCount: record.extract.charCount,
-					title: record.extract.title,
-					summary: record.extract.summary,
-				}
-			: undefined,
+		extract: record.extract ? publicExtractMetadata(record.extract) : undefined,
 	};
 }
 

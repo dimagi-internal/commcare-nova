@@ -10,6 +10,7 @@
 // so this client module never pulls the server-only `lib/db`
 // runtime (Kysely / pg) into the browser bundle.
 
+import { z } from "zod";
 import type { WireMediaAsset } from "@/lib/db/mediaAssets";
 import {
 	builtinIconPublicPath,
@@ -20,6 +21,7 @@ import {
 import {
 	type AssetKind,
 	EXTRACTOR_VERSION,
+	MEDIA_EXTRACT_STATUSES,
 	type Media,
 	type MediaAssetId,
 	type MediaKind,
@@ -27,12 +29,33 @@ import {
 } from "@/lib/domain/multimedia";
 
 /** The asset shape the API returns and the UI renders. */
-export type MediaAssetView = WireMediaAsset;
+export type MediaAssetView = WireMediaAsset & { extract?: ExtractMeta };
 
-/** A completed extraction's metadata: the wire `extract` shape (status +
- *  title/summary + counts). Returned by `triggerAssetExtraction` so a caller can
- *  refresh a staged asset's snapshot the instant extraction finishes. */
-export type ExtractMeta = NonNullable<WireMediaAsset["extract"]>;
+/** The wire metadata shared by the extraction stream and status reads. */
+export type ExtractMeta = NonNullable<WireMediaAsset["extract"]> & {
+	/** The observer stopped without a stored verdict. Only this observer
+	 * needs a retry. Another observer may already have a good result. */
+	localFailure?: true;
+};
+
+// A version names the extractor, not a run. Order reads at dispatch and
+// successful writes at completion, so a late page or poll can't undo a
+// repair. Keep this tab's ordering out of persisted and transmitted data.
+let observation = 0;
+const observed = new WeakMap<ExtractMeta, number>();
+function markAsset(asset: MediaAssetView, order: number) {
+	if (asset.extract) observed.set(asset.extract, order);
+	return asset;
+}
+export function olderExtract(next: ExtractMeta, current?: ExtractMeta) {
+	if (!current) return false;
+	if (next.version !== current.version) return next.version < current.version;
+	// Giving up on one request cannot invalidate a stored result, even
+	// when that result was already on its way when the request failed.
+	if (current.localFailure && !next.localFailure) return false;
+	if (next.localFailure && current.status === "ready") return true;
+	return (observed.get(next) ?? Infinity) < (observed.get(current) ?? 0);
+}
 
 /**
  * Set one kind's asset on a `Media` bundle, preserving the other
@@ -146,6 +169,7 @@ export async function uploadMediaAsset(
 	const { signal, onProgress, appId } = options;
 	const contentHash = await sha256Hex(file);
 	signal?.throwIfAborted();
+	const started = ++observation;
 	const initiate = await postJson<InitiateResponse>(
 		"/api/media/upload",
 		{
@@ -168,7 +192,7 @@ export async function uploadMediaAsset(
 				"This file is already in your library, but Nova couldn't open it. Refresh the library, then try again.",
 			);
 		}
-		return initiate.asset;
+		return markAsset(initiate.asset, started);
 	}
 
 	if (!initiate.uploadUrl || !initiate.uploadContentType) {
@@ -204,12 +228,13 @@ export async function uploadMediaAsset(
 		}
 	}
 
+	const confirming = ++observation;
 	const confirmed = await postJson<{ ok: true; asset: MediaAssetView }>(
 		`/api/media/upload/${initiate.assetId}/confirm`,
 		undefined,
 		signal,
 	);
-	return confirmed.asset;
+	return markAsset(confirmed.asset, confirming);
 }
 
 /**
@@ -306,28 +331,90 @@ export async function fetchAssetExtract(
 	return res.text();
 }
 
-/**
- * Fetch just a document's extract HEADER metadata (title/summary), without the
- * body. The preview uses this to fill its header when the in-band snapshot it
- * was opened with lacks them: a message attachment sent before extraction
- * finished froze its ref empty. Returns `null` on any failure (the caller falls
- * back to the filename alone), and `{}`/partial when the doc isn't ready yet.
- */
-export async function fetchAssetExtractMeta(
-	assetId: MediaAssetId,
+const extractHeaderSchema = z.object({
+	title: z.string().optional(),
+	summary: z.string().optional(),
+});
+const extractMetaSchema = extractHeaderSchema.extend({
+	status: z.enum(MEDIA_EXTRACT_STATUSES),
+	version: z.number().int().positive(),
+	truncated: z.boolean(),
+	charCount: z.number().int().nonnegative(),
+});
+
+export function failedExtraction(version = EXTRACTOR_VERSION): ExtractMeta {
+	return {
+		status: "failed",
+		localFailure: true,
+		version,
+		truncated: false,
+		charCount: 0,
+	};
+}
+
+function currentExtract(
+	value: unknown,
+	request: "poll" | "prepare",
+): ExtractMeta {
+	const parsed = extractMetaSchema.safeParse(value);
+	if (!parsed.success) return failedExtraction();
+	// An older server labels its acknowledgment with its own version, even
+	// when a newer server owns the job. Only a GET can confirm that result.
+	if (
+		parsed.data.version < EXTRACTOR_VERSION &&
+		!(request === "prepare" && parsed.data.status === "extracting")
+	)
+		return failedExtraction();
+	// A preparation can fail before it even claims the stored row. Only
+	// a status read can report a stored failure to another observer.
+	if (request === "prepare" && parsed.data.status === "failed")
+		return failedExtraction(parsed.data.version);
+	return parsed.data;
+}
+
+async function readExtractMetadata(
+	assetId: string,
 	signal?: AbortSignal,
-): Promise<{ title?: string; summary?: string } | null> {
+): Promise<unknown> {
 	try {
 		const res = await fetch(`/api/media/${assetId}/extract?meta=1`, {
 			cache: "no-store",
 			signal,
 		});
-		if (!res.ok) return null;
-		const body = (await res.json()) as { title?: string; summary?: string };
-		return { title: body.title, summary: body.summary };
+		if (!res.ok) {
+			await res.body?.cancel();
+			return null;
+		}
+		return await res.json();
 	} catch {
 		return null;
 	}
+}
+
+/** Fill the preview header when a message attachment lacks a title or summary. */
+export async function fetchAssetExtractMeta(
+	assetId: MediaAssetId,
+	signal?: AbortSignal,
+): Promise<{ title?: string; summary?: string } | null> {
+	const header = extractHeaderSchema.safeParse(
+		await readExtractMetadata(assetId, signal),
+	);
+	return header.success ? header.data : null;
+}
+
+/** Only observe the job. A POST could start a second extraction if the first
+ * failed between polls. Missing, obsolete or unreadable results require retry. */
+export async function pollAssetExtraction(
+	assetId: string,
+	signal?: AbortSignal,
+): Promise<ExtractMeta> {
+	const started = ++observation;
+	const result = currentExtract(
+		await readExtractMetadata(assetId, signal),
+		"poll",
+	);
+	if (!result.localFailure) observed.set(result, started);
+	return result;
 }
 
 /**
@@ -353,12 +440,7 @@ export async function triggerAssetExtraction(
 		signal?: AbortSignal;
 	} = {},
 ): Promise<ExtractMeta> {
-	const failed: ExtractMeta = {
-		status: "failed",
-		version: EXTRACTOR_VERSION,
-		truncated: false,
-		charCount: 0,
-	};
+	const started = ++observation;
 	try {
 		const res = await fetch(`/api/media/${assetId}/extract`, {
 			method: "POST",
@@ -366,7 +448,7 @@ export async function triggerAssetExtraction(
 		});
 		if (!res.ok || !res.body) {
 			await res.body?.cancel().catch(() => undefined);
-			return failed;
+			return failedExtraction();
 		}
 
 		// Parse the NDJSON line stream. `progress` → pulse; `done` → the final
@@ -387,24 +469,30 @@ export async function triggerAssetExtraction(
 						const msg = JSON.parse(line) as {
 							type?: string;
 							chars?: number;
-							extract?: ExtractMeta;
+							extract?: unknown;
 						};
 						if (msg.type === "progress" && typeof msg.chars === "number") {
 							opts.onProgress?.(msg.chars);
-						} else if (msg.type === "done" && msg.extract) {
-							return msg.extract;
+						} else if (msg.type === "done") {
+							const result = currentExtract(msg.extract, "prepare");
+							if (!result.localFailure)
+								observed.set(
+									result,
+									result.status === "ready" ? ++observation : started,
+								);
+							return result;
 						}
 					}
 					nl = buffer.indexOf("\n");
 				}
 			}
-			return failed; // stream ended without a `done` line
+			return failedExtraction(); // stream ended without a `done` line
 		} finally {
 			await reader.cancel().catch(() => undefined);
 			reader.releaseLock();
 		}
 	} catch {
-		return failed;
+		return failedExtraction();
 	}
 }
 
@@ -439,6 +527,7 @@ export async function fetchMediaLibrary(
 	if (options.cursor) params.set("cursor", options.cursor);
 	if (options.query?.trim()) params.set("q", options.query.trim());
 	if (options.appId) params.set("appId", options.appId);
+	const started = ++observation;
 	const res = await fetch(`/api/media/library?${params.toString()}`, {
 		cache: "no-store",
 		signal: options.signal,
@@ -446,7 +535,9 @@ export async function fetchMediaLibrary(
 	if (!res.ok) {
 		throw await errorFromResponse(res, "Couldn't load your media library.");
 	}
-	return res.json();
+	const page = (await res.json()) as MediaLibraryPage;
+	for (const asset of page.assets) markAsset(asset, started);
+	return page;
 }
 
 /** Ids per resolve request: keeps the repeated-`id` URL well under

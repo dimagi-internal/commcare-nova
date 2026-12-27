@@ -19,8 +19,8 @@
  *     runs to completion and persists even if the client disconnects mid-stream:
  *     progress writes are best-effort, the extract is not.
  *   - `GET` returns the stored extract text for the "What Nova reads" preview
- *     tab; 404 when no locally-current-or-newer extract exists yet (the client
- *     reads the `extracting`/`failed` status off the asset itself).
+ *     tab, or just the public extraction metadata with `?meta=1`. Observers
+ *     can check a job without triggering another extraction.
  *
  * Project-gated on every path (a non-member reads as 404, never enumerable):
  * POST requires edit because it writes metadata/GCS and incurs model cost;
@@ -49,6 +49,7 @@ import {
 	isDocumentKind,
 } from "@/lib/domain/multimedia";
 import { log } from "@/lib/logger";
+import { publicExtractMetadata } from "@/lib/media/extractMetadata";
 import { readTextObject } from "@/lib/storage/media";
 
 /** High-effort reasoning over a large PDF runs for tens of seconds; give the
@@ -198,8 +199,10 @@ export async function POST(
 								version: result.version,
 								truncated: result.truncated,
 								charCount: result.charCount,
-								...(persistedReady?.title && { title: persistedReady.title }),
-								...(persistedReady?.summary && {
+								...(persistedReady?.title?.trim() && {
+									title: persistedReady.title,
+								}),
+								...(persistedReady?.summary?.trim() && {
 									summary: persistedReady.summary,
 								}),
 							},
@@ -255,18 +258,12 @@ export async function POST(
 }
 
 /**
- * Serve the stored extract text for the "What Nova reads" preview tab. 404
- * when no usable extract exists yet: the client reads the
- * `extracting`/`failed` status off the asset itself and only fetches the body
- * once it's `ready`. A higher-version ready extract produced by a newer server
- * is usable here; only an older version is stale. CSP `sandbox` + `nosniff`
- * mirror the bytes route's defense-in-depth even though markdown text is inert.
+ * Serve the stored extract text for the "What Nova reads" preview tab. Return
+ * 404 until the current version or a newer one is ready. CSP `sandbox` and
+ * `nosniff` mirror the bytes route's protections for the markdown response.
  *
- * `?meta=1` returns the extract's header metadata as JSON ({ status, title,
- * summary }) instead of the body: a cheap asset-doc read, no GCS fetch. The
- * preview uses it to fill its header when the in-band snapshot lacks the
- * title/summary (a message attachment sent before extraction finished froze its
- * ref empty), so the header is correct without re-resolving the whole extract.
+ * `?meta=1` reads only the asset row. Polls need the current status and counts,
+ * and the preview uses the title and summary of a ready result.
  */
 export async function GET(
 	req: NextRequest,
@@ -277,18 +274,14 @@ export async function GET(
 		const { asset } = await loadExtractableDocument(req, rawAssetId, "view");
 
 		if (new URL(req.url).searchParams.get("meta") === "1") {
-			const ready =
-				asset.extract?.status === "ready" &&
-				asset.extract.version >= EXTRACTOR_VERSION;
-			return NextResponse.json(
-				{
-					status: asset.extract?.status ?? null,
-					...(ready && asset.extract?.title && { title: asset.extract.title }),
-					...(ready &&
-						asset.extract?.summary && { summary: asset.extract.summary }),
-				},
-				{ headers: { "Cache-Control": "private, no-store" } },
-			);
+			const extract = asset.extract;
+			const metadata =
+				extract && extract.version >= EXTRACTOR_VERSION
+					? publicExtractMetadata(extract)
+					: undefined;
+			return NextResponse.json(metadata ?? { status: null }, {
+				headers: { "Cache-Control": "private, no-store" },
+			});
 		}
 
 		if (
