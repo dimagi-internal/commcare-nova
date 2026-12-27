@@ -38,6 +38,8 @@ export function useMediaAuthority(standaloneCanManageFiles?: boolean) {
 	);
 
 	return {
+		accessPhase,
+		scopeEpoch,
 		canManageFiles:
 			accessPhase === "authorized" &&
 			(session ? projectCanEdit : standaloneCanManageFiles === true),

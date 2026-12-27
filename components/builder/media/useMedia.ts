@@ -1,6 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import {
+	useCallback,
+	useLayoutEffect,
+	useMemo,
+	useSyncExternalStore,
+} from "react";
 import { useReconcilerContext } from "@/lib/collab/context";
 import type { AssetKind } from "@/lib/domain/multimedia";
 import { useAccessPhase, useProjectScopeEpoch } from "@/lib/session/hooks";
@@ -16,6 +21,7 @@ export interface UseMediaUpload {
 }
 
 export function useMediaUpload(
+	open: boolean,
 	appId?: string,
 	standaloneCanManageFiles?: boolean,
 ): UseMediaUpload {
@@ -38,14 +44,15 @@ export function useMediaUpload(
 		model.getSnapshot,
 		model.getSnapshot,
 	);
-	useEffect(() => {
+	useLayoutEffect(() => {
+		if (!open) return;
 		const unsubscribe = reconciler?.subscribeProjectScopeReset(model.stop);
 		model.start();
 		return () => {
 			unsubscribe?.();
 			model.stop();
 		};
-	}, [model, reconciler]);
+	}, [model, reconciler, open]);
 	return { upload: model.upload, status };
 }
 
@@ -61,9 +68,10 @@ export interface UseMediaLibrary {
 	updateAsset: (assetId: string, patch: Partial<MediaAssetView>) => void;
 }
 
-/** React binds one immutable query/app/Project scope to the observable model.
- * Equivalent kind sets and trimmed searches keep the same model and request. */
+/** Keep the last snapshot painted during exit, but retire its request on close.
+ * A new visit starts at page one, even if the previous popup is still mounted. */
 export function useMediaLibrary(
+	{ open, visit }: { open: boolean; visit: number },
 	kinds?: readonly AssetKind[],
 	appId?: string,
 	query?: string,
@@ -73,7 +81,7 @@ export function useMediaLibrary(
 	const scopeEpoch = useProjectScopeEpoch();
 	const accessPhase = useAccessPhase();
 	const reconciler = useReconcilerContext();
-	// biome-ignore lint/correctness/useExhaustiveDependencies: a Project epoch owns a new model even when the app and query are unchanged
+	// biome-ignore lint/correctness/useExhaustiveDependencies: each Project epoch and picker visit owns a new model even when the app and query are unchanged
 	const model = useMemo(
 		() =>
 			createMediaLibrary({
@@ -82,21 +90,22 @@ export function useMediaLibrary(
 				query: normalizedQuery,
 				authorized: accessPhase === "authorized",
 			}),
-		[kindsKey, appId, normalizedQuery, accessPhase, scopeEpoch],
+		[kindsKey, appId, normalizedQuery, accessPhase, scopeEpoch, visit],
 	);
 	const state = useSyncExternalStore(
 		model.subscribe,
 		model.getSnapshot,
 		model.getSnapshot,
 	);
-	useEffect(() => {
+	useLayoutEffect(() => {
+		if (!open) return;
 		const unsubscribe = reconciler?.subscribeProjectScopeReset(model.stop);
 		void model.start();
 		return () => {
 			unsubscribe?.();
 			model.stop();
 		};
-	}, [model, reconciler]);
+	}, [model, reconciler, open]);
 	const loadMore = useCallback(() => {
 		void model.loadMore();
 	}, [model]);

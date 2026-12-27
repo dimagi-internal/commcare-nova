@@ -24,7 +24,15 @@ import tablerCloudUpload from "@iconify-icons/tabler/cloud-upload";
 import tablerEye from "@iconify-icons/tabler/eye";
 import tablerTrash from "@iconify-icons/tabler/trash";
 import tablerX from "@iconify-icons/tabler/x";
-import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+	useContext,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -75,11 +83,7 @@ import {
 } from "@/lib/domain/multimedia";
 import { playsOnLine } from "@/lib/media/platformPlayback";
 import { namesSvg, SVG_REFUSAL_MESSAGE } from "@/lib/media/svg";
-import {
-	useAccessPhase,
-	useCanEdit,
-	useProjectScopeEpoch,
-} from "@/lib/session/hooks";
+import { useCanEdit } from "@/lib/session/hooks";
 import { useOptionalBuilderSessionApi } from "@/lib/session/provider";
 import { selectableSegmentCls } from "@/lib/styles";
 import {
@@ -197,12 +201,30 @@ export function MediaPickerDialog({
 	iconLibrary,
 	unavailableReason,
 	assetUnavailableReason,
-	canManageFiles,
+	canManageFiles: standaloneCanManageFiles,
 	selectionAuthority,
 }: MediaPickerDialogProps) {
-	const accessPhase = useAccessPhase();
-	const scopeEpoch = useProjectScopeEpoch();
+	const authority = useMediaAuthority(standaloneCanManageFiles);
+	const { accessPhase, scopeEpoch, canManageFiles } = authority;
+	const reconciler = useReconcilerContext();
 	const previousScopeEpochRef = useRef(scopeEpoch);
+	// History can close the picker while a confirmed Project deletion is
+	// in flight. This shell outlives the popup, so the result still reaches
+	// saved drafts. A Project reset or leaving this owner retires the request.
+	const [deletion, setDeletion] = useState<AbortController | null>(null);
+	useLayoutEffect(() => {
+		if (!deletion) return;
+		if (!canManageFiles || previousScopeEpochRef.current !== scopeEpoch) {
+			deletion.abort();
+			return;
+		}
+		const cancel = () => deletion.abort();
+		const unsubscribe = reconciler?.subscribeProjectScopeReset(cancel);
+		return () => {
+			unsubscribe?.();
+			cancel();
+		};
+	}, [deletion, reconciler, canManageFiles, scopeEpoch]);
 	useEffect(() => {
 		if (previousScopeEpochRef.current === scopeEpoch) return;
 		previousScopeEpochRef.current = scopeEpoch;
@@ -212,8 +234,8 @@ export function MediaPickerDialog({
 	// carrier to pick into, so library clicks preview and Upload just lands files.
 	const manage = onPick === undefined;
 	// The data hooks (`useMediaLibrary`) live in `PickerBody`, which is
-	// a child of `DialogContent`: Base UI only mounts the popup's
-	// subtree while the dialog is open, so the library fetch fires when
+	// a child of `DialogContent`: Base UI mounts the popup's
+	// subtree on first open, so the library fetch fires when
 	// the user opens the picker, NOT eagerly on every slot's mount.
 	// (An always-mounted hook here would fire one library GET per slot
 	// before any click.) The thin shell stays mounted so the open/close
@@ -225,12 +247,16 @@ export function MediaPickerDialog({
 	return (
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent
+				inert={!open}
 				showCloseButton={false}
 				className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-xl"
 			>
 				<PickerBody
+					open={open}
+					deletion={deletion}
+					setDeletion={setDeletion}
 					manage={manage}
-					standaloneCanManageFiles={canManageFiles}
+					authority={authority}
 					selectionAuthority={selectionAuthority}
 					kinds={kinds}
 					appId={appId}
@@ -259,11 +285,13 @@ export function MediaPickerDialog({
 	);
 }
 
-/** Mounted only while the dialog is open (child of `DialogContent`). Owns
- *  the library fetch + tab/filter state so none of it runs until open. */
+/** Base UI keeps this body mounted through exit and can reuse it on reopen. */
 function PickerBody({
+	open,
+	deletion,
+	setDeletion,
 	manage,
-	standaloneCanManageFiles,
+	authority,
 	selectionAuthority,
 	kinds,
 	appId,
@@ -274,8 +302,11 @@ function PickerBody({
 	unavailableReason,
 	assetUnavailableReason,
 }: {
+	open: boolean;
+	deletion: AbortController | null;
+	setDeletion: (request: AbortController | null) => void;
 	manage: boolean;
-	standaloneCanManageFiles?: boolean;
+	authority: ReturnType<typeof useMediaAuthority>;
 	selectionAuthority: "project" | "blueprint" | undefined;
 	kinds: readonly AssetKind[];
 	appId?: string;
@@ -286,11 +317,8 @@ function PickerBody({
 	unavailableReason?: (mimeType: string) => string | undefined;
 	assetUnavailableReason?: (asset: MediaAssetView) => string | undefined;
 }) {
-	const scopeEpoch = useProjectScopeEpoch();
 	const projectToast = useProjectToast();
-	const { canManageFiles, ownsScope, mayManageFiles } = useMediaAuthority(
-		standaloneCanManageFiles,
-	);
+	const { scopeEpoch, canManageFiles, ownsScope, mayManageFiles } = authority;
 	const canEditBlueprint = useCanEdit();
 	const session = useOptionalBuilderSessionApi();
 	const site = useContext(SiteDraftScope);
@@ -299,21 +327,8 @@ function PickerBody({
 		canManageFiles &&
 		(selectionAuthority === "project" ||
 			(session !== null && canEditBlueprint));
-	const reconciler = useReconcilerContext();
-	const deleteControllerRef = useRef<AbortController | null>(null);
-	useEffect(() => {
-		const abortDelete = () => {
-			deleteControllerRef.current?.abort();
-			deleteControllerRef.current = null;
-		};
-		const unsubscribeReset =
-			reconciler?.subscribeProjectScopeReset(abortDelete);
-		return () => {
-			unsubscribeReset?.();
-			abortDelete();
-		};
-	}, [reconciler]);
 	const maySelect = () =>
+		open &&
 		!manage &&
 		mayManageFiles() &&
 		(selectionAuthority === "project" || session?.getState().canEdit === true);
@@ -332,9 +347,9 @@ function PickerBody({
 	// The manager opens on the Library (your existing files); an icon-slot picker
 	// opens on the curated Icon Library (the point of the click); any other picker
 	// opens on Upload (you came here to add something to a slot).
-	const [tab, setTab] = useState<Tab>(
-		manage || !canManageFiles ? "library" : showIcons ? "icons" : "upload",
-	);
+	const initialTab =
+		manage || !canManageFiles ? "library" : showIcons ? "icons" : "upload";
+	const [tab, setTab] = useState<Tab>(initialTab);
 	// A multi-kind slot gets a browse filter (defaulting to "all"); a
 	// single-kind slot is pinned to its one kind with no filter UI.
 	const multiKind = kinds.length > 1;
@@ -360,10 +375,22 @@ function PickerBody({
 				: canManageFiles
 					? `Choose a file you already added, or upload ${nounPhrase}`
 					: "Preview files in this Project";
-	const [filter, setFilter] = useState<LibraryFilter>(
-		multiKind ? "all" : kinds[0],
-	);
+	const initialFilter = multiKind ? "all" : kinds[0];
+	const [filter, setFilter] = useState<LibraryFilter>(initialFilter);
 	const [query, setQuery] = useState("");
+	const [deleteTarget, setDeleteTarget] = useState<MediaAssetView | null>(null);
+	const deleting = deletion !== null;
+	// Reset before rendering another visit's controls or publishing any rows
+	// to the new draft. Leave the outgoing results painted during exit.
+	const [picker, setPicker] = useState({ open, visit: 0 });
+	if (picker.open !== open) {
+		setPicker({ open, visit: picker.visit + (open ? 1 : 0) });
+		if (open) {
+			setTab(initialTab);
+			setFilter(initialFilter);
+			setQuery("");
+		}
+	}
 	// "All" → fetch exactly THIS picker's allowed kinds, so the server returns
 	// only attachable assets rather than a page of irrelevant kinds (e.g. a chat
 	// picker's audio/video) the client would then have to hide, which buried the
@@ -384,18 +411,26 @@ function PickerBody({
 		addUploaded,
 		removeAsset,
 		updateAsset,
-	} = useMediaLibrary(libraryKinds, appId, query);
+	} = useMediaLibrary(
+		// On a new visit, wait for the last visit's deletion before reading
+		// page one. The current visit can remove its own row in place.
+		{ open: picker.open && !(deleting && !deleteTarget), visit: picker.visit },
+		libraryKinds,
+		appId,
+		query,
+	);
 
 	// Surface each loaded page to the caller (the builder slots record the
 	// rows in the session's asset registry). The consumer's merge is
 	// idempotent, so re-reporting the whole current list per page is fine.
 	useEffect(() => {
+		if (!open) return;
 		if (assets.length > 0) onAssetsLoaded?.(assets);
 		const drafts = chatDraftFiles(session, scopeEpoch, site);
 		if (!drafts) return;
 		for (const asset of assets)
 			if (drafts.has(asset.id)) drafts.observed(asset);
-	}, [assets, onAssetsLoaded, session, scopeEpoch, site]);
+	}, [open, assets, onAssetsLoaded, session, scopeEpoch, site]);
 
 	const commit = (asset: MediaAssetView) => {
 		if (
@@ -417,7 +452,7 @@ function PickerBody({
 	// and (in the manager, which has no carrier to pick into) the library item's
 	// own click target.
 	const openPreview = (asset: MediaAssetView) => {
-		if (!ownsScope()) return;
+		if (!open || !ownsScope()) return;
 		setPreviewTarget({
 			id: asset.id,
 			kind: asset.kind,
@@ -431,7 +466,7 @@ function PickerBody({
 	// carries the reserved `nova-icon:<slug>` id; no stored row backs
 	// it); the file manager (no carrier) PREVIEWS the bitmap.
 	const pickIcon = (entry: IconCatalogEntry) => {
-		if (!ownsScope()) return;
+		if (!open || !ownsScope()) return;
 		const ref = builtinIconRef(entry.slug);
 		if (!maySelect()) {
 			setPreviewTarget({
@@ -474,24 +509,21 @@ function PickerBody({
 		}
 	};
 
-	// Delete a library asset, with confirmation. `deleteTarget` holds the asset
-	// awaiting confirmation (`null` = no dialog); `deleting` disables the dialog's
-	// controls while the request is in flight.
-	const [deleteTarget, setDeleteTarget] = useState<MediaAssetView | null>(null);
-	const [deleting, setDeleting] = useState(false);
 	useEffect(() => {
+		if (!open) {
+			setPreviewTarget(null);
+			setDeleteTarget(null);
+			return;
+		}
 		if (canManageFiles) return;
-		deleteControllerRef.current?.abort();
-		deleteControllerRef.current = null;
 		setDeleteTarget(null);
-		setDeleting(false);
 		if (tab === "upload") setTab("library");
-	}, [canManageFiles, tab]);
+	}, [canManageFiles, tab, open]);
 
 	// An answer already names this file. Removing its attachment before the
 	// last answer would leave the round referring to a missing document.
 	const mayDelete = (asset: MediaAssetView) => {
-		if (!mayManageFiles()) return false;
+		if (!open || deleting || !mayManageFiles()) return false;
 		if (!chatDraftFiles(session, scopeEpoch, site)?.inAnswer(asset.id))
 			return true;
 		projectToast(
@@ -506,13 +538,12 @@ function PickerBody({
 		const deleteScopeEpoch = session?.getState().scopeEpoch ?? scopeEpoch;
 		const asset = deleteTarget;
 		const name = asset.displayName ?? asset.originalFilename;
-		deleteControllerRef.current?.abort();
 		const controller = new AbortController();
-		deleteControllerRef.current = controller;
-		setDeleting(true);
+		setDeletion(controller);
 		try {
 			await deleteMediaAsset(asset.id, controller.signal);
-			if (!mayManageFiles(deleteScopeEpoch)) return;
+			if (controller.signal.aborted || !mayManageFiles(deleteScopeEpoch))
+				return;
 			removeAsset(asset.id);
 			// Pull any staged reference to the now-gone asset (e.g. the chat
 			// composer's chip). A no-op for a caller that wasn't staging it.
@@ -531,10 +562,7 @@ function PickerBody({
 			);
 			setDeleteTarget(null);
 		} finally {
-			if (deleteControllerRef.current === controller) {
-				deleteControllerRef.current = null;
-			}
-			if (mayManageFiles(deleteScopeEpoch)) setDeleting(false);
+			setDeletion(null);
 		}
 	};
 
@@ -584,6 +612,7 @@ function PickerBody({
 						className="min-h-0 overflow-y-auto overscroll-contain p-5"
 					>
 						<IconLibraryTab
+							visit={picker.visit}
 							icons={iconEntries}
 							onPickIcon={pickIcon}
 							primaryAction={canSelect ? "Choose" : "Preview"}
@@ -596,6 +625,7 @@ function PickerBody({
 						className="min-h-0 overflow-y-auto overscroll-contain p-5"
 					>
 						<UploadTab
+							open={open}
 							kinds={kinds}
 							unavailableReason={unavailableReason}
 							onUploaded={onUploaded}
@@ -611,6 +641,7 @@ function PickerBody({
 					className="min-h-0 overflow-y-auto overscroll-contain p-5"
 				>
 					<LibraryTab
+						open={open}
 						canManageFiles={canManageFiles}
 						assets={assets}
 						query={query}
@@ -719,6 +750,7 @@ function describeKinds(
 }
 
 function UploadTab({
+	open,
 	kinds,
 	unavailableReason,
 	onUploaded,
@@ -727,6 +759,7 @@ function UploadTab({
 	canManageFiles,
 	appId,
 }: {
+	open: boolean;
 	kinds: readonly AssetKind[];
 	unavailableReason?: (mimeType: string) => string | undefined;
 	onUploaded: (asset: MediaAssetView, selectAfterUpload: boolean) => void;
@@ -742,7 +775,13 @@ function UploadTab({
 	const inputRef = useRef<HTMLInputElement>(null);
 	const [dragging, setDragging] = useState(false);
 	const [kindError, setKindError] = useState<string | null>(null);
-	const { upload, status } = useMediaUpload(appId, canManageFiles);
+	const { upload, status } = useMediaUpload(open, appId, canManageFiles);
+	useLayoutEffect(() => {
+		if (!open) return;
+		setDragging(false);
+		setKindError(null);
+		if (inputRef.current) inputRef.current.value = "";
+	}, [open]);
 	const { nounPhrase, accept } = useMemo(
 		() => describeKinds(kinds, unavailableReason),
 		[kinds, unavailableReason],
@@ -751,7 +790,7 @@ function UploadTab({
 		kindFormats(kind, (mime) => unavailableReason?.(mime) !== undefined);
 
 	const handleFile = async (file: File | undefined) => {
-		if (!file) return;
+		if (!open || !file) return;
 		// The native input's `accept` filter only guards the browse
 		// dialog, not drag-drop. Reject a file whose kind isn't one this
 		// slot allows so the user gets an instant answer instead of hashing
@@ -860,7 +899,7 @@ function UploadTab({
 				<Button
 					type="button"
 					onClick={() => inputRef.current?.click()}
-					disabled={status.state === "uploading"}
+					disabled={!open || status.state === "uploading"}
 				>
 					{status.state === "uploading" ? (
 						<>
@@ -874,6 +913,7 @@ function UploadTab({
 				<Input
 					ref={inputRef}
 					type="file"
+					disabled={!open}
 					accept={accept}
 					autoComplete="off"
 					data-1p-ignore
@@ -919,6 +959,7 @@ function UploadTab({
 }
 
 function LibraryTab({
+	open,
 	canManageFiles,
 	assets,
 	query,
@@ -941,6 +982,7 @@ function LibraryTab({
 	assetUnavailableReason,
 	showPlaysOn = false,
 }: {
+	open: boolean;
 	canManageFiles: boolean;
 	assets: MediaAssetView[];
 	/** Search text sent to the server before pagination. */
@@ -1197,7 +1239,7 @@ function LibraryTab({
 										<div className="pointer-events-none absolute inset-x-1 bottom-1 flex justify-center [&>*]:pointer-events-auto">
 											<ExtractionStatusBadge
 												asset={asset}
-												canExtract={canManageFiles}
+												canExtract={open && canManageFiles}
 												onExtracted={(extract) =>
 													onExtracted(asset.id, extract)
 												}
@@ -1324,15 +1366,19 @@ function LibraryState({
  * whole set in the file manager.
  */
 function IconLibraryTab({
+	visit,
 	icons,
 	onPickIcon,
 	primaryAction,
 }: {
+	visit: number;
 	icons: readonly IconCatalogEntry[];
 	onPickIcon: (entry: IconCatalogEntry) => void;
 	primaryAction: "Choose" | "Preview";
 }) {
-	const [query, setQuery] = useState("");
+	const [search, setSearch] = useState({ visit, query: "" });
+	const query = search.visit === visit ? search.query : "";
+	const setQuery = (query: string) => setSearch({ visit, query });
 	const searchId = useId();
 	const filtered = useMemo(() => {
 		const q = query.trim().toLowerCase();
