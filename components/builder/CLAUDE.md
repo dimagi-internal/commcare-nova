@@ -1163,6 +1163,14 @@ columns, and a **Sort choices by** column that reads "Label column" while
 column equal to the label column is written as absent; the widget is `select`, `multi-select`, or `checkboxes`, and Nova never offers an inline choice list here), How it
 matches, then **Required** (optional / always / under a condition, with an
 optional message) and **Check on the answer** (one rule plus its message).
+Each radio menu in this inspector closes on selection, including a choice
+that needs confirmation. Cancel returns to the closed trigger so the next
+click opens the menu again. An address part owns its menu, so removing
+that part elsewhere closes it. When an imported part repeats and its
+count changes, all menus for that part close. After a local edit removes a trigger,
+focus follows the replacement, the next part or Add fallback. If every
+part is already present, removing a trailing imported part returns to the
+previous part. A newer focus choice always takes precedence.
 Neither carries a platform hint: where the app also runs on Android, the
 `search-field-checks` note row says Android searches without checking the
 answer. A required condition and a check are

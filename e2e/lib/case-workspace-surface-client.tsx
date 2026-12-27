@@ -25,6 +25,7 @@ import {
 	linkColumn,
 	NEW_APP_SETTINGS,
 	plainColumn,
+	SEARCH_ADDRESS_PARTS,
 	simpleSearchInputDef,
 	tileCell,
 	uuidSchema,
@@ -439,8 +440,20 @@ if (scenario === "search-clone")
 	];
 if (
 	scenario === "search-address-removal" ||
+	scenario === "search-address-fallbacks" ||
 	scenario === "search-address-unmatched-topic"
 ) {
+	const parts =
+		scenario === "search-address-fallbacks"
+			? [
+					"city",
+					"region",
+					...SEARCH_ADDRESS_PARTS.filter(
+						(part) => part !== "city" && part !== "country",
+					),
+					"legacy",
+				]
+			: ["city"];
 	const otherAddressId = uuidSchema.parse(
 		"00000000-0000-7000-8000-000000006006",
 	);
@@ -466,7 +479,7 @@ if (
 			addressReceiver:
 				scenario === "search-address-unmatched-topic"
 					? { kind: "unsubscribed-topic", topic: "address||city" }
-					: { kind: "address", source: searchId, parts: ["city"] },
+					: { kind: "address", source: searchId, parts },
 		},
 		{
 			...simpleSearchInputDef(
@@ -657,6 +670,33 @@ function Surface() {
 		window.addEventListener("native-peer-selection", peer);
 		return () => window.removeEventListener("native-peer-selection", peer);
 	}, [mutations]);
+	useEffect(() => {
+		if (scenario !== "search-address-fallbacks") return;
+		const removeRegion = () => {
+			const input = module?.caseListConfig?.searchInputs?.find(
+				(item) => item.uuid === siblingId,
+			);
+			if (input?.kind !== "simple" || input.addressReceiver?.kind !== "address")
+				throw new Error("Missing peer address receiver");
+			const { uuid, addressReceiver, ...rest } = input;
+			const parts = addressReceiver.parts.filter((part) => part !== "region");
+			const outcome = mutations.commitMany([
+				{
+					kind: "updateSearchInput",
+					moduleUuid,
+					uuid,
+					searchInput: {
+						...rest,
+						addressReceiver: { ...addressReceiver, parts },
+					},
+				},
+			]);
+			if (!outcome.ok) throw new Error("Peer removal refused");
+		};
+		window.addEventListener("native-peer-remove-region", removeRegion);
+		return () =>
+			window.removeEventListener("native-peer-remove-region", removeRegion);
+	}, [module, mutations]);
 	if (!module?.caseListConfig) throw new Error("Missing workspace module");
 	return (
 		<>
