@@ -11,6 +11,34 @@ export type InputRoundActivation = {
 	expiredBuildPause?: ExpiredBuildPause;
 };
 
+/** Apply an answer to the one pending call in the trailing assistant message.
+ * The caller checks the invitation. Older messages may reuse the call ID. */
+export function withTrailingQuestionAnswer<Metadata>(
+	messages: readonly UIMessage<Metadata>[],
+	toolCallId: string,
+	output: unknown,
+): UIMessage<Metadata>[] | null {
+	const message = messages.at(-1);
+	if (message?.role !== "assistant") return null;
+	const calls = message.parts.filter(
+		(part) =>
+			part.type === "tool-askQuestions" && part.toolCallId === toolCallId,
+	);
+	const call = calls[0];
+	if (
+		calls.length !== 1 ||
+		call.type !== "tool-askQuestions" ||
+		call.state !== "input-available"
+	)
+		return null;
+	const parts = message.parts.map((part) =>
+		part === call
+			? { ...call, state: "output-available" as const, output }
+			: part,
+	);
+	return [...messages.slice(0, -1), { ...message, parts }];
+}
+
 /** Status is shared, but only the actor receiving the private holder nonce
  * can answer a pending invitation. Keep both on the Chat instance so a thread
  * switch or replay cannot inherit a prior run's authority. */
@@ -212,31 +240,15 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 			toolCallId: string,
 			output: unknown,
 		): UIMessage<Metadata>[] | null {
-			const message = messages.at(-1);
 			if (
 				!acceptsAnswer(toolCallId) ||
-				message?.role !== "assistant" ||
-				message.id !== round?.assistantMessageId
+				!round ||
+				messages.at(-1)?.id !== round.assistantMessageId
 			)
 				return null;
-			const calls = message.parts.filter(
-				(part) =>
-					part.type === "tool-askQuestions" && part.toolCallId === toolCallId,
-			);
-			const call = calls[0];
-			if (
-				calls.length !== 1 ||
-				call.type !== "tool-askQuestions" ||
-				call.state !== "input-available"
-			)
-				return null;
-			const parts = message.parts.map((part) =>
-				part === call
-					? { ...call, state: "output-available" as const, output }
-					: part,
-			);
-			attempted.delete(round.id);
-			return [...messages.slice(0, -1), { ...message, parts }];
+			const answered = withTrailingQuestionAnswer(messages, toolCallId, output);
+			if (answered) attempted.delete(round.id);
+			return answered;
 		},
 		/** A lease renewal can fail after the server saves the reply.
 		 * Offer a deliberate submission on hydration, never a passive POST.
