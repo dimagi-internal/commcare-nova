@@ -657,7 +657,9 @@ export function ChatSidebar({
 									message={msg}
 									addToolOutput={handleToolOutput}
 									pendingAnswerRef={pendingAnswerRef}
-									toolInteractionsDisabled={interactionBlocked || readOnly}
+									toolInteractionsDisabled={
+										interactionBlocked || readOnly || streamOpen
+									}
 									questionActivationId={questionActivationId}
 									pendingQuestionToolCallIds={pendingQuestionToolCallIds}
 									isStreaming={isLoading && msgIndex === messages.length - 1}

@@ -394,6 +394,7 @@ describe("authoritative thread activation", () => {
 			),
 		).toEqual({
 			runId: "run-paused",
+			activeStreamId: "stream-live",
 			holderNonce: "00000000-0000-4000-8000-000000000001",
 			inputRound: null,
 			legacyInputPause: false,
@@ -904,6 +905,51 @@ describe("post-resume transcript healing", () => {
 });
 
 describe("adoptTranscriptKeepingRicherLocal", () => {
+	it("keeps an earlier completed reply but never restores an older answer from a longer copy", () => {
+		const answer = {
+			type: "tool-askQuestions" as const,
+			toolCallId: "team",
+			input: { question: "Who?" },
+			state: "output-available" as const,
+			output: { "0": "Nurses" },
+		};
+		const earlier: NovaUIMessage = {
+			id: "earlier",
+			role: "assistant",
+			parts: [answer],
+		};
+		const current: NovaUIMessage = {
+			id: "current",
+			role: "assistant",
+			parts: [answer],
+		};
+		const suffix = { type: "text" as const, text: "I'll follow up." };
+		const complete = {
+			...earlier,
+			parts: [
+				{
+					output: answer.output,
+					input: answer.input,
+					toolCallId: answer.toolCallId,
+					state: answer.state,
+					type: answer.type,
+				},
+				suffix,
+			],
+		};
+		for (const stale of [
+			{ ...answer, output: { "0": "Coaches" } },
+			{ ...answer, state: "input-available" as const, output: undefined },
+		]) {
+			expect(
+				adoptTranscriptKeepingRicherLocal(
+					[earlier, current],
+					[complete, { ...current, parts: [stale, suffix] }],
+				),
+			).toEqual([complete, current]);
+		}
+	});
+
 	it("keeps a delivered text suffix within the same streamed part when the stored barrier lags", () => {
 		const stored = [
 			{

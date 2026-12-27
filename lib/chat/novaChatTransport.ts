@@ -37,6 +37,20 @@ import {
 	sourceAdmissionRejectionSchema,
 } from "./sourceAdmission";
 
+/** A cold GET resolves by thread, but the hydrated prefix and any partial
+ * replay cursor belong to just one stream, even across same-run answers. */
+export class ReplayStreamChangedError extends Error {
+	constructor(
+		readonly reason: "idle" | "stream-changed",
+		cause?: unknown,
+	) {
+		super("This conversation has changed. Refreshing its latest state.", {
+			cause,
+		});
+		this.name = "ReplayStreamChangedError";
+	}
+}
+
 export class InputRoundReconciliationError extends Error {
 	constructor(readonly reconciliation: InputRoundReconciliation) {
 		super(
@@ -124,20 +138,37 @@ export class NovaChatTransport<
 	private readonly hydratedMessages: () => readonly UI_MESSAGE[];
 	private replay?: ReplayStart<UI_MESSAGE>;
 	private replayBarrier?: readonly UI_MESSAGE[];
+	private hydratedStreamId?: string;
 
 	constructor(
-		options: WorkflowChatTransportOptions<UI_MESSAGE>,
+		options: WorkflowChatTransportOptions<UI_MESSAGE> & {
+			hydratedStreamId?: string;
+		},
 		/** A fresh Chat starts with the stored transcript. When reattaching
 		 * mid-turn, its display can also hold part of the next step. Only the
 		 * server's barrier can establish which steps are complete. */
 		hydratedMessages: () => readonly UI_MESSAGE[],
 		replayBarrier?: readonly UI_MESSAGE[],
 	) {
+		const { hydratedStreamId, ...transportOptions } = options;
 		const request = options.fetch ?? globalThis.fetch.bind(globalThis);
 		super({
-			...options,
+			...transportOptions,
 			fetch: async (input, init) => {
+				const expected = this.hydratedStreamId;
 				const response = await request(input, init);
+				// Check every cold GET, including recovery from a broken GET.
+				// An idle thread sends a bare finish with no stream header.
+				const actual = response.headers.get("x-workflow-run-id");
+				if (expected && response.ok && actual !== expected) {
+					const reason = actual === null ? "idle" : "stream-changed";
+					try {
+						await response.body?.cancel();
+					} catch (cause) {
+						throw new ReplayStreamChangedError(reason, cause);
+					}
+					throw new ReplayStreamChangedError(reason);
+				}
 				if (response.status === 409) {
 					const body = await response
 						.clone()
@@ -158,6 +189,7 @@ export class NovaChatTransport<
 				return response;
 			},
 		});
+		this.hydratedStreamId = hydratedStreamId;
 		this.hydratedMessages = hydratedMessages;
 		this.replayBarrier = replayBarrier;
 	}
@@ -181,6 +213,8 @@ export class NovaChatTransport<
 	): ReturnType<WorkflowSend<UI_MESSAGE>> {
 		this.replay = undefined;
 		this.replayBarrier = undefined;
+		// A new POST and its own cursor recovery use a new stream id.
+		this.hydratedStreamId = undefined;
 		return (await super.sendMessages(options)).pipeThrough(
 			sourceRejectionFilter(),
 		);

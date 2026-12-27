@@ -1123,6 +1123,12 @@ The reconnect endpoint resolves a GET id as stream-first, thread-second, so
 `useChat`'s `resumeStream({chatId: threadId})` reconnects a refreshed page
 to the in-flight run by thread id alone; a thread with nothing in flight
 answers a bare `finish` (the transport errors on any non-OK response).
+Every cold GET, including a retry with a cursor, checks the returned
+`x-workflow-run-id` against the hydrated `active_stream_id`. A different
+or idle stream suspends sends until the client reloads the scoped thread.
+A continuation can reuse the same run, holder and assistant ids but carry
+only the suffix after an answer from another tab. A fresh POST gets its
+own stream and recovers by that stream's id.
 When that reconnect closes, the client performs one authoritative transcript
 heal through the app-scoped thread route, or through the owner-private
 `/api/design-sessions/{id}/threads/{threadId}` route before materialization.

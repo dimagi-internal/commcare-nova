@@ -182,7 +182,12 @@ starts fresh even if the preceding message was another assistant response.
 Chat continuations are server-issued input rounds, hydrated with the thread and
 published through `data-input-round` only after the pause commits. A visible
 question tool part alone grants no interaction: cards and the typed-answer
-route enable only the exact pending round's tool-call IDs. Each round may
+route enable only the exact pending round's tool-call IDs after the stream
+closes. A reconnect can still lose its final frame and find the thread idle
+or pointing to a new stream. Nova reloads the saved answers before accepting
+input even when the assistant message id is unchanged. An idle cursor after
+a reported terminal error preserves that failure. A server request for
+reconciliation always takes priority over a stream change. Each round may
 trigger one automatic answer POST; text and review pauses need a deliberate
 user action. Answer attachments await the SDK's committed tool output and use
 the same round ID. Stale/consumed responses freeze that Chat instance, refetch
@@ -302,10 +307,10 @@ invitation, the new activation starts it unanswered. Temporarily disabling the
 card within one activation preserves partial answers. A cold reconnect reads
 the current thread after replay. A matching pending invitation restores the
 saved steps on the same Chat, preserving selections and staged files. A changed
-holder or consumed invitation requires a fresh activation. Thread recovery keeps a
-longer local text or reasoning part only when the server part is its strict
-prefix and the remaining part metadata agrees; equal part counts alone do not
-prove equal transcript progress.
+holder or consumed invitation requires a fresh activation. Thread recovery keeps
+a longer completed local reply only when the stored parts form a compatible
+prefix. A text or reasoning part can grow. Tool results and the rest of the
+part metadata must agree, regardless of JSON key order.
 
 ## Component tests
 

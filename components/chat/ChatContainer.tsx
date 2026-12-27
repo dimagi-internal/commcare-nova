@@ -64,6 +64,7 @@ import { NovaChat } from "@/lib/chat/novaChat";
 import {
 	InputRoundReconciliationError,
 	NovaChatTransport,
+	ReplayStreamChangedError,
 } from "@/lib/chat/novaChatTransport";
 import {
 	removeRejectedSources,
@@ -169,7 +170,6 @@ const chatInputRounds = new WeakMap<
 	Chat<NovaUIMessage>,
 	InputRoundContinuation
 >();
-const chatsNeedingReconciliation = new WeakSet<Chat<NovaUIMessage>>();
 
 /** A stale GET can return after its conversation has moved on. Retire the
  * body as well as the ownership check. A long transcript may still be
@@ -280,7 +280,7 @@ function installCreatedApp(
  *  store references: safe across re-renders within the same app session. */
 function createChatInstance(
 	init: ActiveThreadInit,
-	activation: InputRoundActivation,
+	activation: InputRoundActivation & { activeStreamId?: string },
 	activeChatRef: { current: Chat<NovaUIMessage> | null },
 	ownerMountedRef: { current: boolean },
 	docStoreRef: { current: BlueprintDocStore | null },
@@ -343,6 +343,7 @@ function createChatInstance(
 	const transport = new NovaChatTransport<NovaUIMessage>(
 		{
 			api: "/api/chat",
+			hydratedStreamId: activation.activeStreamId,
 			maxConsecutiveErrors: 5,
 			/* Unlike DefaultChatTransport there is no `body` option: the
 			 * request is assembled here. The returned body REPLACES the default
@@ -423,6 +424,12 @@ function createChatInstance(
 		 * broken-POST recovery is deliberately untouched: that client built
 		 * its message from the wire and needs exact-index replay. */
 		transport,
+		onError(error) {
+			// Close the send gate before the SDK leaves streaming. The effect
+			// below then reads the authoritative thread in the current scope.
+			if (error instanceof ReplayStreamChangedError)
+				continuation.reconcileOnClose(error.reason);
+		},
 		onFinish: ({ isAbort, isError, finishReason }) => {
 			if (
 				isAbort ||
@@ -479,8 +486,7 @@ function createChatInstance(
 			if (type === "data-input-round-reconciliation") {
 				const parsed = inputRoundReconciliationSchema.safeParse(data);
 				if (parsed.success && parsed.data.threadId === init.threadId) {
-					continuation.suspend();
-					chatsNeedingReconciliation.add(instance);
+					continuation.reconcileOnClose("rejected");
 					onInputRoundChange();
 				}
 				return;
@@ -943,6 +949,7 @@ export function ChatContainer({
 		(
 			init: ActiveThreadInit,
 			opts?: InputRoundActivation & {
+				activeStreamId?: string;
 				resume?: boolean;
 				buildResume?: boolean;
 				buildUnfinished?: boolean;
@@ -1343,8 +1350,8 @@ export function ChatContainer({
 	 * asks the transport to `reconnectToStream({chatId})`: the thread id:
 	 * and the endpoint replays the live stream from its first chunk, then
 	 * tails it. From the user's side a refresh mid-run changes nothing: the
-	 * response keeps streaming. A thread whose run finished between the page
-	 * load and this effect answers a bare `finish` (a clean no-op). */
+	 * response keeps streaming. A thread that moved on or went idle since
+	 * hydration needs its current transcript before the next send. */
 	useEffect(() => {
 		if (pendingResumeRef.current !== chat.id) return;
 		pendingResumeRef.current = null;
@@ -1536,7 +1543,7 @@ export function ChatContainer({
 						{
 							threadId: thread.thread_id,
 							messages:
-								thread.messages.length > 0
+								thread.messages.length > 0 || roundState.requiresReconciliation
 									? adoptTranscriptKeepingRicherLocal(
 											thread.messages as NovaUIMessage[],
 											messagesRef.current,
@@ -1718,8 +1725,11 @@ export function ChatContainer({
 
 	useEffect(() => {
 		if (status === "streaming" || status === "submitted") return;
-		if (!chatsNeedingReconciliation.delete(chat)) return;
-		void healAfterResume(true);
+		const reason = chatInputRounds.get(chat)?.takeReconciliation();
+		if (!reason) return;
+		// Suspension disables partial-answer restoration. Only a rejected
+		// invitation forbids retaining compatible earlier replies or restarting.
+		void healAfterResume(reason === "rejected");
 	}, [chat, status, healAfterResume]);
 
 	/* Surface stream-level failures (network drops, spend cap, auth,
@@ -1732,6 +1742,7 @@ export function ChatContainer({
 	// biome-ignore lint/correctness/useExhaustiveDependencies: scopeEpoch intentionally re-runs the owner gate at the synchronous Project boundary
 	useEffect(() => {
 		if (!chatError || !sessionApi || activeChatRef.current !== chat) return;
+		if (chatError instanceof ReplayStreamChangedError) return;
 		if (
 			chatError instanceof InputRoundReconciliationError &&
 			chatError.reconciliation.threadId === chat.id

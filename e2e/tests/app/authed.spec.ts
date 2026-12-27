@@ -5385,12 +5385,220 @@ test.describe("authenticated builder", () => {
 		await expect.poll(() => bottomGap(page)).toBeLessThanOrEqual(1);
 	});
 
+	for (const timing of [
+		"on attachment",
+		"after a reconciliation receipt",
+	] as const)
+		test(`a continuation from another tab keeps the first answers when sending the next round (${timing})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			const routes = removableRoutes(page);
+			const release = Promise.withResolvers<void>();
+			const stub = await stubChatSends(page);
+			const nextStream = "00000000-0000-4000-8000-000000000099";
+			const originalStream = "00000000-0000-4000-8000-000000000098";
+			const nextCall = "another-question";
+			const nextId = "another-round";
+			const firstAnswers = {
+				"0": "Community health workers",
+				"1": seed.scrollQuestionFinalOption,
+			};
+			const nextInput = {
+				header: "Follow-up",
+				questions: [
+					{
+						question: "Who gets the reminder?",
+						options: [{ label: "Supervisors" }, { label: "Team leads" }],
+					},
+				],
+			};
+			let replay: ScriptedChunk[] = [];
+			let refreshes = 0;
+			await routes.route(
+				`**/api/apps/${seed.scrollAppId}/threads/${seed.scrollQuestionThreadId}`,
+				async (route) => {
+					const response = await route.fetch();
+					try {
+						const body = await response.json();
+						const thread = body.thread;
+						const round = thread.input_round;
+						const nextRound = { ...round, id: nextId, toolCallIds: [nextCall] };
+						if (replay.length === 0) {
+							// Between hydrating this step and attaching by thread id,
+							// another tab answers it. Its new stream has only the suffix.
+							replay = [
+								{
+									type: "data-seed-steps",
+									transient: true,
+									data: { steps: 1 },
+								},
+								{
+									type: "data-run-id",
+									transient: true,
+									data: { runId: thread.run_id },
+								},
+								{
+									type: "data-holder-nonce",
+									transient: true,
+									data: { holderNonce: thread.holder_nonce },
+								},
+								{
+									type: "data-input-round",
+									transient: true,
+									data: {
+										round: {
+											...round,
+											state: "consumed",
+											acceptedStreamId: nextStream,
+										},
+									},
+								},
+								{ type: "start", messageId: round.assistantMessageId },
+								{ type: "start-step" },
+								{
+									type: "tool-input-available",
+									toolCallId: nextCall,
+									toolName: "askQuestions",
+									input: nextInput,
+								},
+								{ type: "finish-step" },
+								{
+									type: "data-input-round",
+									transient: true,
+									data: { round: nextRound },
+								},
+								{ type: "finish" },
+							];
+							Object.assign(thread, {
+								run_paused: false,
+								holder_nonce: undefined,
+								input_round: null,
+								active_stream_id: originalStream,
+							});
+						} else {
+							refreshes++;
+							await release.promise;
+							const parts = thread.messages.at(-1).parts;
+							Object.assign(parts.at(-1), {
+								state: "output-available",
+								output: firstAnswers,
+							});
+							parts.push(
+								{ type: "step-start" },
+								{
+									type: "tool-askQuestions",
+									toolCallId: nextCall,
+									state: "input-available",
+									input: nextInput,
+								},
+							);
+							thread.input_round = nextRound;
+						}
+						await route.fulfill({ response, json: body });
+					} finally {
+						await response.dispose();
+					}
+				},
+			);
+			await routes.route(
+				`**/api/chat/${seed.scrollQuestionThreadId}/stream**`,
+				async (route) => {
+					const index = Number(
+						new URL(route.request().url()).searchParams.get("startIndex"),
+					);
+					if (timing === "after a reconciliation receipt" && index === 0) {
+						// The pause acknowledgement was lost. The old stream can
+						// request a refresh, then drop before delivering its finish.
+						const receipt = {
+							type: "data-input-round-reconciliation",
+							transient: true,
+							data: {
+								code: "input_round_stale",
+								threadId: seed.scrollQuestionThreadId,
+								inputRound: null,
+								activeStreamId: nextStream,
+							},
+						};
+						await route.fulfill({
+							headers: {
+								"content-type": "text/event-stream",
+								"x-workflow-run-id": originalStream,
+							},
+							body: `data: ${JSON.stringify(receipt)}\n\n`,
+						});
+						return;
+					}
+					await route.fulfill({
+						headers: {
+							"content-type": "text/event-stream",
+							"x-workflow-run-id": nextStream,
+						},
+						body: `${replay
+							.slice(index)
+							.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+							.join("")}data: [DONE]\n\n`,
+					});
+				},
+			);
+			try {
+				await openBuilder(page, `/build/${seed.scrollAppId}`);
+				await expect(
+					page.getByText(seed.scrollThreadAssistantText),
+				).toBeVisible();
+				await page.getByRole("button", { name: "History" }).click();
+				await page
+					.getByRole("button", {
+						name: new RegExp(seed.scrollQuestionThreadUserText),
+					})
+					.click();
+				await expect.poll(() => refreshes).toBeGreaterThan(0);
+				const answer = page.getByRole("button", {
+					name: "Supervisors",
+					exact: true,
+				});
+				await expect(
+					page.getByText("Conversation updated", { exact: true }),
+				).toBeVisible();
+				await expect(answer).toHaveCount(0);
+				release.resolve();
+				await expect(answer).toBeEnabled();
+				const [sent] = await Promise.all([
+					page.waitForRequest("**/api/chat"),
+					answer.click(),
+				]);
+				const request = sent.postDataJSON();
+				await expect(page.getByText(stub.reply(1))).toBeVisible();
+				expect(request.inputRoundId).toBe(nextId);
+				expect(refreshes).toBe(1);
+				expect(
+					request.messages
+						.at(-1)
+						.parts.filter(
+							(part: ScriptedChunk) => part.type === "tool-askQuestions",
+						),
+				).toMatchObject([
+					{ state: "output-available", output: firstAnswers },
+					{
+						toolCallId: nextCall,
+						state: "output-available",
+						output: { "0": "Supervisors" },
+					},
+				]);
+			} finally {
+				release.resolve();
+				await routes.removeAll();
+			}
+		});
+
 	test("a delayed question refresh cannot replace the reply to a restored conversation", {
 		tag: "@seed:scroll",
 	}, async ({ scenario, page }) => {
 		const seed = seedFor(scenario, "scroll");
 		const routes = removableRoutes(page);
 		const release = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		let reconnecting = false;
 		const stream = "00000000-0000-4000-8000-000000000098";
 		const stub = await stubChatSends(page);
 		const threadUrl = `**/api/apps/${seed.scrollAppId}/threads/${seed.scrollQuestionThreadId}`;
@@ -5456,12 +5664,25 @@ test.describe("authenticated builder", () => {
 		await routes.route(
 			`**/api/chat/${seed.scrollQuestionThreadId}/stream**`,
 			async (route) => {
+				// Drop after delivering the invitation. Until the cursor GET
+				// confirms the stream, the same card could still be replaced.
+				const index = Number(
+					new URL(route.request().url()).searchParams.get("startIndex"),
+				);
+				if (index > 0) {
+					reconnecting = true;
+					await finish.promise;
+				}
+				const chunks = index === 0 ? replay.slice(0, -1) : replay.slice(index);
 				await route.fulfill({
 					headers: {
 						"content-type": "text/event-stream",
 						"x-workflow-run-id": stream,
 					},
-					body: `${replay.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`,
+					body:
+						chunks
+							.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+							.join("") + (index === 0 ? "" : "data: [DONE]\n\n"),
 				});
 			},
 		);
@@ -5476,10 +5697,16 @@ test.describe("authenticated builder", () => {
 					name: new RegExp(seed.scrollQuestionThreadUserText),
 				})
 				.click();
+			await expect.poll(() => reconnecting).toBe(true);
+			const first = page.getByRole("button", {
+				name: "Community health workers",
+				exact: true,
+			});
+			await first.hover();
+			await expect(first).toBeDisabled();
+			finish.resolve();
 			await expect.poll(() => refreshing).toBe(true);
-			await page
-				.getByRole("button", { name: "Community health workers", exact: true })
-				.click();
+			await first.click();
 			await page
 				.getByRole("button", { name: seed.scrollQuestionFinalOption })
 				.click();
@@ -5516,6 +5743,7 @@ test.describe("authenticated builder", () => {
 				await expect(page.getByRole("button", { name: answer })).toHaveCount(0);
 			}
 		} finally {
+			finish.resolve();
 			release.resolve();
 			await routes.removeAll();
 		}

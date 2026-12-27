@@ -8,7 +8,10 @@ import {
 import { expect, it } from "vitest";
 import { messageMetadataSchema } from "../attachmentRefs";
 import { NovaChat } from "../novaChat";
-import { NovaChatTransport } from "../novaChatTransport";
+import {
+	NovaChatTransport,
+	ReplayStreamChangedError,
+} from "../novaChatTransport";
 
 function response(...chunks: UIMessageChunk[]) {
 	return createUIMessageStreamResponse({
@@ -32,7 +35,11 @@ function coldChat(
 		id: "thread",
 		messages,
 		messageMetadataSchema,
-		transport: new NovaChatTransport({ fetch }, () => chat.messages, barrier),
+		transport: new NovaChatTransport(
+			{ fetch, hydratedStreamId: "stream" },
+			() => chat.messages,
+			barrier,
+		),
 		...callbacks,
 	});
 	return chat;
@@ -190,7 +197,12 @@ it("keeps the saved question and its text when replay stops inside that step", a
 			if (++requests > 1) return new Response("Unavailable", { status: 503 });
 			return new Response(
 				partial.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join(""),
-				{ headers: { "content-type": "text/event-stream" } },
+				{
+					headers: {
+						"content-type": "text/event-stream",
+						"x-workflow-run-id": "stream",
+					},
+				},
 			);
 		},
 		{
@@ -210,7 +222,107 @@ it("keeps the saved question and its text when replay stops inside that step", a
 	}
 });
 
-it("leaves a pending part from an earlier stream in the prefix", async () => {
+it.each(["idle", "replacement", "cursor"] as const)(
+	"requires a fresh transcript before applying a different cold stream (%s)",
+	async (kind) => {
+		const urls: string[] = [];
+		const events: string[] = [];
+		let cancelled = false;
+		const chat = coldChat(
+			[saved],
+			async (url) => {
+				urls.push(String(url));
+				if (kind === "cursor" && urls.length === 1) {
+					return new Response(
+						'data: {"type":"data-check","transient":true,"data":{}}\n\n',
+						{
+							headers: {
+								"content-type": "text/event-stream",
+								"x-workflow-run-id": "stream",
+							},
+						},
+					);
+				}
+				const headers = new Headers({ "content-type": "text/event-stream" });
+				if (kind !== "idle") headers.set("x-workflow-run-id", "later");
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(
+								new TextEncoder().encode(
+									'data: {"type":"finish"}\n\ndata: [DONE]\n\n',
+								),
+							);
+						},
+						cancel() {
+							cancelled = true;
+						},
+					}),
+					{ headers },
+				);
+			},
+			{
+				onData({ type }) {
+					events.push(type);
+				},
+			},
+		);
+		try {
+			await chat.resumeStream();
+			expect(chat.error).toBeInstanceOf(ReplayStreamChangedError);
+			expect(chat.error).toMatchObject({
+				reason: kind === "idle" ? "idle" : "stream-changed",
+			});
+			expect(chat.messages).toEqual([saved]);
+			expect(cancelled).toBe(true);
+			expect(events).toEqual(kind === "cursor" ? ["data-check"] : []);
+			expect(
+				urls.map((url) => new URL(url, "https://nova.test").search),
+			).toEqual(
+				kind === "cursor"
+					? ["?startIndex=0", "?startIndex=1"]
+					: ["?startIndex=0"],
+			);
+		} finally {
+			await chat.stop();
+		}
+	},
+);
+
+it("recovers a later broken POST by its own stream after a cold replay", async () => {
+	const requests: string[] = [];
+	const chat = coldChat([saved], async (url, init) => {
+		requests.push(String(url));
+		if (init?.method === "POST") {
+			return new Response('data: {"type":"start","messageId":"reply"}\n\n', {
+				headers: {
+					"content-type": "text/event-stream",
+					"x-workflow-run-id": "later",
+				},
+			});
+		}
+		if (requests.length === 1) return response();
+		const result = response(...text("Continued"));
+		result.headers.set("x-workflow-run-id", "later");
+		return result;
+	});
+	try {
+		await chat.resumeStream();
+		expect(chat.error).toBeUndefined();
+		await chat.sendMessage({ text: "Next" });
+		expect(chat.error).toBeUndefined();
+		expect(requests).toHaveLength(3);
+		expect(requests.at(-1)).toMatch(/\/later\/stream\?startIndex=1$/);
+		expect(chat.messages.at(-1)).toMatchObject({
+			id: "reply",
+			parts: [{ type: "text", text: "Continued" }],
+		});
+	} finally {
+		await chat.stop();
+	}
+});
+
+it("leaves a pending part from an earlier step of the same hydrated stream in the prefix", async () => {
 	const original: UIMessage = {
 		id: "assistant",
 		role: "assistant",

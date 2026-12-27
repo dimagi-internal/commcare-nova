@@ -4,6 +4,7 @@ import type { ChatStatus } from "ai";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
 import type { ExpiredBuildPause, InputRound } from "@/lib/chat/inputRound";
 import type { InputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
+import { pendingReplayPart } from "@/lib/chat/novaChatTransport";
 import type { LoadedThread } from "@/lib/db/threads";
 import { hydratePersistedBlueprint } from "@/lib/doc/fieldParent";
 import {
@@ -16,6 +17,7 @@ import type {
 	DesignProgressState,
 	DesignProgressView,
 } from "@/lib/session/designProgressStore";
+import { canonicalJsonText } from "@/lib/utils/canonicalJsonText";
 
 /**
  * A design session owns the composer's one activity line for every unfinished
@@ -428,7 +430,7 @@ export function mergeRetainedUserTextSuffix(
 
 /** Adopt a refetched authoritative transcript WITHOUT downgrading what the
  * live view already rendered: for a shared assistant message id, keep the
- * LOCAL copy when it holds MORE parts or a strict streamed text extension (the fold's
+ * completed local copy only when it extends the saved prefix (the fold's
  * terminal write can fail after the resume delivered the full answer, leaving
  * the row at its last barrier; wholesale adoption would visibly truncate an
  * answer the user just watched finish, and the next send's history would
@@ -445,9 +447,14 @@ export function adoptTranscriptKeepingRicherLocal(
 		if (message.role !== "assistant") return message;
 		const localCopy = localById.get(message.id);
 		if (localCopy?.role !== "assistant") return message;
-		if (localCopy.parts.length > message.parts.length) return localCopy;
-		if (localCopy.parts.length !== message.parts.length) return message;
-		let extendsText = false;
+		// A new stream can grow the same message after answering a question.
+		// Even a longer local copy must agree on every earlier tool result.
+		if (
+			localCopy.parts.length < message.parts.length ||
+			localCopy.parts.some(pendingReplayPart)
+		)
+			return message;
+		let extendsStored = localCopy.parts.length > message.parts.length;
 		const sameStream = message.parts.every((storedPart, index) => {
 			const localPart = localCopy.parts[index];
 			if (
@@ -455,7 +462,8 @@ export function adoptTranscriptKeepingRicherLocal(
 				localPart?.type === storedPart.type
 			) {
 				if (!localPart.text.startsWith(storedPart.text)) return false;
-				if (localPart.text.length > storedPart.text.length) extendsText = true;
+				if (localPart.text.length > storedPart.text.length)
+					extendsStored = true;
 				// Streaming status changes as the same part finishes. All other
 				// metadata must still agree before local text can extend storage.
 				const {
@@ -468,11 +476,11 @@ export function adoptTranscriptKeepingRicherLocal(
 					state: _localState,
 					...localRest
 				} = localPart;
-				return JSON.stringify(storedRest) === JSON.stringify(localRest);
+				return canonicalJsonText(storedRest) === canonicalJsonText(localRest);
 			}
-			return JSON.stringify(storedPart) === JSON.stringify(localPart);
+			return canonicalJsonText(storedPart) === canonicalJsonText(localPart);
 		});
-		return sameStream && extendsText ? localCopy : message;
+		return sameStream && extendsStored ? localCopy : message;
 	});
 }
 
@@ -584,6 +592,7 @@ export function authoritativeThreadActivationOptions(
 		!resume && options?.allowRedrive !== false && shouldAutoRedrive(thread);
 	return {
 		runId: thread.run_id,
+		activeStreamId: thread.active_stream_id ?? undefined,
 		holderNonce: thread.holder_nonce,
 		inputRound: thread.input_round ?? null,
 		legacyInputPause: thread.input_round == null && thread.run_paused === true,

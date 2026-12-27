@@ -27,6 +27,46 @@ const transcript: UIMessage[] = [
 ];
 
 describe("server-owned input invitation", () => {
+	it.each(["idle", "stream-changed"] as const)(
+		"gives the server's refresh request priority over a later %s cursor",
+		(reason) => {
+			const continuation = createInputRoundContinuation({
+				...actor,
+				inputRound: round,
+			});
+			continuation.markResuming();
+			continuation.reconcileOnClose("rejected");
+			continuation.reconcileOnClose(reason);
+			continuation.cancelResumeHeal();
+			expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+			expect(continuation.takeResumeHeal("error")).toBe(false);
+			expect(continuation.takeReconciliation()).toBe("rejected");
+			expect(continuation.takeReconciliation()).toBeNull();
+		},
+	);
+
+	it("preserves a reported terminal failure on idle but refreshes a successor stream", () => {
+		const continuation = createInputRoundContinuation(actor);
+		continuation.markResuming();
+		continuation.cancelResumeHeal();
+		continuation.reconcileOnClose("idle");
+		expect(continuation.requiresReconciliation).toBe(false);
+		expect(continuation.takeReconciliation()).toBeNull();
+		continuation.reconcileOnClose("stream-changed");
+		expect(continuation.takeReconciliation()).toBe("stream-changed");
+	});
+
+	it("blocks a stale answer until an ordinary idle close has refreshed the thread", () => {
+		const continuation = createInputRoundContinuation({
+			...actor,
+			inputRound: round,
+		});
+		continuation.markResuming();
+		continuation.reconcileOnClose("idle");
+		expect(continuation.acceptsAnswer("ask-a")).toBe(false);
+		continuation.cancelResumeHeal();
+		expect(continuation.takeReconciliation()).toBe("stream-changed");
+	});
 	it("keeps a pending recovery through an unsuccessful switch but yields to an explicit refresh and a send", () => {
 		const continuation = createInputRoundContinuation({});
 		const recovery = continuation.guardTranscriptRead();

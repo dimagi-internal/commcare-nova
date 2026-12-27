@@ -24,6 +24,7 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 	let suspended = recoveryPending;
 	let transcriptGeneration = 0;
 	let resumeHealPending: "reconnect" | "redrive" | null = null;
+	let reconciliation: "rejected" | "stream-changed" | null = null;
 	const attempted = new Set<string>();
 	const actionableRound = () =>
 		!suspended && holderNonce && round?.state === "pending" ? round : null;
@@ -110,6 +111,21 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		},
 		cancelResumeHeal() {
 			resumeHealPending = null;
+		},
+		/** A replay can ask for an authoritative refresh, lose its finish,
+		 * then find a different stream on the cursor GET. Honor the server's
+		 * decision once. An idle cursor after a terminal failure must not
+		 * restart a cancelled refresh and erase that failure. */
+		reconcileOnClose(reason: "rejected" | "idle" | "stream-changed") {
+			if (reason === "idle" && resumeHealPending !== "reconnect") return;
+			if (reason !== "rejected" && suspended) return;
+			suspended = true;
+			reconciliation = reason === "rejected" ? "rejected" : "stream-changed";
+		},
+		takeReconciliation() {
+			const reason = reconciliation;
+			reconciliation = null;
+			return reason;
 		},
 		/** An empty close can mean a competing claim won. A fresh restart
 		 * can commit a new invitation, but a replay can show a historical
