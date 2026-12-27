@@ -92,8 +92,6 @@ describe("continuation through Nova's installed SDK transport", () => {
 			id: "thread",
 			messages,
 			transport,
-			sendAutomaticallyWhen: ({ messages }) =>
-				continuation.claimAutomatic(messages),
 		});
 		try {
 			// The card's synchronous claim precedes the SDK's asynchronous send.
@@ -164,8 +162,6 @@ describe("continuation through Nova's installed SDK transport", () => {
 						inputRoundSchema.parse((part.data as { round: unknown }).round),
 					);
 			},
-			sendAutomaticallyWhen: ({ messages }) =>
-				continuation.claimAutomatic(messages),
 		});
 		try {
 			await chat.sendMessage();
@@ -387,18 +383,18 @@ it("restores a saved question and its earlier steps on the same Chat after a col
 		chat.messages = restored;
 		expect(chat.messages).toEqual(saved);
 		expect(continuation.activationId).toBe(activation);
-		await chat.addToolOutput({
-			tool: "askQuestions",
-			toolCallId: "ask",
-			output: { "0": "Nurses" },
+		const answered = continuation.answerQuestion(chat.messages, "ask", {
+			"0": "Nurses",
 		});
+		if (!answered) throw new Error("Missing restored card");
+		chat.messages = answered;
 		expect(continuation.claimAutomatic(chat.messages)).toBe(true);
 	} finally {
 		await chat.stop();
 	}
 });
 
-it("sends a last answer clicked before renewal finishes without reusing recovery flags", async () => {
+it("sends the last answer after renewal closes without reusing recovery flags", async () => {
 	const checkpoint = { kind: "questions" as const, id: "c".repeat(64) };
 	const continuation = createInputRoundContinuation({
 		expiredBuildPause: checkpoint,
@@ -488,34 +484,38 @@ it("sends a last answer clicked before renewal finishes without reusing recovery
 			if (type === "data-input-round")
 				continuation.adopt(inputRoundSchema.parse(value.round));
 		},
-		sendAutomaticallyWhen: ({ messages }) =>
-			continuation.claimAutomatic(messages),
 	});
 	const send = chat.sendMessage(undefined, { body: { redrive: true } });
-	let readHeldDuringAnswer: () => boolean;
 	try {
-		await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
-		readHeldDuringAnswer = continuation.guardTranscriptRead();
-		await chat.addToolOutput({
-			tool: "askQuestions",
-			toolCallId: "ask",
-			output: { "0": "Nurses" },
-		});
-		expect(requests).toHaveLength(1);
-		expect(readHeldDuringAnswer()).toBe(true);
-	} finally {
-		release.resolve();
 		try {
-			await send;
+			await expect.poll(() => continuation.actionableRound?.id).toBe(round.id);
+			expect(chat.status).not.toBe("ready");
+			expect(requests).toHaveLength(1);
 		} finally {
-			await chat.stop();
+			release.resolve();
+			await send;
 		}
+		expect(chat.status).toBe("ready");
+		expect(requests).toHaveLength(1);
+		const readBeforeAnswer = continuation.guardTranscriptRead();
+		expect(
+			chatRequestIsRedrive("submit-message", { redrive: true }, continuation),
+		).toBe(false);
+		const answered = continuation.answerQuestion(chat.messages, "ask", {
+			"0": "Nurses",
+		});
+		if (!answered) throw new Error("Missing renewed card");
+		chat.messages = answered;
+		expect(continuation.claimAutomatic(answered)).toBe(true);
+		await chat.sendMessage();
+		expect(readBeforeAnswer()).toBe(false);
+		expect(chat.error).toBeUndefined();
+	} finally {
+		await chat.stop();
 	}
-	expect(chat.error).toBeUndefined();
 	expect(heals).toEqual([false, false]);
-	expect(readHeldDuringAnswer()).toBe(false);
 	expect(requests).toHaveLength(2);
-	expect(receivedBodies[1]).toEqual({ redrive: true });
+	expect(receivedBodies[1]).toBeUndefined();
 	expect(requests[0]).toMatchObject({
 		expiredBuildPauseId: checkpoint.id,
 		redrive: true,

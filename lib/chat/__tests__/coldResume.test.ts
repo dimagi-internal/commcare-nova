@@ -7,6 +7,7 @@ import {
 } from "ai";
 import { expect, it } from "vitest";
 import { messageMetadataSchema } from "../attachmentRefs";
+import { createInputRoundContinuation } from "../inputRoundContinuation";
 import { NovaChat } from "../novaChat";
 import {
 	NovaChatTransport,
@@ -497,11 +498,26 @@ it("keeps prior answers and saved steps in the replay and an immediate answer PO
 		expect(finished).toEqual([pending]);
 
 		const output = { "0": "Clinics" };
-		await chat.addToolOutput({
-			tool: "askQuestions",
-			toolCallId: "where",
-			output,
+		const continuation = createInputRoundContinuation({
+			runId: "run",
+			holderNonce: "private",
+			inputRound: {
+				id: "where-round",
+				assistantMessageId: saved.id,
+				kind: "questions",
+				toolCallIds: ["where"],
+				state: "pending",
+				acceptedStreamId: null,
+			},
 		});
+		const answered = continuation.answerQuestion(
+			chat.messages,
+			"where",
+			output,
+		);
+		if (!answered) throw new Error("Missing replayed question");
+		chat.messages = answered;
+		expect(continuation.claimAutomatic(answered)).toBe(true);
 		await chat.sendMessage();
 		expect(chat.status).toBe("ready");
 		expect(methods).toEqual(["GET", "POST"]);

@@ -243,8 +243,6 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 				chat = new Chat({
 					id: THREAD,
 					transport: chatTransport,
-					sendAutomaticallyWhen: ({ messages }) =>
-						continuation.claimAutomatic(messages),
 					onError: (error) => errors.push(error),
 					onData: ({ type, data }) => {
 						const value = data as Record<string, unknown>;
@@ -275,15 +273,17 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 					toolCallIds: ["first-question"],
 				});
 				const firstRound = continuation.round?.id;
-				await chat.addToolOutput({
-					tool: "askQuestions",
-					toolCallId: "first-question",
-					output: { "0": "Our community team" },
-				});
-				await expect
-					.poll(() => continuation.round?.toolCallIds)
-					.toEqual(["second-question"]);
-				await expect.poll(() => chat.status).toBe("ready");
+				const firstAnswer = continuation.answerQuestion(
+					chat.messages,
+					"first-question",
+					{ "0": "Our community team" },
+				);
+				if (!firstAnswer) throw new Error("Missing first question");
+				chat.messages = firstAnswer;
+				expect(continuation.claimAutomatic(firstAnswer)).toBe(true);
+				await chat.sendMessage();
+				expect(continuation.round?.toolCallIds).toEqual(["second-question"]);
+				expect(chat.status).toBe("ready");
 				expect(errors, JSON.stringify(observations)).toEqual([]);
 				expect(peer.requests).toHaveLength(2);
 				expect(postedBodies[1].inputRoundId).toBe(firstRound);
@@ -329,13 +329,17 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 				});
 				expect(await loadThread(design, THREAD, USER)).toEqual(pending);
 				expect(peer.requests).toHaveLength(2);
-				await chat.addToolOutput({
-					tool: "askQuestions",
-					toolCallId: "second-question",
-					output: { "0": "After seven days" },
-				});
-				await expect.poll(() => continuation.round?.kind).toBe("message");
-				await expect.poll(() => chat.status).toBe("ready");
+				const secondAnswer = continuation.answerQuestion(
+					chat.messages,
+					"second-question",
+					{ "0": "After seven days" },
+				);
+				if (!secondAnswer) throw new Error("Missing second question");
+				chat.messages = secondAnswer;
+				expect(continuation.claimAutomatic(secondAnswer)).toBe(true);
+				await chat.sendMessage();
+				expect(continuation.round?.kind).toBe("message");
+				expect(chat.status).toBe("ready");
 				expect(errors, JSON.stringify(observations)).toEqual([]);
 				expect(peer.requests).toHaveLength(3);
 				expect(postedBodies[2].inputRoundId).toBe(secondRound);
@@ -445,12 +449,11 @@ it("resumes two answered rounds through the real SDK, reconnects a detached POST
 						{ api: "/api/chat", fetch: routedFetch },
 						() => reloaded.messages,
 					),
-					sendAutomaticallyWhen: ({ messages }) =>
-						hydrated.claimAutomatic(messages),
 					onError: (error) => errors.push(error),
 				});
 				chats.push(reloaded);
 				await reloaded.resumeStream();
+				expect(hydrated.claimAutomatic(reloaded.messages)).toBe(false);
 				expect(reloaded.messages).toEqual(loaded?.messages);
 				expect(peer.requests).toHaveLength(3);
 				expect(postedBodies).toHaveLength(3);

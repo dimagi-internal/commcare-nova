@@ -1,6 +1,5 @@
 import type { ChatStatus, UIMessage } from "ai";
 import { v4 as uuidv4 } from "uuid";
-import type { NovaUIMessage } from "./attachmentRefs";
 import type { ExpiredBuildPause, InputRound } from "./inputRound";
 
 export type InputRoundActivation = {
@@ -208,11 +207,11 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 		/** SDK addToolOutput locates the first call id in the transcript.
 		 * Recovery can repeat a failed call. Only the invited assistant owns
 		 * this answer, and only after the transport has finished its writes. */
-		answerQuestion(
-			messages: readonly NovaUIMessage[],
+		answerQuestion<Metadata>(
+			messages: readonly UIMessage<Metadata>[],
 			toolCallId: string,
 			output: unknown,
-		): NovaUIMessage[] | null {
+		): UIMessage<Metadata>[] | null {
 			const message = messages.at(-1);
 			if (
 				!acceptsAnswer(toolCallId) ||

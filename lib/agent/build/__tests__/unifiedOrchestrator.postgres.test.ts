@@ -20,7 +20,7 @@ import { HeuristicCaseGenerator } from "@/lib/case-store/sample/heuristic";
 import type { Database } from "@/lib/case-store/sql/database";
 import { SEED_STEPS_CHUNK_TYPE } from "@/lib/chat/hydratedStepFilter";
 import { type InputRound, inputRoundSchema } from "@/lib/chat/inputRound";
-import { answeredInputRound } from "@/lib/chat/inputRoundContinuation";
+import { createInputRoundContinuation } from "@/lib/chat/inputRoundContinuation";
 import { NovaChatTransport } from "@/lib/chat/novaChatTransport";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
 import {
@@ -705,12 +705,19 @@ it.each([
 						expect(chat.status).toBe("ready");
 						expect(offered).toEqual(round);
 						expect(chat.messages).toEqual([...args.messages, recovered]);
-						await chat.addToolOutput({
-							tool: "askQuestions",
-							toolCallId: question.callId,
-							output: { "0": "Yes" },
+						const continuation = createInputRoundContinuation({
+							runId,
+							holderNonce,
+							inputRound: offered,
 						});
-						expect(answeredInputRound(chat.messages, offered)).toBe(true);
+						const answered = continuation.answerQuestion(
+							chat.messages,
+							question.callId,
+							{ "0": "Yes" },
+						);
+						if (!answered) throw new Error("Missing renewed invitation");
+						chat.messages = answered;
+						expect(continuation.claimAutomatic(chat.messages)).toBe(true);
 						messages = chat.messages;
 					} finally {
 						await chat.stop();
