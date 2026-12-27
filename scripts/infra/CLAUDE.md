@@ -31,6 +31,11 @@ deploys it. Keep that shared Dockerfile + `.dockerignore` boundary intact: a
 host-side `npm run build` cannot prove that production's filtered context
 contains every build and runner input.
 
+Keep Sentry publishing in `scripts/build-app.mjs` after type checking. The
+bundler's release hook can load its own local credentials and create a
+release even with source map uploads disabled. The Next configuration tests
+exercise both compilers with an isolated plugin file and a loopback server.
+
 Job provisioning resets the working directory to the image default and clears
 all volumes and mounts. Both the Job and the Execution must retain those
 defaults so their relative script paths resolve to the image's own files.

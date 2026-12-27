@@ -148,15 +148,14 @@ const nextConfig: NextConfig = {
 };
 
 export default withSentryConfig(withMDX(nextConfig), {
-	org: "dimagi-1l",
-	project: "nova",
-
-	/* Match source-map upload to the same immutable Cloud Build UUID stamped
-	 * into browser/server events. A local build has no release and uploads no
-	 * maps because it also has no SENTRY_AUTH_TOKEN. */
-	...(process.env.NOVA_BUILD_ID
-		? { release: { name: process.env.NOVA_BUILD_ID } }
-		: {}),
+	/* Only scripts/build-app.mjs publishes releases, after type checking.
+	 * The bundler plugin loads .env.sentry-build-plugin over the compiler's
+	 * empty token. Its release requests are independent of map uploads.
+	 * Keep it out of both the Turbopack hook and the Webpack fallback. */
+	useRunAfterProductionCompileHook: false,
+	webpack: { disableSentryConfig: true },
+	// Keep the Cloud Build ID on events without inferring a local git release.
+	release: { create: false, name: process.env.NOVA_BUILD_ID || undefined },
 
 	/* Opt out of the Sentry build plugin's own anonymous usage telemetry (the
 	 * "Sending telemetry data on issues and performance to Sentry" build log).
@@ -164,15 +163,12 @@ export default withSentryConfig(withMDX(nextConfig), {
 	 * reporting via Sentry.init, which stays on. */
 	telemetry: false,
 
-	/* Only print source-map upload logs in CI. */
 	silent: !process.env.CI,
 
-	/* scripts/build-app.mjs uploads native debug-ID maps after type-checking,
-	 * then removes them from every output. During its credential-free compile
-	 * the SDK needs delete: false to enable maps for that later upload. */
-	sourcemaps:
-		process.env.NOVA_DEFER_SENTRY_UPLOAD === "true"
-			? { upload: false, delete: false }
-			: { delete: true },
-	widenClientFileUpload: true,
+	/* Only the build script requests native debug-ID maps and removes them
+	 * from every output. Direct Next builds must not serve browser maps. */
+	sourcemaps: {
+		upload: false,
+		delete: process.env.NOVA_DEFER_SENTRY_UPLOAD !== "true",
+	},
 });
