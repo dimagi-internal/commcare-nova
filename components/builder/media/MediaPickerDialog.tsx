@@ -24,7 +24,7 @@ import tablerCloudUpload from "@iconify-icons/tabler/cloud-upload";
 import tablerEye from "@iconify-icons/tabler/eye";
 import tablerTrash from "@iconify-icons/tabler/trash";
 import tablerX from "@iconify-icons/tabler/x";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -87,6 +87,7 @@ import {
 	type AssetPreviewTarget,
 } from "./AssetPreviewDialog";
 import { ASSET_KIND_META, kindFormats } from "./assetKindMeta";
+import { chatDraftFiles, SiteDraftScope } from "./chatDraftFiles";
 import { ExtractionStatusBadge } from "./ExtractionStatusBadge";
 import {
 	deleteMediaAsset,
@@ -134,21 +135,6 @@ interface MediaPickerDialogBaseProps {
 	 * ids against already-loaded data instead of fetching. The chat file manager omits it.
 	 */
 	onAssetsLoaded?: (assets: MediaAssetView[]) => void;
-	/**
-	 * Asset ids currently staged elsewhere in the SAME surface that aren't held
-	 * in the blueprint: today, the chat composer's attachment chips. Deleting
-	 * one of these from the library is a valid action (chat attachments aren't an
-	 * app reference, so the delete isn't blocked), but it would silently strand
-	 * the chip, so the confirm dialog warns the user it'll be pulled off the
-	 * message. Empty/absent on the builder media slots, which have no such chips.
-	 */
-	attachedAssetIds?: readonly string[];
-	/**
-	 * Called after a library asset is successfully deleted, so the caller can
-	 * drop any staged reference to it (e.g. remove the chat chip). Fires on every
-	 * delete; the caller no-ops when the id isn't one it's staging.
-	 */
-	onAssetDeleted?: (assetId: string) => void;
 	/**
 	 * Surfaces the built-in "Icon Library" tab: a curated set of menu-tile icons
 	 * the user picks by sight (no upload). ONLY for image icon slots: a module/
@@ -208,8 +194,6 @@ export function MediaPickerDialog({
 	onPick,
 	onUploadStart,
 	onAssetsLoaded,
-	attachedAssetIds,
-	onAssetDeleted,
 	iconLibrary,
 	unavailableReason,
 	assetUnavailableReason,
@@ -266,8 +250,6 @@ export function MediaPickerDialog({
 						})
 					}
 					onAssetsLoaded={onAssetsLoaded}
-					attachedAssetIds={attachedAssetIds}
-					onAssetDeleted={onAssetDeleted}
 					iconLibrary={iconLibrary}
 					unavailableReason={unavailableReason}
 					assetUnavailableReason={assetUnavailableReason}
@@ -288,8 +270,6 @@ function PickerBody({
 	onPick,
 	onUploadStart,
 	onAssetsLoaded,
-	attachedAssetIds,
-	onAssetDeleted,
 	iconLibrary,
 	unavailableReason,
 	assetUnavailableReason,
@@ -302,8 +282,6 @@ function PickerBody({
 	onPick: (selection: MediaPickerSelection) => void;
 	onUploadStart?: (file: File, kind: AssetKind) => void;
 	onAssetsLoaded?: (assets: MediaAssetView[]) => void;
-	attachedAssetIds?: readonly string[];
-	onAssetDeleted?: (assetId: string) => void;
 	iconLibrary?: IconSlotKind | "all";
 	unavailableReason?: (mimeType: string) => string | undefined;
 	assetUnavailableReason?: (asset: MediaAssetView) => string | undefined;
@@ -315,6 +293,7 @@ function PickerBody({
 	);
 	const canEditBlueprint = useCanEdit();
 	const session = useOptionalBuilderSessionApi();
+	const site = useContext(SiteDraftScope);
 	const canSelect =
 		!manage &&
 		canManageFiles &&
@@ -412,7 +391,11 @@ function PickerBody({
 	// idempotent, so re-reporting the whole current list per page is fine.
 	useEffect(() => {
 		if (assets.length > 0) onAssetsLoaded?.(assets);
-	}, [assets, onAssetsLoaded]);
+		const drafts = chatDraftFiles(session, scopeEpoch, site);
+		if (!drafts) return;
+		for (const asset of assets)
+			if (drafts.has(asset.id)) drafts.observed(asset);
+	}, [assets, onAssetsLoaded, session, scopeEpoch, site]);
 
 	const commit = (asset: MediaAssetView) => {
 		if (
@@ -505,8 +488,21 @@ function PickerBody({
 		if (tab === "upload") setTab("library");
 	}, [canManageFiles, tab]);
 
+	// An answer already names this file. Removing its attachment before the
+	// last answer would leave the round referring to a missing document.
+	const mayDelete = (asset: MediaAssetView) => {
+		if (!mayManageFiles()) return false;
+		if (!chatDraftFiles(session, scopeEpoch, site)?.inAnswer(asset.id))
+			return true;
+		projectToast(
+			"warning",
+			"File attached to an answer",
+			"You can delete it after you finish the questions or leave this conversation.",
+		);
+		return false;
+	};
 	const confirmDelete = async () => {
-		if (!deleteTarget || !mayManageFiles()) return;
+		if (!deleteTarget || !mayDelete(deleteTarget)) return;
 		const deleteScopeEpoch = session?.getState().scopeEpoch ?? scopeEpoch;
 		const asset = deleteTarget;
 		const name = asset.displayName ?? asset.originalFilename;
@@ -520,7 +516,7 @@ function PickerBody({
 			removeAsset(asset.id);
 			// Pull any staged reference to the now-gone asset (e.g. the chat
 			// composer's chip). A no-op for a caller that wasn't staging it.
-			onAssetDeleted?.(asset.id);
+			chatDraftFiles(session, deleteScopeEpoch, site)?.deleted(asset.id);
 			projectToast("info", "File deleted", name);
 			setDeleteTarget(null);
 		} catch (err) {
@@ -631,7 +627,7 @@ function PickerBody({
 						onPick={canSelect ? commit : openPreview}
 						onPreview={openPreview}
 						onDelete={(asset) => {
-							if (mayManageFiles()) setDeleteTarget(asset);
+							if (mayDelete(asset)) setDeleteTarget(asset);
 						}}
 						// Fold a freshly completed extract into the list so a preview
 						// opened right after upload shows its title/summary without
@@ -669,7 +665,8 @@ function PickerBody({
 				target={deleteTarget}
 				attached={
 					deleteTarget !== null &&
-					(attachedAssetIds?.includes(deleteTarget.id) ?? false)
+					(chatDraftFiles(session, scopeEpoch, site)?.has(deleteTarget.id) ??
+						false)
 				}
 				deleting={deleting}
 				onConfirm={confirmDelete}
@@ -1447,8 +1444,8 @@ function MediaDeleteConfirmDialog({
 								className="mt-0.5 size-5 shrink-0 text-nova-amber"
 							/>
 							<span>
-								This file is attached to your current message. Deleting it also
-								removes it from the message.
+								This file is attached to a draft. Deleting it also removes it
+								from your drafts.
 							</span>
 						</div>
 					)}

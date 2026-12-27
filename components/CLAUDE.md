@@ -193,9 +193,28 @@ user action. Only the invited assistant message accepts the answer. An earlier
 interrupted card can share the same call ID. A superseded question displays as
 ended and no longer anchors scrolling or invites text. Nova commits the answer to that
 message in the closed Chat and sends the complete round once, including any
-staged files. Stale/consumed responses freeze that Chat instance, refetch
+staged files. If a failed renewal saved the answers while leaving the
+invitation pending, only its holder can choose **Send answers** after
+reopening. Hydrating the reply never submits it. Stale/consumed responses freeze that Chat instance, refetch
 the exact authoritative transcript, and reconnect to its active stream without
-re-driving or retaining a richer local copy. Every callback belongs to both its
+re-driving or retaining a richer local copy. When that read confirms a typed
+instruction never landed, the same authorized composer can restore the text
+and files still attached to the request into an empty draft. History keeps
+unsent drafts in memory by thread until the app closes or its Project changes.
+New chat keeps its draft until History lists it or an assistant replies.
+Staged files keep a single
+extraction observer across drafts. Removing a chip affects that draft.
+All Library pickers in the builder report file preparation and confirmed deletions
+to the current Project's composer. Before the first prompt the site's account
+menu reaches only the new builder for that shell's active Project.
+An answer already naming a file holds it until the round is sent or the
+conversation is left. Opening History or temporarily covering the card
+keeps the partial answers with those files. A newer extraction version
+supersedes an older snapshot even when the new read failed. Polls for
+an existing read use only the metadata GET. A failure waits for the
+person to retry. A scope reset discards staged file
+handles immediately and keeps inactive text only for the same Project.
+A Project reset or different chat retires the restore callback. Every callback belongs to both its
 Project epoch and its current Chat instance. Legacy pauses without a round may
 accept a deliberate fresh text turn, never automatic question replay.
 

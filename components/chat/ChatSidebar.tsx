@@ -105,13 +105,17 @@ interface ChatSidebarProps {
 	status: "submitted" | "streaming" | "ready" | "error";
 	/** Send a turn. `attachments` are asset-id refs to files picked from the file
 	 *  manager; the server resolves each to its stored extract or image bytes. */
-	onSend: (message: { text: string; attachments?: AttachmentRef[] }) => void;
+	onSend: (
+		message: { text: string; attachments?: AttachmentRef[] },
+		restoreDraft: (attachments: readonly AttachmentRef[]) => void,
+	) => void;
 	/** Files attached WHILE ANSWERING a question round. The answer itself rides
 	 *  the tool output, so its files buffer with the owner (ChatContainer) and
 	 *  flush as one attachment-bearing user message when the round completes;
 	 *  extraction keeps running the whole time and never blocks the next
 	 *  question. */
 	onAnswerAttachments?: (refs: AttachmentRef[]) => void;
+	answerHasFile?: (id: string) => boolean;
 	addToolOutput: (params: {
 		tool: string;
 		toolCallId: string;
@@ -164,6 +168,7 @@ export function ChatSidebar({
 	status,
 	onSend,
 	onAnswerAttachments,
+	answerHasFile,
 	addToolOutput,
 	readOnly,
 	readOnlyNotice,
@@ -387,7 +392,10 @@ export function ChatSidebar({
 	// completes. Sending returns attention to the conversation, so the thread
 	// list closes.
 	const handleSend = useCallback(
-		(message: { text: string; attachments?: AttachmentRef[] }) => {
+		(
+			message: { text: string; attachments?: AttachmentRef[] },
+			restoreDraft: (attachments: readonly AttachmentRef[]) => void,
+		) => {
 			setThreadListOpen(false);
 			if (pendingAnswerRef.current) {
 				const attachments = message.attachments ?? [];
@@ -401,7 +409,7 @@ export function ChatSidebar({
 				pendingAnswerRef.current(`${message.text}${note}`);
 			} else {
 				markLocalSend();
-				onSend(message);
+				onSend(message, restoreDraft);
 			}
 			scrollToLatest();
 		},
@@ -431,6 +439,8 @@ export function ChatSidebar({
 	const takenOver = centered && takeover !== undefined;
 
 	let activeQuestionCount = 0;
+	const hideTranscript =
+		takenOver || docked || listVisible || shortChatFallback;
 	for (const msg of messages) {
 		if (
 			!pendingQuestions ||
@@ -627,12 +637,21 @@ export function ChatSidebar({
 				 *  whole height, its scrolling middle and its footer. */}
 				{takenOver && takeover}
 
-				{!takenOver && !docked && !listVisible && !shortChatFallback && (
+				{/* A partial question owns the answers whose files are buffered by
+				 * ChatContainer. Keep them together when History or the inspector
+				 * covers the card. Only the visible card can take another answer. */}
+				{(!hideTranscript || activeQuestionCount > 0) && (
 					<Conversation
 						key={activeThreadId}
-						className={centered ? "flex-auto min-h-0" : "flex-1"}
+						className={
+							hideTranscript
+								? "hidden"
+								: centered
+									? "flex-auto min-h-0"
+									: "flex-1"
+						}
 						controllerRef={scrollControllerRef}
-						inert={interactionBlocked}
+						inert={interactionBlocked || hideTranscript}
 						aria-busy={interactionBlocked || undefined}
 					>
 						{/* ConversationContent's base `gap-8` is roomier than Nova's chat
@@ -665,7 +684,10 @@ export function ChatSidebar({
 									addToolOutput={handleToolOutput}
 									pendingAnswerRef={pendingAnswerRef}
 									toolInteractionsDisabled={
-										interactionBlocked || readOnly || streamOpen
+										hideTranscript ||
+										interactionBlocked ||
+										readOnly ||
+										streamOpen
 									}
 									questionActivationId={questionActivationId}
 									questionsSuperseded={
@@ -777,14 +799,26 @@ export function ChatSidebar({
 					}
 				>
 					<ChatInput
+						threadId={activeThreadId}
+						history={threads}
+						// A first send can fail before creating a History entry.
+						// Its optimistic message alone doesn't make the id reopenable.
+						unlisted={
+							!threads?.some((thread) => thread.thread_id === activeThreadId) &&
+							!messages.some((message) => message.role === "assistant")
+						}
 						onSend={handleSend}
+						answerHasFile={answerHasFile}
+						mayRestoreFiles={messages.at(-1)?.role === "user"}
 						disabled={chatComposerIsDisabled({
 							isLoading,
 							isGenerating,
 							initialBuildLocked,
 							awaitingTypedInput,
 							activeQuestionCount,
-							composerBusy: composerBusy === true,
+							composerBusy:
+								composerBusy === true ||
+								(hideTranscript && activeQuestionCount > 0),
 							readOnly: readOnly === true,
 							authorized: accessPhase === "authorized",
 						})}

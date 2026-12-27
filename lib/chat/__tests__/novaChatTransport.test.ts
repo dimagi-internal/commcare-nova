@@ -3,7 +3,7 @@ import type { UIMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import { testMediaAssetId } from "@/__tests__/helpers/uuid";
 import { chatRequestIsRedrive } from "@/components/chat/chatLifecycle";
-import type { NovaUIMessage } from "../attachmentRefs";
+import { attachmentRefSchema, type NovaUIMessage } from "../attachmentRefs";
 import { type InputRound, inputRoundSchema } from "../inputRound";
 import { createInputRoundContinuation } from "../inputRoundContinuation";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../novaChatTransport";
 import {
 	incomingSourceReferences,
-	removeRejectedSources,
+	retrySourceMessages,
 	SourceAdmissionRejectionError,
 } from "../sourceAdmission";
 
@@ -200,6 +200,52 @@ describe("continuation through Nova's installed SDK transport", () => {
 	);
 });
 
+it.each([
+	[201, 2_000],
+	[200, 2_001],
+])(
+	"refreshed file headers respect each request limit independently (%i and %i)",
+	(titleLength, summaryLength) => {
+		const assetId = testMediaAssetId("repaired-header");
+		const original = {
+			assetId,
+			kind: "text" as const,
+			filename: "clinic.txt",
+			mimeType: "text/plain",
+			title: "Previous title",
+			summary: "Earlier",
+		};
+		const message: NovaUIMessage = {
+			id: "first",
+			role: "user",
+			parts: [{ type: "text", text: "Review this document" }],
+			metadata: { attachments: [original] },
+		};
+		const header = {
+			title: "a".repeat(titleLength),
+			summary: "b".repeat(summaryLength),
+		};
+		const messages = retrySourceMessages(
+			[message, { ...message, id: "second" }],
+			{
+				code: "source_not_admitted",
+				error: "Unavailable",
+				references: [{ messageId: "second", assetId }],
+			},
+			new Map([[assetId, header]]),
+		);
+		expect(messages[0]).toEqual(message);
+		const repaired = attachmentRefSchema.parse(
+			messages[1].metadata?.attachments?.[0],
+		);
+		expect(repaired.assetId).toBe(assetId);
+		expect(repaired.title).toBe(titleLength === 200 ? header.title : undefined);
+		expect(repaired.summary).toBe(
+			summaryLength === 2_000 ? header.summary : undefined,
+		);
+	},
+);
+
 it.each(["http", "stream", "resume"])(
 	"retains %s rejected source refs until explicit removal and resends without altering historical files",
 	async (delivery) => {
@@ -284,9 +330,10 @@ it.each(["http", "stream", "resume"])(
 			expect(requests).toHaveLength(1);
 			if (!(chat.error instanceof SourceAdmissionRejectionError))
 				throw new Error("Expected source refusal");
-			chat.messages = removeRejectedSources(
+			chat.messages = retrySourceMessages(
 				chat.messages,
 				chat.error.rejection,
+				"remove",
 			);
 			chat.clearError();
 			await chat.sendMessage();

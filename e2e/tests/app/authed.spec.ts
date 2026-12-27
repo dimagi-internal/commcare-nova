@@ -105,11 +105,8 @@ async function stubChatSends(
 			return;
 		}
 		sends += 1;
-		// The step envelope is load-bearing: an answered askQuestions round
-		// CONTINUES the same assistant message, and `shouldAutoResend` looks at
-		// the parts after the message's last step-start. Without `start-step`
-		// the answered tool part stays in that window and every reply triggers
-		// another resend — an infinite send loop against this stub.
+		// Most replies have step frames. The unframed reply test below
+		// also covers streams that omit them.
 		const chunks = [
 			{ type: "start" },
 			{ type: "start-step" },
@@ -131,6 +128,100 @@ async function stubChatSends(
 		});
 	});
 	return { reply: replyText };
+}
+
+const followUpNotesId = "a8731341-137a-42a0-901e-adbb0a66b202";
+async function offerFollowUpNotes(
+	page: Page,
+	status: "ready" | "failed" | "extracting" = "ready",
+	version = EXTRACTOR_VERSION,
+) {
+	await page.route("**/api/media/library?**", async (route) =>
+		route.fulfill({
+			json: {
+				assets: [
+					{
+						id: followUpNotesId,
+						contentHash: "a".repeat(64),
+						mimeType: "text/plain",
+						kind: "text",
+						extension: ".txt",
+						sizeBytes: 20,
+						originalFilename: "Follow-up notes.txt",
+						status: "ready",
+						createdAt: "2026-01-01T00:00:00.000Z",
+						extract: {
+							status,
+							version,
+							truncated: false,
+							charCount: 20,
+							title: "Follow-up notes",
+							summary: "The team's follow-up timing.",
+						},
+					},
+				],
+				nextCursor: null,
+			},
+		}),
+	);
+}
+async function chooseFollowUpNotes(page: Page) {
+	await page.getByRole("button", { name: "Attach a file" }).click();
+	await page.getByRole("tab", { name: "Library", exact: true }).click();
+	await page
+		.getByRole("button", {
+			name: "Choose Follow-up notes, file Follow-up notes.txt",
+			exact: true,
+		})
+		.click();
+}
+
+async function deleteStagedNotes(
+	page: Page,
+	account: boolean,
+	expected: "draft" | "answer" | "sent" = "draft",
+) {
+	if (account) {
+		await page.getByRole("button", { name: "Account menu" }).click();
+		await page.getByRole("button", { name: "Files", exact: true }).click();
+	} else await page.getByRole("button", { name: "Attach a file" }).click();
+	await page.getByRole("tab", { name: "Library", exact: true }).click();
+	await page
+		.getByRole("button", {
+			name: account
+				? "Preview Follow-up notes, file Follow-up notes.txt"
+				: "Choose Follow-up notes, file Follow-up notes.txt",
+			exact: true,
+		})
+		.hover();
+	await page
+		.getByRole("button", {
+			name: "Delete Follow-up notes.txt",
+			exact: true,
+		})
+		.click();
+	const dialog = page.getByRole("alertdialog");
+	if (expected === "answer") {
+		await expect(
+			page.getByText("File attached to an answer", { exact: true }),
+		).toBeVisible();
+		await expect(dialog).toHaveCount(0);
+		await page.keyboard.press("Escape");
+		return;
+	}
+	await expect(dialog).toBeVisible();
+	const warning = dialog.getByText(/attached to a draft/);
+	if (expected === "sent") {
+		await expect(warning).toHaveCount(0);
+		await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+		await expect(dialog).toHaveCount(0);
+		await page.keyboard.press("Escape");
+		return;
+	}
+	await expect(warning).toBeVisible();
+	await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+	await expect(dialog).toHaveCount(0);
+	await page.keyboard.press("Escape");
 }
 
 type ScriptedChunk = { type: string; [key: string]: unknown };
@@ -5749,6 +5840,788 @@ test.describe("authenticated builder", () => {
 		}
 	});
 
+	for (const switchAway of [false, true])
+		test(`a delayed History entry keeps the next draft in the same conversation (${switchAway ? "inactive" : "active"})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			await page.getByRole("button", { name: "New chat", exact: true }).click();
+			const routes = removableRoutes(page);
+			const release = Promise.withResolvers<void>();
+			const summary = "Plan a clinic visit";
+			let threadId: string | undefined;
+			await routes.route("**/api/chat", async (route) => {
+				const body = route.request().postDataJSON();
+				threadId = body.threadId;
+				await routes.route(
+					`**/api/apps/${seed.scrollAppId}/threads/${threadId}`,
+					(read) =>
+						read.fulfill({
+							json: {
+								thread: {
+									thread_id: threadId,
+									messages: body.messages,
+									thread_type: "edit",
+									summary,
+									active_stream_id: null,
+								},
+							},
+						}),
+				);
+				await route.fulfill({
+					headers: {
+						"content-type": "text/event-stream",
+						"x-workflow-run-id": "00000000-0000-4000-8000-000000000047",
+					},
+					body: 'data: {"type":"finish"}\n\ndata: [DONE]\n\n',
+				});
+			});
+			await routes.route(
+				`**/api/apps/${seed.scrollAppId}/threads`,
+				async (route) => {
+					if (!threadId) return route.fallback();
+					const response = await route.fetch();
+					try {
+						const { threads } = await response.json();
+						await release.promise;
+						await route.fulfill({
+							response,
+							json: {
+								threads: [
+									{
+										...threads[0],
+										thread_id: threadId,
+										summary,
+										message_count: 1,
+										active_stream_id: null,
+									},
+									...threads,
+								],
+							},
+						});
+					} finally {
+						await response.dispose();
+					}
+				},
+			);
+			try {
+				const composer = page.getByPlaceholder(
+					"What would you like to change?",
+				);
+				await composer.fill(summary);
+				await page.getByRole("button", { name: "Send", exact: true }).click();
+				await expect(page.getByText(summary, { exact: true })).toBeVisible();
+				await composer.fill("Add an appointment date.");
+				await page.getByRole("button", { name: "History" }).click();
+				if (switchAway) {
+					await page
+						.getByRole("button", {
+							name: new RegExp(seed.scrollThreadUserText),
+						})
+						.click();
+					await expect(
+						page.getByText(seed.scrollThreadAssistantText),
+					).toBeVisible();
+					await expect(composer).toHaveValue("");
+					await page.getByRole("button", { name: "History" }).click();
+				}
+				release.resolve();
+				const entry = page.getByRole("button", { name: new RegExp(summary) });
+				await expect(entry).toBeVisible();
+				if (switchAway) await entry.click();
+				else await page.getByRole("button", { name: "Back to chat" }).click();
+				await expect(page.getByText(summary, { exact: true })).toBeVisible();
+				await expect(composer).toHaveValue("Add an appointment date.");
+				await page
+					.getByRole("button", { name: "New chat", exact: true })
+					.click();
+				await expect(composer).toHaveValue("");
+			} finally {
+				release.resolve();
+				await routes.removeAll();
+			}
+		});
+
+	for (const version of [EXTRACTOR_VERSION, EXTRACTOR_VERSION + 1])
+		test(`a newer failed file read takes precedence over an older ready draft (version ${version})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			await offerFollowUpNotes(page);
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			const composer = page.getByPlaceholder("What would you like to change?");
+			await composer.fill("Read these notes.");
+			await chooseFollowUpNotes(page);
+			const send = page.getByRole("button", { name: "Send", exact: true });
+			await expect(send).toBeEnabled();
+			await page.getByRole("button", { name: "New chat", exact: true }).click();
+			await offerFollowUpNotes(page, "failed", version);
+			await composer.fill("Check this document.");
+			await chooseFollowUpNotes(page);
+			const retry = page.getByRole("button", {
+				name: "Nova couldn't read Follow-up notes.txt. Try again",
+				exact: true,
+			});
+			await expect(retry).toBeVisible();
+			await expect(send).toBeDisabled();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.scrollThreadUserText) })
+				.click();
+			await expect(composer).toHaveValue("Read these notes.");
+			await expect(retry).toBeVisible();
+			await expect(send).toBeDisabled();
+		});
+
+	test("the account menu removes a deleted file from the first prompt", {
+		tag: "@seed:open",
+	}, async ({ page }) => {
+		await offerFollowUpNotes(page);
+		await page.route(`**/api/media/${followUpNotesId}`, async (route) => {
+			if (route.request().method() !== "DELETE") return route.fallback();
+			await route.fulfill({ status: 204 });
+		});
+		await openBuilder(page, "/build/new");
+		const composer = page.getByPlaceholder("Describe your app");
+		await composer.fill("Review the notes");
+		await chooseFollowUpNotes(page);
+		const chip = page.getByRole("button", {
+			name: "Remove Follow-up notes.txt",
+			exact: true,
+		});
+		await expect(chip).toBeVisible();
+		await deleteStagedNotes(page, true);
+		await expect(chip).toHaveCount(0);
+		await expect(composer).toHaveValue("Review the notes");
+	});
+
+	test("switching conversations during a file retry keeps its result without a second request", {
+		tag: "@seed:scroll",
+	}, async ({ scenario, page }) => {
+		const seed = seedFor(scenario, "scroll");
+		await offerFollowUpNotes(page, "failed");
+		const stub = await stubChatSends(page);
+		const gate = Promise.withResolvers<void>();
+		let reads = 0;
+		const url = `**/api/media/${followUpNotesId}/extract`;
+		await page.route(url, async (route) => {
+			reads++;
+			await gate.promise;
+			await route.fulfill({
+				body: `${JSON.stringify({ type: "done", extract: { status: "ready", version: EXTRACTOR_VERSION, truncated: false, charCount: 20, title: "Follow-up notes", summary: "Clinic visits." } })}\n`,
+			});
+		});
+		try {
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			const composer = page.getByPlaceholder("What would you like to change?");
+			await composer.fill("Use the notes.");
+			await chooseFollowUpNotes(page);
+			const retry = page.getByRole("button", {
+				name: "Nova couldn't read Follow-up notes.txt. Try again",
+				exact: true,
+			});
+			await retry.click();
+			await expect.poll(() => reads).toBe(1);
+			await page.getByRole("button", { name: "New chat", exact: true }).click();
+			await expect(composer).toHaveValue("");
+			const completed = page.waitForResponse(url);
+			gate.resolve();
+			await (await completed).finished();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.scrollThreadUserText) })
+				.click();
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			await expect(composer).toHaveValue("Use the notes.");
+			await expect(retry).toHaveCount(0);
+			await expect(
+				page.getByRole("button", {
+					name: "Remove Follow-up notes.txt",
+					exact: true,
+				}),
+			).toBeVisible();
+			await page.getByRole("button", { name: "Send", exact: true }).click();
+			await expect(page.getByText(stub.reply(1))).toBeVisible();
+			await deleteStagedNotes(page, true, "sent");
+			expect(reads).toBe(1);
+		} finally {
+			gate.resolve();
+		}
+	});
+
+	for (const response of ["poll", "page"] as const)
+		test(`a failed Library ${response} cannot undo a completed draft retry`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			const routes = removableRoutes(page);
+			const preparation = Promise.withResolvers<void>();
+			const observation = Promise.withResolvers<void>();
+			let posts = 0;
+			let gets = 0;
+			await offerFollowUpNotes(page, "failed");
+			await routes.route(
+				`**/api/media/${followUpNotesId}/extract*`,
+				async (route) => {
+					if (route.request().method() === "GET") {
+						gets++;
+						await observation.promise;
+						await route.fulfill({ status: 429 });
+						return;
+					}
+					posts++;
+					await preparation.promise;
+					const extract = {
+						status: "ready",
+						version: EXTRACTOR_VERSION,
+						truncated: false,
+						charCount: 20,
+						title: "New notes",
+					};
+					await route.fulfill({
+						body: `${JSON.stringify({ type: "done", extract })}\n`,
+					});
+				},
+			);
+			try {
+				await openBuilder(page, `/build/${seed.scrollAppId}`);
+				await expect(
+					page.getByText(seed.scrollThreadAssistantText),
+				).toBeVisible();
+				await page
+					.getByPlaceholder("What would you like to change?")
+					.fill("Use the notes.");
+				await chooseFollowUpNotes(page);
+				const retry = page.getByRole("button", {
+					name: "Nova couldn't read Follow-up notes.txt. Try again",
+					exact: true,
+				});
+				await retry.click();
+				await expect.poll(() => posts).toBe(1);
+				if (response === "poll") await offerFollowUpNotes(page, "extracting");
+				else
+					await routes.route("**/api/media/library?**", async (route) => {
+						gets++;
+						await observation.promise;
+						await route.fallback();
+					});
+				await page.getByRole("button", { name: "Account menu" }).click();
+				await page.getByRole("button", { name: "Files", exact: true }).click();
+				await expect.poll(() => gets, { timeout: 12_000 }).toBe(1);
+				preparation.resolve();
+				await expect(
+					page.locator('[aria-label="Remove Follow-up notes.txt"]'),
+				).toHaveCount(1);
+				observation.resolve();
+				await expect(
+					page
+						.getByRole("dialog")
+						.getByRole("button", { name: "Retry", exact: true }),
+				).toBeVisible();
+				await page.keyboard.press("Escape");
+				await expect(retry).toHaveCount(0);
+				await expect(
+					page.getByRole("button", { name: "Send", exact: true }),
+				).toBeEnabled();
+				expect(posts).toBe(1);
+			} finally {
+				preparation.resolve();
+				observation.resolve();
+				await routes.removeAll();
+			}
+		});
+
+	for (const status of ["ready", "extracting"] as const)
+		test(`a fresh Library result replaces an earlier failure in both conversation drafts (${status})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			await offerFollowUpNotes(page, "failed");
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			const composer = page.getByPlaceholder("What would you like to change?");
+			await composer.fill("Use the notes.");
+			await chooseFollowUpNotes(page);
+			const retry = page.getByRole("button", {
+				name: "Nova couldn't read Follow-up notes.txt. Try again",
+				exact: true,
+			});
+			await expect(retry).toBeVisible();
+			await page.getByRole("button", { name: "New chat", exact: true }).click();
+			await expect(composer).toHaveValue("");
+			const reads: string[] = [];
+			await page.route(
+				`**/api/media/${followUpNotesId}/extract*`,
+				async (route) => {
+					const request = route.request();
+					reads.push(request.method() + new URL(request.url()).search);
+					await route.fulfill({
+						json: {
+							status: "ready",
+							version: EXTRACTOR_VERSION,
+							truncated: false,
+							charCount: 20,
+							title: "Follow-up notes",
+							summary: "Clinic visits.",
+						},
+					});
+				},
+			);
+			await offerFollowUpNotes(page, status);
+			await chooseFollowUpNotes(page);
+			await composer.fill("Review the same file.");
+			const send = page.getByRole("button", { name: "Send", exact: true });
+			await expect(send).toBeEnabled({ timeout: 12_000 });
+			expect(reads).toEqual(status === "extracting" ? ["GET?meta=1"] : []);
+			await page
+				.getByRole("button", {
+					name: "Remove Follow-up notes.txt",
+					exact: true,
+				})
+				.click();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", { name: new RegExp(seed.scrollThreadUserText) })
+				.click();
+			await expect(composer).toHaveValue("Use the notes.");
+			await expect(
+				page.getByRole("button", {
+					name: "Remove Follow-up notes.txt",
+					exact: true,
+				}),
+			).toBeVisible();
+			await expect(retry).toHaveCount(0);
+			await expect(send).toBeEnabled();
+		});
+
+	for (const source of [
+		"chat",
+		"account",
+		"rejected first send",
+		"unlisted first send",
+	] as const)
+		test(`New chat keeps its own draft and removes deleted files (${source})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			await offerFollowUpNotes(page);
+			const stub = await stubChatSends(page);
+			await page.route(`**/api/media/${followUpNotesId}`, async (route) => {
+				if (route.request().method() !== "DELETE") return route.fallback();
+				await route.fulfill({ status: 204 });
+			});
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			const composer = page.getByPlaceholder("What would you like to change?");
+			const start = page.getByRole("button", { name: "New chat", exact: true });
+			const chip = page.getByRole("button", {
+				name: "Remove Follow-up notes.txt",
+				exact: true,
+			});
+			const previous = async () => {
+				await page.getByRole("button", { name: "History" }).click();
+				await page
+					.getByRole("button", { name: new RegExp(seed.scrollThreadUserText) })
+					.click();
+				await expect(
+					page.getByText(seed.scrollThreadAssistantText),
+				).toBeVisible();
+				await expect(composer).toHaveValue("");
+				await expect(chip).toHaveCount(0);
+			};
+			const draft = "Include the schedule from the notes.";
+			await start.click();
+			if (
+				source === "rejected first send" ||
+				source === "unlisted first send"
+			) {
+				await page.route(
+					"**/api/chat",
+					(route) =>
+						source === "unlisted first send"
+							? route.fulfill({
+									headers: {
+										"content-type": "text/event-stream",
+										"x-workflow-run-id": "00000000-0000-4000-8000-000000000046",
+									},
+									body: 'data: {"type":"finish"}\n\ndata: [DONE]\n\n',
+								})
+							: route.fulfill({
+									status: 429,
+									json: {
+										error: "Credits unavailable.",
+										type: "out_of_credits",
+									},
+								}),
+					{ times: 1 },
+				);
+				await composer.fill("An earlier instruction");
+				await page.getByRole("button", { name: "Send", exact: true }).click();
+				await expect(
+					page.getByText("An earlier instruction", { exact: true }),
+				).toBeVisible();
+				await expect(composer).toBeEnabled();
+			}
+			await composer.fill(draft);
+			await chooseFollowUpNotes(page);
+			await expect(chip).toBeVisible();
+			await previous();
+			await start.click();
+			await expect(composer).toHaveValue(draft);
+			await expect(chip).toBeVisible();
+			await previous();
+			await deleteStagedNotes(page, source === "account");
+			await start.click();
+			await expect(composer).toHaveValue(draft);
+			await expect(chip).toHaveCount(0);
+			await page.getByRole("button", { name: "Send", exact: true }).click();
+			await expect(page.getByText(stub.reply(1))).toBeVisible();
+			await start.click();
+			await expect(composer).toHaveValue("");
+		});
+
+	test("a saved answer needs a deliberate send after the pause is reloaded", {
+		tag: "@seed:scroll",
+	}, async ({ scenario, page }) => {
+		const seed = seedFor(scenario, "scroll");
+		const routes = removableRoutes(page);
+		const stub = await stubChatSends(page);
+		const sent: Request[] = [];
+		await routes.route("**/api/chat", async (route) => {
+			if (route.request().method() === "POST") sent.push(route.request());
+			await route.fallback();
+		});
+		await routes.route(
+			`**/api/apps/${seed.scrollAppId}/threads/${seed.scrollQuestionThreadId}`,
+			async (route) => {
+				const response = await route.fetch();
+				try {
+					const body = await response.json();
+					const card = body.thread.messages.at(-1).parts.at(-1);
+					card.state = "output-available";
+					card.output = { "0": "Nurses", "1": seed.scrollQuestionFinalOption };
+					await route.fulfill({ response, json: body });
+				} finally {
+					await response.dispose();
+				}
+			},
+		);
+		try {
+			await openBuilder(page, `/build/${seed.scrollAppId}`);
+			await expect(
+				page.getByText(seed.scrollThreadAssistantText),
+			).toBeVisible();
+			await page.getByRole("button", { name: "History" }).click();
+			await page
+				.getByRole("button", {
+					name: new RegExp(seed.scrollQuestionThreadUserText),
+				})
+				.click();
+			const submit = page.getByRole("button", {
+				name: "Send answers",
+				exact: true,
+			});
+			await expect(submit).toBeVisible();
+			expect(sent).toHaveLength(0);
+			await submit.click();
+			await expect(page.getByText(stub.reply(1))).toBeVisible();
+			await expect(submit).toHaveCount(0);
+			expect(sent).toHaveLength(1);
+			const post = sent[0].postDataJSON();
+			expect(post.inputRoundId).toBe(seed.scrollQuestionRoundId);
+			expect(post.messages.at(-1).parts.at(-1)).toMatchObject({
+				state: "output-available",
+				output: { "0": "Nurses", "1": seed.scrollQuestionFinalOption },
+			});
+		} finally {
+			await routes.removeAll();
+		}
+	});
+
+	for (const rejection of [
+		"HTTP",
+		"stream",
+		"removed file",
+		"deleted file",
+		"newer failure",
+		"repaired file",
+		"deleted during repair",
+	] as const)
+		test(`a stale instruction restores its draft with the current file selection (${rejection})`, {
+			tag: "@seed:scroll",
+		}, async ({ scenario, page }) => {
+			const seed = seedFor(scenario, "scroll");
+			const routes = removableRoutes(page);
+			const stub = await stubChatSends(page);
+			const sent: Request[] = [];
+			const updated = "The other tab saved a visit schedule.";
+			const draft = "Next, add the referral question.";
+			const removeFile = rejection === "removed file";
+			const deleteFile = rejection === "deleted file";
+			const failedFile = rejection === "newer failure";
+			const repairFile = rejection === "repaired file";
+			const deleteDuringRepair = rejection === "deleted during repair";
+			const allowReply = Promise.withResolvers<void>();
+			if (deleteFile || deleteDuringRepair)
+				await routes.route(`**/api/media/${followUpNotesId}`, async (route) => {
+					if (route.request().method() !== "DELETE") return route.fallback();
+					await route.fulfill({ status: 204 });
+				});
+			let readCount = 0;
+			if (repairFile || deleteDuringRepair)
+				await routes.route(
+					`**/api/media/${followUpNotesId}/extract`,
+					async (route) => {
+						expect(route.request().method()).toBe("POST");
+						readCount++;
+						if (deleteDuringRepair) await allowReply.promise;
+						const extract =
+							readCount === 1 && !deleteDuringRepair
+								? {
+										status: "failed",
+										version: EXTRACTOR_VERSION,
+										charCount: 0,
+										truncated: false,
+									}
+								: {
+										status: "ready",
+										version: EXTRACTOR_VERSION,
+										charCount: 22,
+										truncated: false,
+										title: "Updated notes",
+									};
+						await route.fulfill({
+							body: `${JSON.stringify({ type: "done", extract })}\n`,
+						});
+					},
+				);
+			const staleAttempt =
+				removeFile || repairFile || deleteDuringRepair ? 2 : 1;
+			await offerFollowUpNotes(page);
+			await routes.route("**/api/chat", async (route) => {
+				if (route.request().method() !== "POST") return route.fallback();
+				sent.push(route.request());
+				if (sent.length > staleAttempt) return route.fallback();
+				if (deleteFile || failedFile) await allowReply.promise;
+				if (staleAttempt === 2 && sent.length === 1) {
+					return route.fulfill({
+						status: 409,
+						json: {
+							code: "source_not_admitted",
+							error: "This file couldn't be read.",
+							references: [
+								{
+									messageId: route.request().postDataJSON().messages.at(-1).id,
+									assetId: followUpNotesId,
+								},
+							],
+						},
+					});
+				}
+				const data = {
+					code: "input_round_stale",
+					threadId: route.request().postDataJSON().threadId,
+					inputRound: null,
+					activeStreamId: null,
+				};
+				if (rejection !== "stream")
+					return route.fulfill({ status: 409, json: data });
+				const frame = {
+					type: "data-input-round-reconciliation",
+					data,
+					transient: true,
+				};
+				await route.fulfill({
+					headers: {
+						"content-type": "text/event-stream",
+						"x-workflow-run-id": "00000000-0000-4000-8000-000000000092",
+					},
+					body: `data: ${JSON.stringify(frame)}\n\ndata: {"type":"finish"}\n\ndata: [DONE]\n\n`,
+				});
+			});
+			await routes.route(
+				`**/api/apps/${seed.scrollAppId}/threads/*`,
+				async (route) => {
+					if (!sent.length) return route.fallback();
+					const response = await route.fetch();
+					try {
+						const body = await response.json();
+						body.thread.messages.push({
+							role: "assistant",
+							id: "other-tab",
+							parts: [{ type: "text", text: updated }],
+						});
+						await route.fulfill({ response, json: body });
+					} finally {
+						await response.dispose();
+					}
+				},
+			);
+			try {
+				await openBuilder(page, `/build/${seed.scrollAppId}`);
+				await expect(
+					page.getByText(seed.scrollThreadAssistantText),
+				).toBeVisible();
+				const composer = page.getByPlaceholder(
+					"What would you like to change?",
+				);
+				await chooseFollowUpNotes(page);
+				await composer.fill(draft);
+				const submit = page.getByRole("button", { name: "Send", exact: true });
+				await submit.click();
+				if (deleteFile) {
+					await expect.poll(() => sent.length).toBe(1);
+					await deleteStagedNotes(page, true);
+					allowReply.resolve();
+				}
+				if (failedFile) {
+					await expect.poll(() => sent.length).toBe(1);
+					await offerFollowUpNotes(page, "failed", EXTRACTOR_VERSION + 1);
+					await page.getByRole("button", { name: "Account menu" }).click();
+					await page
+						.getByRole("button", { name: "Files", exact: true })
+						.click();
+					await expect(
+						page.getByRole("button", {
+							name: "Preview Follow-up notes, file Follow-up notes.txt",
+							exact: true,
+						}),
+					).toBeVisible();
+					await page.keyboard.press("Escape");
+					allowReply.resolve();
+				}
+				if (deleteDuringRepair) {
+					await page
+						.getByRole("button", { name: "Read files and retry", exact: true })
+						.click();
+					await expect.poll(() => readCount).toBe(1);
+					await deleteStagedNotes(page, true);
+					allowReply.resolve();
+					await expect(
+						page.getByText("File unavailable", { exact: true }),
+					).toBeVisible();
+					expect(sent).toHaveLength(1);
+				}
+				if (removeFile || deleteDuringRepair)
+					await page
+						.getByRole("button", { name: "Send without files", exact: true })
+						.click();
+				if (repairFile) {
+					const retry = page.getByRole("button", {
+						name: "Read files and retry",
+						exact: true,
+					});
+					await retry.click();
+					await expect(
+						page.getByText("Couldn't read a file", { exact: true }),
+					).toBeVisible();
+					await expect(retry).toBeEnabled();
+					expect(sent).toHaveLength(1);
+					await retry.click();
+				}
+				await expect(page.getByText(updated, { exact: true })).toBeVisible();
+				await expect(composer).toHaveValue(draft);
+				expect(sent).toHaveLength(staleAttempt);
+				if (failedFile) {
+					await expect(
+						page.getByRole("button", {
+							name: "Nova couldn't read Follow-up notes.txt. Try again",
+							exact: true,
+						}),
+					).toBeVisible();
+					await expect(submit).toBeDisabled();
+					await page
+						.getByRole("button", {
+							name: "Remove Follow-up notes.txt",
+							exact: true,
+						})
+						.click();
+				}
+				if (rejection === "stream") {
+					// Opening another conversation must leave the restored draft here.
+					await page.getByRole("button", { name: "History" }).click();
+					await page
+						.getByRole("button", {
+							name: new RegExp(seed.scrollQuestionThreadUserText),
+						})
+						.click();
+					await expect(
+						page.getByText(seed.scrollQuestionThreadUserText, { exact: true }),
+					).toBeVisible();
+					await expect(composer).toHaveValue("");
+					await page.getByRole("button", { name: "History" }).click();
+					await page
+						.getByRole("button", {
+							name: new RegExp(seed.scrollThreadUserText),
+						})
+						.click();
+					await expect(
+						page.getByText(seed.scrollThreadAssistantText),
+					).toBeVisible();
+					await expect(composer).toHaveValue(draft);
+				}
+				await composer.fill(`${draft} Keep it optional.`);
+				await submit.click();
+				await expect(page.getByText(stub.reply(1))).toBeVisible();
+				expect(sent).toHaveLength(staleAttempt + 1);
+				const retry = sent[staleAttempt].postDataJSON().messages;
+				expect(retry.at(-2).id).toBe("other-tab");
+				expect(retry.at(-1)).toMatchObject({
+					role: "user",
+					parts: [{ type: "text", text: `${draft} Keep it optional.` }],
+				});
+				if (repairFile) {
+					expect(readCount).toBe(2);
+					const repaired = sent[1].postDataJSON().messages.at(-1).metadata
+						.attachments[0];
+					expect(repaired).toMatchObject({
+						assetId: followUpNotesId,
+						title: "Updated notes",
+					});
+					expect(repaired.summary).toBeUndefined();
+					expect(retry.at(-1).metadata.attachments[0].title).toBe(
+						"Updated notes",
+					);
+				}
+				if (removeFile || deleteFile || failedFile || deleteDuringRepair) {
+					if (removeFile || deleteDuringRepair)
+						expect(
+							sent[1].postDataJSON().messages.at(-1).metadata?.attachments ??
+								[],
+						).toEqual([]);
+					expect(retry.at(-1).metadata?.attachments).toBeUndefined();
+				} else
+					expect(retry.at(-1).metadata.attachments).toMatchObject([
+						{ assetId: followUpNotesId },
+					]);
+				expect(
+					retry.some(
+						(m: { id: string }) =>
+							m.id === sent[0].postDataJSON().messages.at(-1).id,
+					),
+				).toBe(false);
+			} finally {
+				allowReply.resolve();
+				await routes.removeAll();
+			}
+		});
+
 	for (const earlierState of ["output-error", "input-available"] as const)
 		test(`a recovered question writes the answer only to the invited card (earlier ${earlierState})`, {
 			tag: "@seed:scroll",
@@ -5852,36 +6725,8 @@ test.describe("authenticated builder", () => {
 		}, async ({ scenario, page }) => {
 			const seed = seedFor(scenario, "scroll");
 			const requests: Record<string, unknown>[] = [];
-			const attachedId = "a8731341-137a-42a0-901e-adbb0a66b202";
-			if (withAttachment)
-				await page.route("**/api/media/library?**", async (route) =>
-					route.fulfill({
-						json: {
-							assets: [
-								{
-									id: attachedId,
-									contentHash: "a".repeat(64),
-									mimeType: "text/plain",
-									kind: "text",
-									extension: ".txt",
-									sizeBytes: 20,
-									originalFilename: "Follow-up notes.txt",
-									status: "ready",
-									createdAt: "2026-01-01T00:00:00.000Z",
-									extract: {
-										status: "ready",
-										version: EXTRACTOR_VERSION,
-										truncated: false,
-										charCount: 20,
-										title: "Follow-up notes",
-										summary: "The team's follow-up timing.",
-									},
-								},
-							],
-							nextCursor: null,
-						},
-					}),
-				);
+			const attachedId = followUpNotesId;
+			if (withAttachment) await offerFollowUpNotes(page);
 			const reply =
 				"Your answers are saved. The next step needs your decision.";
 			await page.route("**/api/chat", async (route) => {
@@ -5920,19 +6765,17 @@ test.describe("authenticated builder", () => {
 				.click();
 			await expect(page.getByText(seed.scrollQuestionOneText)).toBeVisible();
 			const composer = page.getByPlaceholder("What would you like to change?");
+			if (withAttachment) await chooseFollowUpNotes(page);
 			await composer.fill("The community team handles it");
 			await page.getByRole("button", { name: "Send" }).click();
 			await expect(page.getByText(seed.scrollQuestionTwoText)).toBeVisible();
 			expect(requests).toHaveLength(0);
 			if (withAttachment) {
-				await page.getByRole("button", { name: "Attach a file" }).click();
-				await page.getByRole("tab", { name: "Library", exact: true }).click();
-				await page
-					.getByRole("button", {
-						name: "Choose Follow-up notes, file Follow-up notes.txt",
-						exact: true,
-					})
-					.click();
+				await page.getByRole("button", { name: "History" }).click();
+				await page.getByRole("button", { name: "Back to chat" }).click();
+				await expect(page.getByText(seed.scrollQuestionTwoText)).toBeVisible();
+				await deleteStagedNotes(page, true, "answer");
+				await chooseFollowUpNotes(page);
 				await composer.fill("After seven days, as described in my notes");
 				await page.getByRole("button", { name: "Send", exact: true }).click();
 			} else
@@ -5963,7 +6806,7 @@ test.describe("authenticated builder", () => {
 									type: "tool-askQuestions",
 									state: "output-available",
 									output: {
-										"0": "User Responded: The community team handles it",
+										"0": "User Responded: The community team handles it (attached: Follow-up notes.txt)",
 										"1": "User Responded: After seven days, as described in my notes (attached: Follow-up notes.txt)",
 									},
 								}),

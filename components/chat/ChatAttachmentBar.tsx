@@ -8,8 +8,9 @@ import { useDocumentExtraction } from "@/components/builder/media/useDocumentExt
 import { AttachmentChip } from "./AttachmentChip";
 
 interface ChatAttachmentBarProps {
-	/** The assets staged for the next send. */
-	assets: MediaAssetView[];
+	/** One observer per staged asset across the conversation drafts. */
+	staged: ReadonlyMap<string, MediaAssetView>;
+	visible: readonly MediaAssetView[];
 	/** Remove a staged asset by id. */
 	onRemove: (assetId: string) => void;
 	/** Open the preview for an asset. */
@@ -33,6 +34,7 @@ interface ChatAttachmentBarProps {
  */
 function StagedChip({
 	asset,
+	visible,
 	onRemove,
 	onPreview,
 	onExtracted,
@@ -40,6 +42,7 @@ function StagedChip({
 	extractionAbortSignal,
 }: {
 	asset: MediaAssetView;
+	visible: boolean;
 	onRemove: (assetId: string) => void;
 	onPreview: (asset: MediaAssetView) => void;
 	onExtracted: (assetId: string, extract: ExtractMeta) => void;
@@ -54,6 +57,7 @@ function StagedChip({
 		// this chip unmounts on send, until extraction finishes.
 		extractionAbortSignal,
 	);
+	if (!visible) return null;
 	// A reading document persists to the library regardless of removal, so the ×
 	// is disabled (not a real "cancel") until extraction settles; and the preview
 	// is gated too, since its extract can't load until extraction finishes. ready /
@@ -89,24 +93,27 @@ function StagedChip({
  * or removed before sending.
  */
 export function ChatAttachmentBar({
-	assets,
+	staged,
+	visible,
 	onRemove,
 	onPreview,
 	onExtracted,
 	onRetry,
 	extractionAbortSignal,
 }: ChatAttachmentBarProps) {
-	if (assets.length === 0) return null;
+	if (staged.size === 0) return null;
+	const shown = new Set(visible.map((asset) => asset.id));
 	// Render through PromptInputHeader (the InputGroup's block-start addon slot):
 	// it lands the chip row ABOVE the textarea, full-width + left-aligned, with
 	// the right padding. A bare div would fall into the InputGroup's centered
 	// inline flow instead. Returns null when empty so no empty gutter shows.
 	return (
-		<PromptInputHeader className="gap-1.5">
-			{assets.map((asset) => (
+		<PromptInputHeader className={shown.size ? "gap-1.5" : "hidden"}>
+			{[...staged.values()].map((asset) => (
 				<StagedChip
 					key={asset.id}
 					asset={asset}
+					visible={shown.has(asset.id)}
 					onRemove={onRemove}
 					onPreview={onPreview}
 					onExtracted={onExtracted}

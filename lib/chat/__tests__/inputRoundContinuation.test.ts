@@ -314,6 +314,30 @@ describe("server-owned input invitation", () => {
 		expect(continuation.claimAutomatic(next)).toBe(false);
 	});
 
+	it("offers a saved reply once to the holder of a still pending question", () => {
+		const owner = createInputRoundContinuation({ ...actor, inputRound: round });
+		const observer = createInputRoundContinuation({
+			runId: actor.runId,
+			inputRound: round,
+		});
+		const withLaterInstruction: UIMessage[] = [
+			...transcript,
+			{
+				id: "other-editor",
+				role: "user",
+				parts: [{ type: "text", text: "Add the other clinic" }],
+			},
+		];
+		expect(owner.hasSavedAnswers([pendingCard])).toBe(false);
+		expect(observer.hasSavedAnswers(transcript)).toBe(false);
+		expect(owner.hasSavedAnswers(transcript)).toBe(true);
+		expect(owner.hasSavedAnswers(withLaterInstruction)).toBe(false);
+		owner.markSubmitted();
+		expect(owner.hasSavedAnswers(transcript)).toBe(false);
+		owner.adopt({ ...round, id: "another", assistantMessageId: "next" });
+		expect(owner.hasSavedAnswers(transcript)).toBe(false);
+	});
+
 	it("manual and attachment-bearing submissions consume the same automatic attempt", () => {
 		const continuation = createInputRoundContinuation({
 			...actor,

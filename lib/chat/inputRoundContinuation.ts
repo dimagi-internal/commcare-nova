@@ -238,6 +238,15 @@ export function createInputRoundContinuation(initial: InputRoundActivation) {
 			attempted.delete(round.id);
 			return [...messages.slice(0, -1), { ...message, parts }];
 		},
+		/** A lease renewal can fail after the server saves the reply.
+		 * Offer a deliberate submission on hydration, never a passive POST.
+		 * Never include an intervening user turn. It can be another editor's
+		 * queued instruction and would turn a free answer into a paid send. */
+		hasSavedAnswers(messages: readonly UIMessage[]) {
+			const invitation = actionableRound();
+			if (!invitation || attempted.has(invitation.id)) return false;
+			return answeredInputRound(messages, invitation);
+		},
 		claimAutomatic(messages: readonly UIMessage[]): boolean {
 			const invitation = actionableRound();
 			if (!invitation || !answeredInputRound(messages, invitation))

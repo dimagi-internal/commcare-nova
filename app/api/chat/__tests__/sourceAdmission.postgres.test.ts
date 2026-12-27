@@ -7,7 +7,7 @@ import { withResponsesPeer } from "@/lib/agent/__tests__/responsesPeer";
 import type { NovaUIMessage } from "@/lib/chat/attachmentRefs";
 import {
 	incomingSourceReferences,
-	removeRejectedSources,
+	retrySourceMessages,
 	sourceAdmissionRejectionSchema,
 } from "@/lib/chat/sourceAdmission";
 import { setupAppStateTestDb } from "@/lib/db/__tests__/appStateTestDb";
@@ -392,7 +392,7 @@ it.each(["build", "edit"] as const)(
 			finalText(peer);
 			const accepted = await POST(
 				request(
-					removeRejectedSources([message], rejection),
+					retrySourceMessages([message], rejection, "remove"),
 					session ? { designSessionId: session.id } : fields,
 				),
 			);
@@ -518,7 +518,7 @@ it.each(["unreadable", "deleted-after-admission"])(
 			expect(peer.requests).toHaveLength(1);
 			finalText(peer);
 			const retry = await POST(
-				request(removeRejectedSources(messages, rejection), fields),
+				request(retrySourceMessages(messages, rejection, "remove"), fields),
 			);
 			const wire = await retry.text();
 			expect(retry.status).toBe(200);

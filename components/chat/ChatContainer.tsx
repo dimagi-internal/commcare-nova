@@ -37,6 +37,7 @@ import { v4 as uuidv4 } from "uuid";
 import { createStarterApp } from "@/app/(app)/build/actions";
 import { BringInFlow } from "@/components/bring-in/BringInFlow";
 import type { BringInSeed } from "@/components/bring-in/useBringIn";
+import { chatDraftFiles } from "@/components/builder/media/chatDraftFiles";
 import { triggerAssetExtraction } from "@/components/builder/media/mediaClient";
 import { ChatSidebar } from "@/components/chat/ChatSidebar";
 import {
@@ -67,7 +68,7 @@ import {
 	ReplayStreamChangedError,
 } from "@/lib/chat/novaChatTransport";
 import {
-	removeRejectedSources,
+	retrySourceMessages,
 	SourceAdmissionRejectionError,
 } from "@/lib/chat/sourceAdmission";
 import type { ReconcilerContextValue } from "@/lib/collab/context";
@@ -804,6 +805,11 @@ export function ChatContainer({
 		[],
 	);
 	const activeChatRef = useRef<Chat<NovaUIMessage> | null>(null);
+	const submittedDraft = useRef<{
+		chat: Chat<NovaUIMessage>;
+		id: string;
+		restore: (attachments: readonly AttachmentRef[]) => void;
+	} | null>(null);
 	/** The active thread's design lineage: seeded from the loaded thread row,
 	 *  re-stamped on every thread activation, and updated by the stream's
 	 *  `data-design-session` frame. Undefined for app-born edit threads and
@@ -940,6 +946,7 @@ export function ChatContainer({
 				designSessionId?: string | null;
 			},
 		): Chat<NovaUIMessage> => {
+			submittedDraft.current = null;
 			designSessionIdRef.current = opts?.designSessionId ?? undefined;
 			pendingResumeRef.current = opts?.resume ? init.threadId : null;
 			pendingRedriveRef.current = opts?.redrive ? init.threadId : null;
@@ -1157,6 +1164,7 @@ export function ChatContainer({
 	useEffect(() => {
 		if (!reconcilerCtx) return;
 		return reconcilerCtx.subscribeProjectScopeReset((nextEpoch) => {
+			submittedDraft.current = null;
 			sourceRetryRef.current?.abort();
 			sourceRetryRef.current = null;
 			for (const controller of activeThreadReadsRef.current) controller.abort();
@@ -1454,6 +1462,22 @@ export function ChatContainer({
 				 * write), and the winner's stream replays its own turn, never the
 				 * older one's missing tail. */
 				if (authoritativeOnly) {
+					const draft = submittedDraft.current;
+					const outgoing = chat.messages.at(-1);
+					if (
+						draft?.chat === chat &&
+						outgoing?.id === draft.id &&
+						thread.thread_id === chat.id &&
+						chatGenerationCanWrite(
+							sessionStoreRef.current?.getState(),
+							readEpoch,
+							threadHydrationStateRef.current,
+						) &&
+						!(thread.messages as NovaUIMessage[]).some(
+							(message) => message.id === draft.id,
+						)
+					)
+						draft.restore(outgoing.metadata?.attachments ?? []);
 					setChat(
 						activateThread(
 							{
@@ -1864,13 +1888,16 @@ export function ChatContainer({
 	);
 
 	const handleSend = useCallback(
-		({
-			text,
-			attachments,
-		}: {
-			text: string;
-			attachments?: AttachmentRef[];
-		}) => {
+		(
+			{
+				text,
+				attachments,
+			}: {
+				text: string;
+				attachments?: AttachmentRef[];
+			},
+			restoreDraft?: (attachments: readonly AttachmentRef[]) => void,
+		) => {
 			if (
 				activeChatRef.current !== chat ||
 				chatInputRounds.get(chat)?.observingPause ||
@@ -1901,8 +1928,14 @@ export function ChatContainer({
 			// The route's resolveAttachments expands each ref into the stored extract
 			// (documents) or image bytes (vision) before the SA. A turn with no
 			// attachments sends plain text, with no metadata, exactly as before.
-			sendMessage({
-				text,
+			const id = uuidv4();
+			submittedDraft.current = restoreDraft
+				? { chat, id, restore: restoreDraft }
+				: null;
+			void sendMessage({
+				id,
+				role: "user",
+				parts: [{ type: "text", text }],
 				metadata: attachments?.length ? { attachments } : undefined,
 			});
 		},
@@ -1925,6 +1958,10 @@ export function ChatContainer({
 			const controller = new AbortController();
 			sourceRetryRef.current = controller;
 			try {
+				const prepared = new Map<
+					string,
+					Pick<AttachmentRef, "title" | "summary">
+				>();
 				if (!withoutFiles) {
 					setPreparingRejectedSources(true);
 					const documents = new Set(
@@ -1949,10 +1986,66 @@ export function ChatContainer({
 						const extract = await triggerAssetExtraction(assetId, {
 							signal: controller.signal,
 						});
-						if (extract.status !== "ready") break;
+						if (controller.signal.aborted || !ownsSubmission()) return;
+						// The read can repair a missing object at the same version.
+						// Keep that result if another editor wins before the resend.
+						const current = chatDraftFiles(
+							sessionStoreRef.current,
+							scopeEpoch,
+							null,
+						)?.repaired(assetId, extract);
+						if (extract.status !== "ready" || current === false) {
+							projectToast(
+								"warning",
+								extract.status === "extracting"
+									? "Still reading a file"
+									: "Couldn't read a file",
+								"Your message is still here. You can try again or send without files.",
+							);
+							return;
+						}
+						prepared.set(assetId, {
+							title: extract.title,
+							summary: extract.summary,
+						});
 					}
 				}
 				if (controller.signal.aborted || !ownsSubmission()) return;
+				const draft = submittedDraft.current;
+				const outgoing = chat.messages.at(-1);
+				if (
+					!withoutFiles &&
+					draft?.chat === chat &&
+					draft.id === outgoing?.id
+				) {
+					// While one file was being read the person could have deleted
+					// another, or the Library could have observed a newer failure.
+					const files = chatDraftFiles(
+						sessionStoreRef.current,
+						scopeEpoch,
+						null,
+					);
+					for (const ref of outgoing.metadata?.attachments ?? []) {
+						const pending = files?.pending(ref.assetId);
+						const latest = pending?.extract;
+						if (
+							!pending ||
+							(isDocumentKind(ref.kind) && latest?.status !== "ready")
+						) {
+							projectToast(
+								"warning",
+								"File unavailable",
+								"Your message is still here. You can try again or send without files.",
+							);
+							return;
+						}
+						if (latest && prepared.has(ref.assetId))
+							prepared.set(ref.assetId, {
+								title: latest.title,
+								summary: latest.summary,
+							});
+					}
+				}
 				if (
 					!claimDesignAgentPath({
 						blankAppCreationInProgress: creatingStarterAppRef.current,
@@ -1961,10 +2054,13 @@ export function ChatContainer({
 					})
 				)
 					return;
-				if (withoutFiles)
-					setMessages(
-						removeRejectedSources(chat.messages, sourceRejection.rejection),
-					);
+				setMessages(
+					retrySourceMessages(
+						chat.messages,
+						sourceRejection.rejection,
+						withoutFiles ? "remove" : prepared,
+					),
+				);
 				clearError();
 				await sendMessage();
 			} finally {
@@ -1974,25 +2070,35 @@ export function ChatContainer({
 				}
 			}
 		},
-		[chat, clearError, scopeEpoch, sendMessage, setMessages, sourceRejection],
+		[
+			chat,
+			clearError,
+			projectToast,
+			scopeEpoch,
+			sendMessage,
+			setMessages,
+			sourceRejection,
+		],
 	);
 
 	const retryInputContinuation = useCallback(() => {
 		const session = sessionStoreRef.current?.getState();
+		const current = chatInputRounds.get(chat);
 		if (
-			status !== "error" ||
 			activeChatRef.current !== chat ||
-			chatInputRounds.get(chat)?.observingPause ||
-			chatInputRounds.get(chat)?.requiresReconciliation === true ||
+			current?.observingPause ||
+			current?.requiresReconciliation === true ||
 			!(
-				trailingTypedDesignWaitContinuation(
-					messagesRef.current,
-					chatInputRounds.get(chat)?.actionableRound,
-				) ||
-				answeredInputRound(
-					messagesRef.current,
-					chatInputRounds.get(chat)?.actionableRound ?? null,
-				)
+				(chat.status === "ready" && current?.hasSavedAnswers(chat.messages)) ||
+				(chat.status === "error" &&
+					(trailingTypedDesignWaitContinuation(
+						chat.messages,
+						current?.actionableRound,
+					) ||
+						answeredInputRound(
+							chat.messages,
+							current?.actionableRound ?? null,
+						)))
 			) ||
 			!chatGenerationCanWrite(
 				session,
@@ -2020,7 +2126,7 @@ export function ChatContainer({
 		/* Resubmit the exact retained reply, whether its answers live in a tool
 		 * part or an optimistic user message. The pending round remains attached. */
 		void sendMessage(undefined);
-	}, [chat, clearError, projectToast, scopeEpoch, sendMessage, status]);
+	}, [chat, clearError, projectToast, scopeEpoch, sendMessage]);
 
 	const buildAction = buildContinuationAction(
 		designProgressStore.getState(),
@@ -2366,34 +2472,48 @@ export function ChatContainer({
 									},
 								}
 							: !readOnly &&
-									status === "error" &&
-									(trailingTypedDesignWaitContinuation(messages, inputRound) ||
-										answeredInputRound(messages, inputRound))
+									status === "ready" &&
+									continuation?.hasSavedAnswers(messages)
 								? {
-										title: "Reply not sent",
-										message: "Your reply is still here. Try sending it again.",
-										actionLabel: "Try again",
+										title: "Answers saved",
+										message:
+											"Your answers are here. You can send them to continue.",
+										actionLabel: "Send answers",
 										onAction: retryInputContinuation,
 									}
-								: !readOnly && buildAction?.kind === "review"
+								: !readOnly &&
+										status === "error" &&
+										(trailingTypedDesignWaitContinuation(
+											messages,
+											inputRound,
+										) ||
+											answeredInputRound(messages, inputRound))
 									? {
-											title: "Review paused",
+											title: "Reply not sent",
 											message:
-												"Your app and the review so far are saved. There is more to check before the app is ready.",
-											actionLabel: "Continue",
-											onAction: resumeBuild,
+												"Your reply is still here. Try sending it again.",
+											actionLabel: "Try again",
+											onAction: retryInputContinuation,
 										}
-									: !readOnly && buildAction
+									: !readOnly && buildAction?.kind === "review"
 										? {
-												title: "Build paused",
+												title: "Review paused",
 												message:
-													buildAction.kind === "questions"
-														? "Resume to answer the question in this conversation."
-														: "Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
-												actionLabel: "Resume build",
+													"Your app and the review so far are saved. There is more to check before the app is ready.",
+												actionLabel: "Continue",
 												onAction: resumeBuild,
 											}
-										: undefined
+										: !readOnly && buildAction
+											? {
+													title: "Build paused",
+													message:
+														buildAction.kind === "questions"
+															? "Resume to answer the question in this conversation."
+															: "Resume the same accepted plan from its last durable workflow. No design or completed work will be changed.",
+													actionLabel: "Resume build",
+													onAction: resumeBuild,
+												}
+											: undefined
 			}
 			pendingWorkRecovery={
 				appId &&
@@ -2417,6 +2537,11 @@ export function ChatContainer({
 			status={status}
 			onSend={handleSend}
 			onAnswerAttachments={handleAnswerAttachments}
+			answerHasFile={(id) =>
+				activeChatRef.current === chat &&
+				chatOwnerEpochs.get(chat) === scopeEpoch &&
+				pendingAnswerAttachmentsRef.current.some((ref) => ref.assetId === id)
+			}
 			addToolOutput={handleToolOutput}
 			questionActivationId={continuation?.activationId}
 			pendingQuestions={
